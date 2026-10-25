@@ -101,8 +101,8 @@ class Prefs(context: Context) {
                 "Prefs.DEFAULT_VOLUME(${DEFAULT_VOLUME}) 与 " +
                     "BuildConfig.DEFAULT_VOLUME(${BuildConfig.DEFAULT_VOLUME}) 不一致"
             }
-            require(DEFAULT_VOLUME in 0..255) {
-                "默认音量 $DEFAULT_VOLUME 越界（u8）"
+            require(DEFAULT_VOLUME in 0..9) {
+                "默认音量 $DEFAULT_VOLUME 越界（协议档位 0-9）"
             }
             // 协议采样率表必须非空且默认索引可达（:core SampleRates 与规格 v1 表 2-4 一致）
             require(SampleRates.DEFAULT_INDEX in SampleRates.TABLE.indices) {
@@ -148,7 +148,7 @@ class Prefs(context: Context) {
             controlPort = prefs.getInt(KEY_CONTROL_PORT, DEFAULT_CONTROL_PORT)
                 .let { if (it in 1..65535) it else DEFAULT_CONTROL_PORT },
             volume = prefs.getInt(KEY_VOLUME, DEFAULT_VOLUME)
-                .let { if (it in 0..255) it else DEFAULT_VOLUME },
+                .let { if (it in 0..9) it else DEFAULT_VOLUME },
             debugTone = prefs.getBoolean(KEY_DEBUG_TONE, false),
             capture = loadCaptureSettings()
         )
@@ -162,6 +162,20 @@ class Prefs(context: Context) {
             .putBoolean(KEY_DEBUG_TONE, config.debugTone)
             .apply()
         saveCaptureSettings(config.capture)
+    }
+
+    /**
+     * 单独写音量档位（主页十档点轨即时生效用，不等「启动服务」）。
+     *
+     * 与 [save] 分开的原因：端口/调试音是"启动前锁定"的编辑态，而音量是
+     * "改完立刻生效"的偏好态（运行中经 [MicCaptureService.updateVolume]
+     * 推送），两者写盘时机不同——混在一条路径里会把"端口编辑到一半"的
+     * 中间态也一起落盘（同 capture 选项的独立写路径，缺陷 D-11 教训）。
+     */
+    fun saveVolume(volume: Int) {
+        prefs.edit()
+            .putInt(KEY_VOLUME, volume.coerceIn(0, 9))
+            .apply()
     }
 
     /**
