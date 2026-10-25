@@ -2,6 +2,7 @@ package com.miclink.open.ui.screen
 
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
+import java.util.Locale
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -12,6 +13,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Input
@@ -36,6 +39,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,6 +47,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -67,6 +72,19 @@ import com.miclink.open.ui.component.SectionCard
 import com.miclink.open.ui.theme.WomicTheme
 
 /**
+ * 采集设置页的锚点（D-05）：主页摘要行跳转时用 `capture?focus=<值>` 指定落点。
+ *
+ * 空串 = 无锚点（抽屉直接进采集页），页面行为与加入锚点前完全一致。
+ */
+object CaptureFocus {
+    /** 输入卡（音源 / 输入设备）。 */
+    const val SOURCE: String = "source"
+
+    /** 系统效果卡（NS / AEC / AGC）。 */
+    const val EFFECTS: String = "effects"
+}
+
+/**
  * CaptureScreen -- 采集设置页（抽屉导航目的地之一）。
  *
  * 定稿规范 D-19/D-20/D-21：选项全部 chips 化（图标 + 文字横排、flex-wrap），
@@ -80,9 +98,11 @@ import com.miclink.open.ui.theme.WomicTheme
  * 与主页端口/音量的区别：输入与系统效果**录音中也可改**，变更即时生效
  * （服务重建 AudioRecord，可能有半秒左右杂音），并即时落盘（重启后保持）。
  * 控制端口与调试音仍是「启动前锁定」的运行参数（运行中禁用）。
+ *
+ * @param focus 落点锚点（[CaptureFocus]；空串 = 页首，直接进页面时行为不变）。
  */
 @Composable
-fun CaptureScreen(vm: MainViewModel, modifier: Modifier = Modifier) {
+fun CaptureScreen(vm: MainViewModel, focus: String = "", modifier: Modifier = Modifier) {
     val state = vm.uiState
     val context = LocalContext.current
     val manager = remember(context) { AudioDeviceManager(context) }
@@ -94,6 +114,28 @@ fun CaptureScreen(vm: MainViewModel, modifier: Modifier = Modifier) {
     val noiseSuppressorAvailable = remember(manager) { manager.isNoiseSuppressorAvailable() }
     val echoCancelerAvailable = remember(manager) { manager.isEchoCancelerAvailable() }
     val gainControlAvailable = remember(manager) { manager.isGainControlAvailable() }
+
+    // D-05：锚点滚动。系统效果卡用 BringIntoViewRequester（让滚动容器自己算偏移，
+    // 不做 y 坐标测量，避免 restoreState 恢复滚动位置后测到错误基准）。
+    val scrollState = rememberScrollState()
+    val effectsBringIntoView = remember { BringIntoViewRequester() }
+    // 卡片完成首次布局后才发 bringIntoView 请求（否则请求落在未 attach 的节点上会被丢弃）
+    var effectsLaidOut by remember { mutableStateOf(false) }
+
+    // 音源锚点 = 输入卡（第一张卡）：回页首。focus 为空（抽屉直接进入）时这两块
+    // 都不做任何事，页面行为与加入锚点前完全一致。
+    LaunchedEffect(focus) {
+        if (focus == CaptureFocus.SOURCE) {
+            scrollState.animateScrollTo(0)
+        }
+    }
+
+    // 系统效果锚点：等首帧布局回填后再请求滚动，只发一次
+    LaunchedEffect(focus, effectsLaidOut) {
+        if (focus == CaptureFocus.EFFECTS && effectsLaidOut) {
+            effectsBringIntoView.bringIntoView()
+        }
+    }
 
     DisposableEffect(manager) {
         val callback = object : AudioDeviceCallback() {
@@ -112,7 +154,7 @@ fun CaptureScreen(vm: MainViewModel, modifier: Modifier = Modifier) {
     Column(
         modifier = modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(scrollState)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -191,7 +233,14 @@ fun CaptureScreen(vm: MainViewModel, modifier: Modifier = Modifier) {
         }
 
         // ---- 系统效果卡 ----
-        SectionCard(title = stringResource(R.string.capture_section_effects)) {
+        // D-05：作为主页「系统降噪」摘要行的锚点目标（bringIntoView 让滚动容器自己
+        // 算偏移；effectsLaidOut 保证首帧布局完成后才请求）。
+        SectionCard(
+            title = stringResource(R.string.capture_section_effects),
+            modifier = Modifier
+                .bringIntoViewRequester(effectsBringIntoView)
+                .onGloballyPositioned { effectsLaidOut = true }
+        ) {
             EffectSwitchRow(
                 title = stringResource(R.string.capture_effect_ns),
                 description = stringResource(R.string.capture_effect_ns_desc),
@@ -239,18 +288,32 @@ fun CaptureScreen(vm: MainViewModel, modifier: Modifier = Modifier) {
                 )
             }
             Spacer(Modifier.height(4.dp))
-            HintText(
-                text = if (state.isRunning) {
-                    stringResource(R.string.capture_port_locked)
-                } else {
-                    stringResource(R.string.hint_control_port)
-                }
-            )
+            // D-04：超长输入不再静默截断——被忽略的位数在这里明示（err 色）。
+            // 运行中优先显示"已锁定"（此时输入框禁用，截断提示无意义）。
+            val dropped = state.controlPortDropped
+            when {
+                state.isRunning -> HintText(text = stringResource(R.string.capture_port_locked))
+                dropped > 0 -> HintText(
+                    text = stringResource(R.string.capture_port_overflow, dropped),
+                    color = LocalMicLinkTokens.current.err
+                )
+                else -> HintText(text = stringResource(R.string.hint_control_port))
+            }
             Spacer(Modifier.height(12.dp))
-            // ② 采样率：只读行（协议协商在 PC 端发起，app 侧不可选——禁止假开关）
+            // ② 采样率：只读行（app 侧不可选——禁止假开关）。
+            // R-18：旧文案「48 kHz（协议固定）」是错的——真实口径是 PC 客户端在
+            // CONFIG 握手时选档（8k/16k/48k 三档，规格 v1 第 2.2 节），手机端按
+            // 协商值 openRecorder。未连接时显示默认口径，已连接显示本次协商值。
             ReadOnlyValueRow(
                 label = stringResource(R.string.capture_sample_rate),
-                value = stringResource(R.string.capture_sample_rate_value)
+                value = if (state.negotiatedSampleRate > 0) {
+                    stringResource(
+                        R.string.capture_sample_rate_negotiated,
+                        formatRateKHz(state.negotiatedSampleRate)
+                    )
+                } else {
+                    stringResource(R.string.capture_sample_rate_value)
+                }
             )
             Spacer(Modifier.height(4.dp))
             HintText(text = stringResource(R.string.capture_sample_rate_hint))
@@ -266,6 +329,14 @@ fun CaptureScreen(vm: MainViewModel, modifier: Modifier = Modifier) {
         }
     }
 }
+
+/** 采样率 -> 「48 kHz」样式：整千显示整数，否则保留一位小数（如 44100 → 44.1 kHz）。 */
+private fun formatRateKHz(rateHz: Int): String =
+    if (rateHz % 1000 == 0) {
+        "${rateHz / 1000} kHz"
+    } else {
+        String.format(Locale.US, "%.1f kHz", rateHz / 1000.0)
+    }
 
 /** 设备组子标签（D-20：14sp Medium text-2；音源组同规格）。 */
 @Composable

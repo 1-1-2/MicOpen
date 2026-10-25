@@ -375,6 +375,15 @@ class MicCaptureService : Service() {
         else -> STATE_IDLE
     }
 
+    /**
+     * 本次会话**协商**下来的采样率（Hz；0 = 尚未协商）。
+     *
+     * 采样率是 PC 客户端在 CONFIG 握手时选档、经协议带给手机的（规格 v1 第 2.2
+     * 节），手机侧真的按这个值开 AudioRecord —— 采集设置页的「采样率」只读行
+     * 显示的就是它（R-18：旧文案写「协议固定」是错的）。
+     */
+    fun negotiatedSampleRateHz(): Int = negotiatedSampleRate
+
     /** 当前状态细节（监听地址 / 对端 / 协商参数 + 统计）。 */
     fun currentDetail(): String {
         val sender = udpSender
@@ -625,6 +634,13 @@ class MicCaptureService : Service() {
                     val thread = Thread({ connectionLoop(client) }, "womic-conn")
                     connThread = thread
                     thread.start()
+                    // 上一会话的推流可能还没收尾（看门狗只关了 TCP，采集线程由旧
+                    // 连接线程负责停；若新会话已抢先接管，旧清理会按归属校验跳过
+                    // stopStreaming）——这里补一手，交主线程收尾，避免新会话
+                    // startStreaming 被 `if (isStreaming) return` 顶掉。
+                    if (isStreaming) {
+                        mainHandler.post { stopStreaming("上一会话遗留推流，新会话接管") }
+                    }
                 }
                 android.util.Log.i(TAG, "PC 客户端已连接：${peerDescription}")
                 notifyState(STATE_CONNECTED, "PC 已连接：${peerDescription}")
@@ -645,6 +661,7 @@ class MicCaptureService : Service() {
      */
     private fun connectionLoop(client: Socket) {
         var closeReason = "连接结束"
+        var watchdog: Thread? = null
         try {
             client.tcpNoDelay = true
             val input = client.getInputStream()
@@ -656,7 +673,7 @@ class MicCaptureService : Service() {
             session = sess
 
             // 心跳看门狗：镜像官方 V1/k.java（每 5s，无心跳即断）
-            startWatchdog(sess, client)
+            watchdog = startWatchdog(sess, client)
 
             val buf = ByteArray(4096)
             while (!Thread.currentThread().isInterrupted && !client.isClosed) {
@@ -679,19 +696,22 @@ class MicCaptureService : Service() {
                     // 再分派副作用事件（start/stop/disconnect）
                     val events = sess.drainEvents()
                     for (event in events) {
-                        dispatchEvent(event, peerDescription)
+                        dispatchEvent(event, peerDescription, client)
                     }
                 }
             }
         } catch (e: IOException) {
             closeReason = "连接异常：${e.message}"
         } finally {
-            teardownConnection(closeReason)
+            // 看门狗按连接归属收尾：只停自己这条连接的看门狗，绝不碰新会话的
+            watchdog?.interrupt()
+            // 带上本条连接自己的 socket：清理只允许作用于自己的连接（见 teardownConnection）
+            teardownConnection(closeReason, client)
         }
     }
 
     /** 会话事件 -> 主线程执行（start/stop 触摸编码器与采集线程，只允许主线程）。 */
-    private fun dispatchEvent(event: SessionEvent, peer: String) {
+    private fun dispatchEvent(event: SessionEvent, peer: String, client: Socket) {
         mainHandler.post {
             when (event) {
                 is SessionEvent.StartStreaming -> {
@@ -704,14 +724,19 @@ class MicCaptureService : Service() {
                     stopStreaming("PC 客户端请求停止")
                 }
                 is SessionEvent.Disconnected -> {
-                    teardownConnection("连接断开（reason ${event.reason}）")
+                    teardownConnection("连接断开（reason ${event.reason}）", client)
                 }
             }
         }
     }
 
-    /** 看门狗线程：每 5s 调一次 [WomicSession.checkHeartbeatWatchdog]，超时则关闭 socket。 */
-    private fun startWatchdog(sess: WomicSession, client: Socket) {
+    /**
+     * 看门狗线程：每 5s 调一次 [WomicSession.checkHeartbeatWatchdog]，超时则关闭 socket。
+     *
+     * 返回该线程，交给 [connectionLoop] 在 `finally` 里按**连接归属**打断——
+     * 共享字段 [watchdogThread] 可能已被新会话覆盖，不能拿来收尾旧连接。
+     */
+    private fun startWatchdog(sess: WomicSession, client: Socket): Thread {
         val thread = Thread({
             while (!Thread.currentThread().isInterrupted && !client.isClosed) {
                 try {
@@ -734,24 +759,55 @@ class MicCaptureService : Service() {
         watchdogThread = thread
         thread.isDaemon = true
         thread.start()
+        return thread
     }
 
-    /** 连接级清理：停推流、关 socket、清会话；服务器保持监听。 */
-    private fun teardownConnection(reason: String, notify: Boolean = true) {
-        stopStreaming(reason)
+    /**
+     * 连接级清理：停推流、关 socket、清会话；服务器保持监听。
+     *
+     * [owner] 是发起本次清理的那条连接自己的 socket（[connectionLoop] 传入）。
+     *
+     * **归属校验（C15 重连回归，见 logcat 实证）**：看门狗超时是"先 `close()` 旧
+     * socket，再由旧连接线程收尾"两步；在旧连接线程被唤醒（10~40ms）之前，accept
+     * 线程完全可能已经接下**新会话**并把 [connection] 换成新 socket（判定条件
+     * `existing.isClosed` 恰好被看门狗的 close 置真）。此时若仍按 [connection]
+     * 字段清理，就会把新会话的 socket 关掉、把 `session` / `negotiated*` 清零——
+     * 新连接随即在 `tcpNoDelay` 处抛 `Socket is closed`，PC 侧看到 EOF。
+     *
+     * 因此：只有"我仍是当前连接"时才清共享状态、打断看门狗/连接线程引用；
+     * 否则只关自己的 socket，不去动新会话的任何状态。
+     */
+    private fun teardownConnection(reason: String, owner: Socket? = null, notify: Boolean = true) {
+        var owned = false
+        var toClose: Socket? = null
+        synchronized(this) {
+            val current = connection
+            if (owner == null || current === owner) {
+                // 我仍是当前连接（含 owner 缺省的旧调用点）：按原语义整体清理
+                owned = true
+                toClose = current
+                connection = null
+                session = null
+                negotiatedSampleRate = 0
+                negotiatedMediaPort = -1
+                peerDescription = ""
 
-        val client = connection
-        connection = null
-        session = null
-        negotiatedSampleRate = 0
-        negotiatedMediaPort = -1
-        peerDescription = ""
+                watchdogThread?.interrupt()
+                watchdogThread = null
+                connThread?.interrupt()
+                connThread = null
+            } else {
+                // 过期清理：新会话已接管，只关自己这条（不能碰 connection/session）
+                toClose = owner
+            }
+        }
 
-        watchdogThread?.interrupt()
-        watchdogThread = null
-        connThread?.interrupt()
-        connThread = null
+        if (owned) {
+            // 推流是服务级资源（单会话）：仍归我时才停，避免把新会话的推流停掉
+            stopStreaming(reason)
+        }
 
+        val client = toClose
         if (client != null && !client.isClosed) {
             try {
                 client.close()
@@ -759,9 +815,12 @@ class MicCaptureService : Service() {
                 android.util.Log.w(TAG, "关闭连接异常：${t.message}")
             }
         }
-        android.util.Log.i(TAG, "连接已清理：$reason")
+        android.util.Log.i(
+            TAG,
+            if (owned) "连接已清理：$reason" else "过期连接清理（新会话已接管，不动其状态）：$reason"
+        )
 
-        if (notify && isRunning) {
+        if (owned && notify && isRunning) {
             notifyState(STATE_LISTENING, "等待 PC 连接 · 手机 ${listeningAddress()}")
             updateNotification("等待 PC 连接 · ${listeningAddress()}")
         }
@@ -894,8 +953,16 @@ class MicCaptureService : Service() {
         var shortReads = 0L
         var lastLevelPostMs = 0L
         var lastNotifyMs = 0L
-        var tonePhase = 0.0
-        val toneInc = 2.0 * PI * TONE_FREQUENCY_HZ / actualSampleRate.coerceAtLeast(1)
+
+        // 调试音：合成器（相位跨帧连续）+ 节奏器（绝对时间轴，R-22）。
+        // 真实麦克风模式由 AudioRecord.read() 提供硬件时钟，不需要节奏器——
+        // 这也是"切麦克风就干净、开调试音就爆音"的分水岭。
+        val toneGen = ToneGenerator(
+            sampleRate = actualSampleRate.coerceAtLeast(1),
+            frequencyHz = TONE_FREQUENCY_HZ,
+            amplitude = TONE_AMPLITUDE
+        )
+        val pacer = FramePacer(frameMs = Defaults.FRAME_MS.toLong())
 
         while (!Thread.currentThread().isInterrupted) {
             // 硬件变化（插拔耳机/USB 声卡/蓝牙）或采集选项变更（UI 推送）：
@@ -930,16 +997,12 @@ class MicCaptureService : Service() {
             val rec = recorder
             val read: Int
             if (debugTone || rec == null) {
-                // 调试音：合成 440Hz 正弦，按帧长睡眠模拟实时节奏
-                var i = 0
-                while (i < framesPerPacket) {
-                    pcm[i] = (sin(tonePhase) * TONE_AMPLITUDE * 32767.0).toInt().toShort()
-                    tonePhase += toneInc
-                    if (tonePhase > 2.0 * PI) tonePhase -= 2.0 * PI
-                    i++
-                }
-                read = framesPerPacket
-                SystemClock.sleep(Defaults.FRAME_MS.toLong())
+                // 调试音：合成 440Hz 正弦（相位跨帧连续），按**绝对时间轴**发帧。
+                // 旧实现是"固定 sleep(FRAME_MS)"，没算编码+组包+发送耗时 → 每帧实际
+                // 周期 = 20ms + 处理耗时 → 慢于实时 5~15% → PC 环形缓冲被抽干 →
+                // 周期性欠载爆音（R-22）。现在由 FramePacer 负责补足到 20ms/帧。
+                read = toneGen.fill(pcm, framesPerPacket)
+                pacer.awaitNextFrame()
             } else {
                 // 阻塞读取：没有数据时线程挂起，不占用 CPU
                 read = rec.read(pcm, 0, framesPerPacket)
@@ -1449,5 +1512,139 @@ class MicCaptureService : Service() {
         mainHandler.post {
             listener?.onState(state, detail)
         }
+    }
+}
+
+// ------------------------------------------------------------------
+// 调试音：节奏器 + 合成器（R-22）
+//
+// 两个小类放在本文件（而非各开一个文件）是为了把 R-22 的改动面收在
+// MicCaptureService.kt 内；它们是**纯逻辑**（时钟与 sleep 注入为函数），
+// 因此可以用假时钟在 JVM 单测里精确验证（见 app/src/test/.../
+// FramePacerTest.kt、ToneGeneratorTest.kt）。
+// ------------------------------------------------------------------
+
+/**
+ * 帧节奏器：把"每帧周期"钉在**绝对时间轴**上（R-22 调试音爆音修复）。
+ *
+ * 旧实现的缺陷（用户真机实测：PC 端周期性爆音，调缓冲 26/60/120 都一样）：
+ * 调试音模式每帧只 `sleep(FRAME_MS)`，**不含编码 + 组包 + 发送的耗时**，
+ * 于是实际帧周期 = 20ms + 处理耗时（约 1~3ms）→ 平均慢于实时 5~15% → PC 端
+ * 环形缓冲被逐渐抽干 → 周期性欠载爆音。真实麦克风模式由 `AudioRecord.read()`
+ * 提供硬件时钟，天然是实时的——这正是"切麦克风就干净"的原因。
+ *
+ * 修复策略：
+ *  1. **绝对时间轴**：`nextDeadline += frameMs`，`wait = deadline - now`；
+ *     `wait > 0` 才睡，否则**立即补发且不追睡**（不累积欠账、不雪崩连发）；
+ *  2. **重同步**：落后超过 [RESYNC_FRAMES] 帧（切后台 / GC 卡顿 / 系统挂起）
+ *     时把时间轴直接拉回 `now`，避免一次性补发十几帧把 PC 缓冲灌爆；
+ *  3. 时钟与 sleep 注入为函数 → 单测可用假时钟精确断言。
+ *
+ * 只调节奏，不碰协议字段（`seq` / `ts` 的生成逻辑完全不变）。
+ */
+internal class FramePacer(
+    private val frameMs: Long,
+    private val now: () -> Long = { SystemClock.elapsedRealtime() },
+    private val sleep: (Long) -> Unit = { ms -> if (ms > 0) SystemClock.sleep(ms) }
+) {
+    init {
+        require(frameMs > 0L) { "frameMs 必须为正数（实际 $frameMs）" }
+    }
+
+    /** 落后超过该毫秒数即重同步时间轴。 */
+    private val resyncThresholdMs: Long = frameMs * RESYNC_FRAMES
+
+    private var started: Boolean = false
+    private var nextDeadlineMs: Long = 0L
+
+    /** 已发出的帧数（诊断用）。 */
+    var frames: Long = 0L
+        private set
+
+    /** 发生重同步的次数（诊断用）。 */
+    var resyncs: Long = 0L
+        private set
+
+    /**
+     * 等到本帧截止时刻，然后把时间轴推进一帧。
+     *
+     * @return 本帧实际睡眠的毫秒数（`0` = 已落后、立即补发，不追睡）。
+     */
+    fun awaitNextFrame(): Long {
+        val current = now()
+        if (!started) {
+            // 首帧立刻产出（不预睡），时间轴从"现在 + 一帧"起算
+            started = true
+            nextDeadlineMs = current + frameMs
+            frames++
+            return 0L
+        }
+
+        val wait = nextDeadlineMs - current
+        if (wait > 0L) {
+            sleep(wait)
+        }
+
+        val after = now()
+        nextDeadlineMs += frameMs
+        if (after - nextDeadlineMs > resyncThresholdMs) {
+            // 长时间落后：时间轴重同步到"当前"，不追补历史欠账
+            nextDeadlineMs = after + frameMs
+            resyncs++
+        }
+        frames++
+        return wait.coerceAtLeast(0L)
+    }
+
+    private companion object {
+        /** 落后帧数阈值：超过 3 帧即重同步（3 × 20ms = 60ms）。 */
+        const val RESYNC_FRAMES: Long = 3L
+    }
+}
+
+/**
+ * 调试音合成器（440Hz 正弦，R-22）。
+ *
+ * **相位跨帧连续**：相位累加器在实例上、不按帧重置，因此帧边界处不会出现
+ * 跳变——相邻样本差不超过一个采样步长（单测 proof：见 ToneGeneratorTest
+ * 「帧边界无跳变 + 第 k 个样本等于解析式」）。
+ *
+ * 与旧实现的差别只在"可以被单测直接调用"：波形公式与幅度完全一致
+ * （`sin(phase) * amplitude * 32767`，`phase += 2π·f/sr`，超 2π 回卷）。
+ */
+internal class ToneGenerator(
+    private val sampleRate: Int,
+    private val frequencyHz: Double = 440.0,
+    private val amplitude: Double = 0.3
+) {
+    init {
+        require(sampleRate > 0) { "sampleRate 必须为正数（实际 $sampleRate）" }
+    }
+
+    /** 每个样本的相位增量（rad）。 */
+    private val increment: Double = 2.0 * PI * frequencyHz / sampleRate
+
+    private var phase: Double = 0.0
+
+    /** 已生成的样本总数（= 当前相位对应的全局样本序号，供单测断言）。 */
+    var generatedSamples: Long = 0L
+        private set
+
+    /**
+     * 生成 [count] 个样本写入 [out]（从 [offset] 开始）。
+     *
+     * @return 实际写入的样本数（受 [out] 容量限制）。
+     */
+    fun fill(out: ShortArray, count: Int, offset: Int = 0): Int {
+        val n = count.coerceAtMost(out.size - offset)
+        var i = 0
+        while (i < n) {
+            out[offset + i] = (sin(phase) * amplitude * 32767.0).toInt().toShort()
+            phase += increment
+            if (phase > 2.0 * PI) phase -= 2.0 * PI
+            generatedSamples++
+            i++
+        }
+        return n
     }
 }

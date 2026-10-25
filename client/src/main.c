@@ -57,6 +57,24 @@ void ui_toggle_theme(void)
 static int rate_idx_of(int seg) { return seg == 0 ? 2 : seg == 1 ? 1 : 0; }
 static int buf_ms_of(int idx) { return idx == 0 ? 26 : idx == 1 ? 60 : 120; }
 
+/* 读输入框文本，且**不允许读到被截断的内容**（D-01）。
+ * GetWindowTextW 到不了的长度会静默截断，截断后再解析就会出现
+ * 「框里显示 0000000000008125，实际连 812」这种填/连不一致 —— 这正是
+ * 不静默纪律要挡的。所以先用 GetWindowTextLengthW 判长，太长就交给
+ * 调用方按「非法」处理，而不是悄悄用前半段。
+ * 返回值：1 = 正常读到（可能为空串）；0 = 文本过长（buf 已被置空）。 */
+static int read_edit_text(HWND h, wchar_t *buf, int cap)
+{
+    int n;
+    if (!buf || cap <= 0) return 0;
+    buf[0] = 0;
+    if (!h) return 1;                          /* 控件还没建好：当空处理 */
+    n = GetWindowTextLengthW(h);
+    if (n >= cap - 1) return 0;                /* 过长：不读，避免半截数字 */
+    GetWindowTextW(h, buf, cap);
+    return 1;
+}
+
 static void toggle_connection(void)
 {
     if (g_ui.running) {
@@ -68,29 +86,57 @@ static void toggle_connection(void)
         return;
     }
     {
-        wchar_t host[64] = { 0 }, port[16] = { 0 }, mp[16] = { 0 };
+        wchar_t host[64] = { 0 }, port[32] = { 0 }, mp[32] = { 0 };
         char hostA[96];
-        int cp, media = 0;
+        int cp = 8125, pr, media = 0, port_defaulted = 0;
         GetWindowTextW(g_ui.edit_host, host, 64);
-        GetWindowTextW(g_ui.edit_port, port, 16);
         WideCharToMultiByte(CP_UTF8, 0, host, -1, hostA, sizeof(hostA), NULL, NULL);
-        cp = _wtoi(port);
-        if (cp <= 0) cp = 8125;
         if (!hostA[0]) {
             ui_log_add("请先输入手机地址", 1);
             g_dirty = 1;
             return;
         }
-        /* 媒体端口：留空 = 随机（默认）；填了就固定，非法值当场拒绝 */
+        /* 控制端口（D-01）：空 = 默认 8125 但必须明示；非空且非法 = 明确拒绝。
+         * 这里不再有 `_wtoi` + `cp<=0 → 8125` 的静默回退，也不让 engine 里的
+         * htons((u_short)port) 截断兜底 —— 99999 变 34463、65536 变 0 那种
+         * 「填的和连的不是一个端口」正是本缺陷要消灭的。 */
+        if (!read_edit_text(g_ui.edit_port, port, 32)) {
+            ui_log_add("控制端口须为 1-65535 的整数（默认 8125）", 1);
+            g_dirty = 1;
+            return;
+        }
+        pr = cli_parse_port(port, &cp);
+        if (pr == 0) {
+            cp = 8125;
+            port_defaulted = 1;       /* 空=默认可以，但下面的日志必须明示 */
+        } else if (pr < 0) {
+            ui_log_add("控制端口须为 1-65535 的整数（默认 8125）", 1);
+            g_dirty = 1;
+            return;
+        }
+        /* 媒体端口：留空 = 随机（默认）；填了就固定，非法值当场拒绝。
+         * 与控制端口共用同一个解析器（cli_parse_port），两种口径从此不会漂移：
+         *   · 空 → 0（随机分配，与原行为一致）
+         *   · 1..65535 → 固定
+         *   · 其他（0/负数/非数字/超范围/溢出/尾随垃圾/过长）→ 拒绝 */
         if (g_ui.edit_media) {
-            GetWindowTextW(g_ui.edit_media, mp, 16);
-            media = _wtoi(mp);
-            if (mp[0] && (media < 1 || media > 65535)) {
+            int mv = 0, mpr;
+            if (!read_edit_text(g_ui.edit_media, mp, 32)) {
                 ui_log_add("媒体端口须留空或填 1..65535（留空=随机分配）", 1);
                 g_dirty = 1;
                 return;
             }
+            mpr = cli_parse_port(mp, &mv);
+            if (mpr < 0) {
+                ui_log_add("媒体端口须留空或填 1..65535（留空=随机分配）", 1);
+                g_dirty = 1;
+                return;
+            }
+            media = (mpr == 1) ? mv : 0;
         }
+        /* 所有校验都过了才说「用了默认端口」：否则被媒体端口拦下时会留下
+         * 一行让人误以为连接已发起的日志。 */
+        if (port_defaulted) ui_log_add("未填控制端口，使用默认 8125", 0);
         /* 驱动未就绪时 GUI 主按钮已置灰（D-04）；键盘/CLI 路径走到这里时
          * 保留既有的「只做协议与统计、不出声」诊断模式，并把话说清楚。 */
         if (g_ui.drv.state != DRV_READY)
@@ -102,7 +148,7 @@ static void toggle_connection(void)
             /* 新会话：计数 +1，历史与峰值归零（D-08/D-12） */
             g_ui.conn_count++;
             g_ui.hist_count = 0;
-            g_ui.kbps_peak = g_ui.lat_peak = 0;
+            g_ui.kbps_peak = g_ui.jit_peak = 0;
             g_ui.lost_peak = 0.0f;
             ui_log_add("正在建立会话…", 0);
         } else {
@@ -192,6 +238,7 @@ void ui_on_click(int id, int x, int y)
             if (pos < 0) { pos = 0; }
             if (pos > 1000) { pos = 1000; }
             g_ui.gain = ui_pos_to_gain(pos);
+            eng_set_gain(g_ui.gain);   /* 实时生效（旧实现要等下次连接） */
         }
     }
     ui_layout_compute();
@@ -296,6 +343,15 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (st.state == ST_ERROR) ui_log_add(st.last_error, 1);
             g_dirty = 1;
         }
+        /* worker 自行结束（连接失败 / 对端断开）后回收线程与设备资源。
+         * 必须**每个节拍都试**，不能只在上面那一拍试一次：worker 是先把
+         * state 置成 ST_ERROR 再去收尾（devio_stop/关套接字），那一拍它
+         * 往往还没真正退出，eng_reap() 的 WaitForSingleObject(0) 会超时返回；
+         * 而此后 g_ui.running 已经是 0，那一拍就再也不会重来 —— g_run 永久
+         * 留在 1，下一次 eng_start() 在首行 `if (g_run) return 0;` 处立刻失败，
+         * 用户看到的是「启动引擎失败」且没有原因。
+         * eng_reap() 幂等，且线程还在跑时直接返回，所以这样反复调用是安全的。 */
+        if (!g_ui.running) eng_reap();
         ui_meter_update(&st, g_ui.running);
 
         /* ---- D-08：历史采样（约 208ms/柱，10 秒 48 柱）---- */
@@ -327,7 +383,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             g_ui.stat_half = 0;
             g_ui.st_disp = st;
             if (st.kbps > g_ui.kbps_peak) g_ui.kbps_peak = st.kbps;
-            if (st.latency_ms > g_ui.lat_peak) g_ui.lat_peak = st.latency_ms;
+            if (st.jitter_ms > g_ui.jit_peak) g_ui.jit_peak = st.jitter_ms;
             lp = (st.frames + st.lost)
                  ? (double)st.lost * 100.0 / (double)(st.frames + st.lost) : 0.0;
             if (lp > g_ui.lost_peak) g_ui.lost_peak = (float)lp;
@@ -421,6 +477,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (pos < 0) { pos = 0; }
             if (pos > 1000) { pos = 1000; }
             g_ui.gain = ui_pos_to_gain(pos);
+            eng_set_gain(g_ui.gain);   /* 实时生效（旧实现要等下次连接） */
             InvalidateRect(hwnd, NULL, FALSE);
         }
         SetCursor(LoadCursorW(NULL, (LPCWSTR)((h == ID_SLIDER) ? IDC_SIZEWE :
@@ -483,12 +540,14 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return HTCLIENT;
     }
     case WM_GETMINMAXINFO: {
-        /* 最小窗口 900×560（逻辑像素）：两列布局在该尺寸下不破版 */
+        /* 最小窗口 900×560（逻辑像素）：两列布局在该尺寸下不破版。
+         * 本窗口自绘标题栏（WM_NCCALCSIZE 返回 0，客户区 = 整窗），所以
+         * 「窗口尺寸」与「客户区尺寸」是同一个数 —— 这里**不能**再套
+         * AdjustWindowRectEx 加边框补偿，否则客户区会比规格大一圈（D-03：
+         * 曾得到 916×599），与「最小客户区 900×560」的验收口径不符。 */
         MINMAXINFO *mm = (MINMAXINFO *)lp;
-        RECT wr = { 0, 0, sd(900), sd(560) };
-        AdjustWindowRectEx(&wr, WS_OVERLAPPEDWINDOW, FALSE, 0);
-        mm->ptMinTrackSize.x = wr.right - wr.left;
-        mm->ptMinTrackSize.y = wr.bottom - wr.top;
+        mm->ptMinTrackSize.x = sd(900);
+        mm->ptMinTrackSize.y = sd(560);
         return 0;
     }
     case WM_DESTROY:

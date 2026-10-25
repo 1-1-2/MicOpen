@@ -72,14 +72,15 @@ import com.miclink.open.ui.theme.WomicTheme
  *
  * @param vm 主界面状态容器；
  * @param onStartClicked 启动服务（含权限申请流程，由 Activity 实现）；
- * @param onOpenCaptureSettings 跳转采集设置（音源 / 输入设备 / 高级）；
+ * @param onOpenCaptureSettings 跳转采集设置，参数为落点锚点（[CaptureFocus]：
+ *   「音源」→ 输入卡、「系统降噪」→ 系统效果卡，D-05）；
  * @param onOpenAppearance 跳转外观页。
  */
 @Composable
 fun HomeScreen(
     vm: MainViewModel,
     onStartClicked: () -> Unit,
-    onOpenCaptureSettings: () -> Unit,
+    onOpenCaptureSettings: (String) -> Unit,
     onOpenAppearance: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -153,20 +154,13 @@ private fun StatusSection(
 
         Spacer(Modifier.height(16.dp))
 
-        // ② 分行字段四行（禁「·」分隔）：传输方式 / 延迟 / 丢包 / 时长
-        // 诚实性：延迟与丢包 app 不测量，恒显示「—」，不造假遥测。
+        // ② 分行字段（禁「·」分隔）：只保留**有真实来源**的字段。
+        // R-20：延迟 / 丢包两行已删除——app 侧没有测量通道，摆两行恒为「—」的
+        // 伪遥测字段只会误导用户（诚实性纪律：没有来源就不要有字段）。
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             StatusFieldRow(
                 label = stringResource(R.string.home_field_transport),
                 value = state.transport.ifBlank { stringResource(R.string.home_value_unknown) }
-            )
-            StatusFieldRow(
-                label = stringResource(R.string.home_field_latency),
-                value = stringResource(R.string.home_value_unknown)
-            )
-            StatusFieldRow(
-                label = stringResource(R.string.home_field_loss),
-                value = stringResource(R.string.home_value_unknown)
             )
             StatusFieldRow(
                 label = stringResource(R.string.home_field_duration),
@@ -283,23 +277,32 @@ private fun MainActionButton(
     val shape = RoundedCornerShape(8.dp)
     val glowAlpha = rememberBreathingGlow(enabled = running)
 
+    // R-16b：容器高度**恒为 60dp**（发光层与按钮都常驻），呼吸动画只作用于
+    // 绘制层的 alpha，绝不参与布局。
+    //
+    // 旧实现 `if (running && glowAlpha > 0.001f)` 会把 60dp 的发光层在 alpha
+    // 归零时**移出组合** → 容器 60dp → 48dp；下一轮插回来又 48 → 60：
+    // 每 1.2s 伸缩 12dp，用户看到"页面每隔几秒跳一下"。
+    // 纪律：任何动画只许改绘制（alpha / 变换 / 颜色），不许改布局尺寸。
     Box(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(60.dp),
         contentAlignment = Alignment.Center
     ) {
-        // 呼吸外发光层：比按钮大一圈 + 羽化；alpha 归零时不渲染（省无效模糊）
-        if (running && glowAlpha > 0.001f) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(60.dp)
-                    .blur(16.dp)
-                    .background(
-                        color = tokens.err.copy(alpha = glowAlpha),
-                        shape = RoundedCornerShape(12.dp)
-                    )
-            )
-        }
+        // 呼吸外发光层：常驻组合，只改 alpha（0 时不可见，但**不退出布局**）。
+        // 空闲态/alpha 归零时连 blur 都不挂，省掉无意义的模糊开销。
+        val glowVisible = running && glowAlpha > 0.001f
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(60.dp)
+                .then(if (glowVisible) Modifier.blur(16.dp) else Modifier)
+                .background(
+                    color = tokens.err.copy(alpha = if (glowVisible) glowAlpha else 0f),
+                    shape = RoundedCornerShape(12.dp)
+                )
+        )
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -425,14 +428,15 @@ private fun volumeDb(volume: Int, muteLabel: String): String = when {
 private fun SettingsSummarySection(
     state: MainUiState,
     themeState: ThemeState,
-    onOpenCaptureSettings: () -> Unit,
+    onOpenCaptureSettings: (String) -> Unit,
     onOpenAppearance: () -> Unit
 ) {
     SectionCard {
         SettingsNavRow(
             label = stringResource(R.string.home_row_source),
             value = audioSourceLabel(state.capture.audioSource),
-            onClick = onOpenCaptureSettings
+            // D-05：落到输入卡（音源 / 输入设备）
+            onClick = { onOpenCaptureSettings(CaptureFocus.SOURCE) }
         )
         CardDivider()
         SettingsNavRow(
@@ -444,7 +448,8 @@ private fun SettingsSummarySection(
                     R.string.home_value_off
                 }
             ),
-            onClick = onOpenCaptureSettings
+            // D-05：落到系统效果卡（此前与「音源」同落点，停在页首）
+            onClick = { onOpenCaptureSettings(CaptureFocus.EFFECTS) }
         )
         CardDivider()
         SettingsNavRow(
