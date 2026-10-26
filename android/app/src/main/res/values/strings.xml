@@ -25,6 +25,9 @@
     <!-- 地址行的无障碍标签：可见文本只有地址本身，朗读时补上用途（CI 断言同源） -->
     <string name="phone_address">手机地址</string>
 
+    <!-- ==================== 「最近 10 秒」双层波形（R-14/R-15） ==================== -->
+    <string name="waveform_caption">最近 10 秒</string>
+
     <!-- ==================== 主页音量卡（D-18：协议 0-9 十档点轨 + 静音开关） ==================== -->
     <string name="home_volume_title">推流音量</string>
     <string name="home_volume_hint">手机端音源档位（协议 0–9）</string>
@@ -41,12 +44,12 @@
     <string name="home_value_on">开</string>
     <string name="home_value_off">关</string>
 
-    <!-- ==================== 抽屉导航 ==================== -->
-    <string name="nav_home">主页</string>
-    <string name="nav_capture">采集设置</string>
+    <!-- ==================== 顶部三段导航（R-12：抽屉已移除） ==================== -->
+    <string name="tab_connect">连接</string>
+    <string name="tab_source">音源</string>
+    <string name="tab_advanced">高级</string>
     <string name="nav_appearance">外观</string>
     <string name="nav_about">关于与帮助</string>
-    <string name="nav_open_drawer">打开导航抽屉</string>
 
     <!-- ==================== 采集设置（D-19/D-20：chips 化；D-21：高级卡） ==================== -->
     <string name="capture_group_input">输入</string>
