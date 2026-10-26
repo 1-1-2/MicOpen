@@ -157,7 +157,7 @@ typedef struct {
     int      rate;            /* 协商采样率（8k/16k/48k） */
     int      rate_out;        /* 灌给驱动的采样率（恒 48000） */
     int      buffer_ms;       /* 环形缓冲档位 26/60/120 */
-    int      gain;            /* 本地增益 0..200 (%) */
+    int      gain_db10;       /* 本地增益，单位 0.1 dB（-600..+60）；% 只在 UI 反算显示 */
     uint64_t frames;          /* 收到帧数 */
     uint64_t bytes;           /* 收到字节 */
     int      media_port;      /* 102 里上报的 UDP 媒体端口（0 = 尚未绑定） */
@@ -181,6 +181,12 @@ typedef struct {
     char     opus_src[16];    /* static / dll / none */
     char     last_error[160];
     DWORD    started_at;
+    /* R-38w 对账通道（旁路 UDP media_port+1）：
+     *   0 未启用（side socket bind 失败 / 未协商）
+     *   1 正常（收到过探针并已回 report）
+     *   2 对端未回执（我们开着，但对方一直不发探针） */
+    int      echo_state;
+    int      echo_probes;     /* 收到的探针数 */
 } EngineStats;
 
 /* 引擎线程生命周期 */
@@ -195,7 +201,7 @@ void eng_stop(void);
 void eng_reap(void);
 void eng_snapshot(EngineStats *out);   /* 线程安全快照 */
 int  eng_device_available(void);       /* 不再独立开句柄：返回 devio_is_open() */
-void eng_set_monitor(int on);          /* 本地监听（预留，当前无 waveOut 实现） */
+
 /* 静音（D-06 静音行）：真实生效 —— 灌入驱动前把 PCM 零填充，
  * 电平表照常显示输入电平（静音只截输出，不变红）。 */
 void eng_set_mute(int on);
@@ -203,8 +209,13 @@ void eng_set_mute(int on);
  * 跨网络/过防火墙时必须固定，否则手机端无从放行。必须在 eng_start 之前调用。 */
 int  eng_set_media_port(int port);
 int  eng_media_port(void);
-/* 本地增益 0..200（%），运行中生效（滑杆拖动即时听到）。返回实际值（已钳制）。 */
-int  eng_set_gain(int gain_pct);
+/* 本地增益：单位 0.1 dB，范围 -600..+60（-60.0..+6.0 dB），运行中生效。
+ * 内部按 dB 存：倍率 = pow(10, dB/20)，-60 dB 仍是 0.001 倍（不是静音）。
+ * 静音只由 eng_set_mute() 表达，不再用"增益 0"表示。返回实际值（已钳制）。 */
+int  eng_set_gain_db(int db10);
+/* 监听（R-39）：把灌给驱动的同一份处理后 PCM 再送系统默认输出（waveOut）。
+ * 返回 1 = 已开启，0 = 打开失败（无输出设备等，UI 应回弹开关并记 WARN）。 */
+int  eng_set_monitor(int on);
 void eng_set_feed_mode(int mode);      /* DEV_FEED_IOCTL（默认）/ DEV_FEED_WRITE */
 
 /* 日志回调：引擎线程调用，UI 通过 PostMessage 转投 */
@@ -242,6 +253,7 @@ typedef struct {
     int         theme_set;
     int         feed_write;   /* --feed write：灌音走 WriteFile 而不是 IOCTL */
     int         console;      /* 输出是否需要走 stdout（已挂上控制台） */
+    int         gain_table;   /* --gain-table：打印增益映射表后退出（CI/回归用） */
     const wchar_t *driver_pack;  /* --driver-pack <dir> */
     int         argc;
     wchar_t   **argv;
@@ -281,11 +293,16 @@ typedef struct {
     int   content_h;           /* 内容总高（布局后得出） */
     int   hover, pressed;
     int   drag_slider;
+    int   monitor;             /* R-39 监听开关（与静音同形态） */
+    int   autorec;             /* R-27 自动重连开关（默认关） */
+    int   rc_count;            /* 本次断线后已重试次数（成功后归零） */
+    int   rc_armed;            /* 1 = 上次会话非用户主动断开，可以自动重连 */
+    DWORD rc_next;             /* 下一次重试的时刻（GetTickCount） */
     int   hover_fade;          /* D-10：hover 描边过渡 0..1000（T1 120ms） */
     int   hover_fade_id;       /* 正在过渡的命中 id */
     int   seg_rate;            /* 0 48k 1 16k 2 8k */
     int   buf_idx;             /* 0 26ms 1 60ms 2 120ms */
-    int   gain;                /* 0..200 % */
+    int   gain_db10;           /* 本地增益，0.1 dB（-600..+60） */
     int   dark;
     int   running;
     int   transport;           /* 0 Wi-Fi（默认且唯一已实现）/1 Wi-Fi 直连 /2 蓝牙 /3 USB */
@@ -317,6 +334,7 @@ enum {
     ID_CONN,
     ID_TRANS0, ID_TRANS1, ID_TRANS2, ID_TRANS3,
     ID_MUTE,
+    ID_MONITOR, ID_AUTOREC,
     ID_SLIDER,
     ID_INSTALL, ID_OPENSET, ID_UNINSTALL, ID_HELP,
     ID_EXP_AUDIO, ID_EXP_STATS, ID_EXP_LOG,

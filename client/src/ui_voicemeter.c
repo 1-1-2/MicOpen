@@ -380,7 +380,7 @@ static void draw_gain(HDC dc, RECT card)
     int lw, rw, avail = x1 - x0;
     RECT lr;
 
-    ui_gain_reading(rd, 48, g_ui.gain);
+    ui_gain_reading(rd, 48, g_ui.gain_db10);
     rw = ui_measure_text(rd, ui_font(14, FW_NORMAL, 1));
     lw = ui_measure_text(lbl, ui_font(14, FW_NORMAL, 0));
     if (lw + rw + sd(12) > avail) { lbl = lbl_mid;  lw = ui_measure_text(lbl, ui_font(14, FW_NORMAL, 0)); }
@@ -392,7 +392,16 @@ static void draw_gain(HDC dc, RECT card)
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
     /* 滑杆：轨道 6 胶囊 bg-sunken、填充 accent、拇指 16 白底 Rfull */
-    ui_slider(dc, g_lo.slider, ui_gain_pos(g_ui.gain), ID_SLIDER);
+    ui_slider(dc, g_lo.slider, ui_gain_pos(g_ui.gain_db10), ID_SLIDER);
+    /* R-32：吸附时对应刻度高亮 8px（accent 短竖线，画在滑杆上方） */
+    {
+        int sn = ui_gain_snap_target(g_ui.gain_db10);
+        if (sn != 1000) {
+            int sx = x0 + (x1 - x0) * ui_gain_pos(sn) / 1000;
+            ui_line(dc, sx, g_lo.slider.top - sd(7), sx,
+                    g_lo.slider.top - sd(7) + sd(8), g_th.accent, 2.0, 255);
+        }
+    }
     /* 0 dB 刻度：90.9% 处 1.5×12 accent 竖线（D-07） */
     {
         int zx = x0 + (x1 - x0) * 909 / 1000;
@@ -415,14 +424,29 @@ static void draw_gain(HDC dc, RECT card)
     }
 }
 
-/* ---------------------------------------------------------------- 静音行 */
-static void draw_mute_row(HDC dc)
+/* ------------------------------------------- 底行：静音 / 监听 / 自动重连 */
+/* 三个开关同形态（52×32），标签画在各自开关左侧（右对齐贴开关 6px）。
+ * 静音 = 输出截断（D-06）；监听 = 同一份处理后样本再送系统默认输出（R-39）；
+ * 重连 = 非用户主动断开时 0.5 s 自动重试（R-27）。 */
+static void draw_switch_row(HDC dc)
 {
-    RECT sw = g_lo.sw_mute;
-    RECT lr = { g_lo.bar_x0, sw.top, g_lo.bar_x0 + sd(200), sw.bottom };
-    ui_text(dc, lr, L"静音", ui_font(14, FW_NORMAL, 0), g_th.text,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    ui_switch(dc, sw, g_ui.mute);
+    struct { RECT r; const wchar_t *lbl; int on; } it[3];
+    HFONT f = ui_font(14, FW_NORMAL, 0);
+    int i;
+
+    it[0].r = g_lo.sw_mute;   it[0].lbl = L"静音"; it[0].on = g_ui.mute;
+    it[1].r = g_lo.sw_mon;    it[1].lbl = L"监听"; it[1].on = g_ui.monitor;
+    it[2].r = g_lo.sw_autorec; it[2].lbl = L"重连"; it[2].on = g_ui.autorec;
+
+    for (i = 0; i < 3; i++) {
+        int lw = ui_measure_text(it[i].lbl, f);
+        RECT lr = { it[i].r.left - sd(6) - lw, it[i].r.top,
+                    it[i].r.left - sd(6), it[i].r.bottom };
+        ui_text(dc, lr, it[i].lbl, f,
+                it[i].on ? g_th.text : g_th.text_dim,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        ui_switch(dc, it[i].r, it[i].on);
+    }
 }
 
 /* ---------------------------------------------------------------- 整卡 */
@@ -451,6 +475,23 @@ void ui_meter_draw(HDC dc, RECT r)
         ui_text(dc, (RECT){ r.right - ui_pad() - vw, r.top + sd(12),
                             r.right - ui_pad(), r.top + sd(32) },
                 pv, vf, g_th.text, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+        /* R-38w 回执状态：正常 / 未启用 / 未回执 —— 贴着「峰值」左侧 */
+        {
+            const wchar_t *et;
+            COLORREF ec;
+            int ew, px;
+            switch (g_ui.st_disp.echo_state) {
+            case 1:  et = L"回执 正常";   ec = g_th.ok;       break;
+            case 2:  et = L"回执 未回执"; ec = g_th.warn;     break;
+            default: et = L"回执 未启用"; ec = g_th.text_mute; break;
+            }
+            ew = ui_measure_text(et, ui_font(11, FW_NORMAL, 0));
+            px = r.right - ui_pad() - vw - pw - sd(14) - ew;
+            ui_text(dc, (RECT){ px, r.top + sd(12), px + ew, r.top + sd(32) },
+                    et, ui_font(11, FW_NORMAL, 0), ec,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        }
     }
 
     /* hint（12/16 text-2） */
@@ -470,5 +511,5 @@ void ui_meter_draw(HDC dc, RECT r)
         ui_line(dc, g_lo.bar_x0, dy, g_lo.bar_x1, dy, g_th.stroke, 1.0, 255);
     }
     draw_gain(dc, r);
-    draw_mute_row(dc);
+    draw_switch_row(dc);
 }

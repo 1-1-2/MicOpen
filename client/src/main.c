@@ -77,16 +77,12 @@ static int read_edit_text(HWND h, wchar_t *buf, int cap)
     return 1;
 }
 
-static void toggle_connection(void)
+/* 发起一次会话。manual=1 是用户点「连接」（成功/失败都会"武装"自动重连）；
+ * manual=0 是 R-27 的自动重试（不重复刷日志、不重置重试计数）。
+ * 返回 1 = 引擎线程已启动。 */
+static int connect_session(int manual)
 {
-    if (g_ui.running) {
-        eng_stop();
-        g_ui.running = 0;
-        g_ui.disc_at = GetTickCount();      /* D-08：断开时刻（10s 后清空历史） */
-        ui_log_add("已断开连接", 0);
-        g_dirty = 1;
-        return;
-    }
+    if (g_ui.running) return 0;
     {
         wchar_t host[64] = { 0 }, port[32] = { 0 }, mp[32] = { 0 };
         char hostA[96];
@@ -96,7 +92,7 @@ static void toggle_connection(void)
         if (!hostA[0]) {
             ui_log_add("请先输入手机地址", 1);
             g_dirty = 1;
-            return;
+            return 0;
         }
         /* 控制端口（D-01）：空 = 默认 8125 但必须明示；非空且非法 = 明确拒绝。
          * 这里不再有 `_wtoi` + `cp<=0 → 8125` 的静默回退，也不让 engine 里的
@@ -105,7 +101,7 @@ static void toggle_connection(void)
         if (!read_edit_text(g_ui.edit_port, port, 32)) {
             ui_log_add("控制端口须为 1-65535 的整数（默认 8125）", 1);
             g_dirty = 1;
-            return;
+            return 0;
         }
         pr = cli_parse_port(port, &cp);
         if (pr == 0) {
@@ -114,7 +110,7 @@ static void toggle_connection(void)
         } else if (pr < 0) {
             ui_log_add("控制端口须为 1-65535 的整数（默认 8125）", 1);
             g_dirty = 1;
-            return;
+            return 0;
         }
         /* 媒体端口：留空 = 随机（默认）；填了就固定，非法值当场拒绝。
          * 与控制端口共用同一个解析器（cli_parse_port），两种口径从此不会漂移：
@@ -126,37 +122,62 @@ static void toggle_connection(void)
             if (!read_edit_text(g_ui.edit_media, mp, 32)) {
                 ui_log_add("媒体端口须留空或填 1..65535（留空=随机分配）", 1);
                 g_dirty = 1;
-                return;
+                return 0;
             }
             mpr = cli_parse_port(mp, &mv);
             if (mpr < 0) {
                 ui_log_add("媒体端口须留空或填 1..65535（留空=随机分配）", 1);
                 g_dirty = 1;
-                return;
+                return 0;
             }
             media = (mpr == 1) ? mv : 0;
         }
         /* 所有校验都过了才说「用了默认端口」：否则被媒体端口拦下时会留下
          * 一行让人误以为连接已发起的日志。 */
-        if (port_defaulted) ui_log_add("未填控制端口，使用默认 8125", 0);
+        if (port_defaulted && manual) ui_log_add("未填控制端口，使用默认 8125", 0);
         /* 驱动未就绪时 GUI 主按钮已置灰（D-04）；键盘/CLI 路径走到这里时
          * 保留既有的「只做协议与统计、不出声」诊断模式，并把话说清楚。 */
-        if (g_ui.drv.state != DRV_READY)
+        if (g_ui.drv.state != DRV_READY && manual)
             ui_log_add("提示：驱动未就绪，将只做协议与统计，不出声", 0);
         eng_set_media_port(media);
         g_ui.running = eng_start(hostA, cp, rate_idx_of(g_ui.seg_rate),
-                                 buf_ms_of(g_ui.buf_idx), g_ui.gain);
+                                 buf_ms_of(g_ui.buf_idx), g_ui.gain_db10);
         if (g_ui.running) {
             /* 新会话：计数 +1，历史与峰值归零（D-08/D-12） */
             g_ui.conn_count++;
             g_ui.hist_count = 0;
             g_ui.kbps_peak = g_ui.jit_peak = 0;
             g_ui.lost_peak = 0.0f;
-            ui_log_add("正在建立会话…", 0);
-        } else {
+            g_ui.rc_next = 0;                  /* 计数在真正进入推流时才清零，见 WM_TIMER */
+            if (manual) ui_log_add("正在建立会话…", 0);
+        } else if (manual) {
+            /* 自动重试不进这条：0.5 s 一次会把事件面板刷爆（状态栏有计数） */
             ui_log_add("启动引擎失败", 1);
         }
         g_dirty = 1;
+        return g_ui.running;
+    }
+}
+
+/* 用户点「连接 / 断开连接」：这里负责"用户意图"，自动重连的武装/解除都在这里。 */
+static void toggle_connection(void)
+{
+    if (g_ui.running) {
+        /* 用户主动断开 → 解除自动重连（R-27 明确要求：主动断开不重连） */
+        g_ui.rc_armed = 0;
+        g_ui.rc_count = 0;
+        g_ui.rc_next = 0;
+        eng_stop();
+        g_ui.running = 0;
+        g_ui.disc_at = GetTickCount();      /* D-08：断开时刻（10s 后清空历史） */
+        ui_log_add("已断开连接", 0);
+        g_dirty = 1;
+        return;
+    }
+    if (connect_session(1)) {
+        g_ui.rc_armed = 1;                 /* 从这一刻起，断线可自动重连 */
+        g_ui.rc_count = 0;
+        g_ui.rc_next = 0;
     }
 }
 
@@ -216,6 +237,31 @@ void ui_on_click(int id, int x, int y)
         ui_log_add(g_ui.mute ? "已静音（输出截断，输入电平照常显示）"
                              : "已取消静音", 0);
         break;
+    case ID_MONITOR:
+        /* R-39：监听 = 同一份处理后 PCM 再送系统默认输出。开不起来就回弹 + WARN */
+        if (!g_ui.monitor) {
+            if (eng_set_monitor(1)) {
+                g_ui.monitor = 1;
+                ui_log_add("已开启监听（系统默认输出设备）", 2);
+            } else {
+                g_ui.monitor = 0;
+                ui_log_add("监听开启失败：没有可用的输出设备（开关已回弹）", 3);
+            }
+        } else {
+            eng_set_monitor(0);
+            g_ui.monitor = 0;
+            ui_log_add("已关闭监听", 0);
+        }
+        break;
+    case ID_AUTOREC:
+        /* R-27：默认关；开启后断线 0.5 s 固定间隔重试，无上限、不退避 */
+        g_ui.autorec = !g_ui.autorec;
+        g_ui.rc_count = 0;
+        g_ui.rc_next = 0;
+        if (!g_ui.autorec) g_ui.rc_armed = 0;
+        ui_log_add(g_ui.autorec ? "已开启自动重连（断线后 0.5 s 重试，无上限）"
+                                : "已关闭自动重连", 0);
+        break;
     case ID_COPYLOG:
         if (ui_log_copy_all()) ui_log_add("事件已全部复制到剪贴板", 2);
         else ui_log_add("复制失败：剪贴板被其他程序占用", 1);
@@ -239,8 +285,8 @@ void ui_on_click(int id, int x, int y)
             int pos = (x - g_lo.slider.left) * 1000 / (w ? w : 1);
             if (pos < 0) { pos = 0; }
             if (pos > 1000) { pos = 1000; }
-            g_ui.gain = ui_pos_to_gain(pos);
-            eng_set_gain(g_ui.gain);   /* 实时生效（旧实现要等下次连接） */
+            g_ui.gain_db10 = ui_pos_to_db10(pos);
+            eng_set_gain_db(g_ui.gain_db10);   /* 实时生效 */
         }
     }
     ui_layout_compute();
@@ -296,7 +342,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         g_ui.br_sunken = CreateSolidBrush(g_th.sunken);
         g_ui.seg_rate = 0;
         g_ui.buf_idx = 1;
-        g_ui.gain = 100;
+        g_ui.gain_db10 = 0;      /* R-31：0.0 dB = 100%（内部一律 dB） */
         /* 开发/截图用：把折叠面板全展开，方便一眼看完整布局（正式运行默认收起） */
         if (GetEnvironmentVariableW(L"MICLINK_EXPAND_ALL", NULL, 0) > 0) {
             g_ui.exp_audio = g_ui.exp_stats = g_ui.exp_log = 1;
@@ -354,6 +400,23 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
          * 用户看到的是「启动引擎失败」且没有原因。
          * eng_reap() 幂等，且线程还在跑时直接返回，所以这样反复调用是安全的。 */
         if (!g_ui.running) eng_reap();
+
+        /* R-27 自动重连：只在「非用户主动断开」后生效（rc_armed 由 toggle_connection
+         * 武装/解除）；固定 0.5 s 间隔，不封顶、不退避；每次重试都走完整
+         * connect_session()（= 完整握手 + 重开驱动流 + eng_reap 已放掉旧线程）。 */
+        if (!g_ui.running && g_ui.autorec && g_ui.rc_armed) {
+            DWORD now2 = GetTickCount();
+            if (!g_ui.rc_next) {
+                g_ui.rc_next = now2 + 500;
+            } else if ((int)(now2 - g_ui.rc_next) >= 0) {
+                g_ui.rc_next = now2 + 500;
+                g_ui.rc_count++;
+                if (g_ui.rc_count <= 3 || (g_ui.rc_count % 20) == 0)
+                    ui_log_add("自动重连中…", 0);   /* 限流：避免 0.5s 刷屏 */
+                connect_session(0);
+                g_dirty = 1;
+            }
+        }
         ui_meter_update(&st, g_ui.running);
 
         /* ---- D-08：历史采样（约 208ms/柱，10 秒 48 柱）---- */
@@ -377,6 +440,14 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             now - g_ui.disc_at > 10000) {
             g_ui.hist_count = 0;
             g_dirty = 1;
+        }
+
+        /* R-27：真正进入推流才算"重连成功"，这时才把计数清零（eng_start 只是
+         * 起了线程，握手还没走完，用它清零会让"重连中 (第 N 次)"永远显示不出来） */
+        if (g_ui.running && st.state == ST_STREAMING && g_ui.rc_count > 0) {
+            ui_log_add("自动重连成功，已恢复推流", 2);
+            g_ui.rc_count = 0;
+            g_ui.rc_next = 0;
         }
 
         /* ---- D-14：500ms 节拍（状态栏/面板摘要快照 + 峰值保持）---- */
@@ -478,8 +549,8 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             int pos = (x - g_lo.slider.left) * 1000 / (w ? w : 1);
             if (pos < 0) { pos = 0; }
             if (pos > 1000) { pos = 1000; }
-            g_ui.gain = ui_pos_to_gain(pos);
-            eng_set_gain(g_ui.gain);   /* 实时生效（旧实现要等下次连接） */
+            g_ui.gain_db10 = ui_pos_to_db10(pos);
+            eng_set_gain_db(g_ui.gain_db10);   /* 实时生效 */
             InvalidateRect(hwnd, NULL, FALSE);
         }
         SetCursor(LoadCursorW(NULL, (LPCWSTR)((h == ID_SLIDER) ? IDC_SIZEWE :
@@ -553,6 +624,8 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_DESTROY:
+        g_ui.rc_armed = 0;                    /* R-27：关窗口不重连 */
+        g_ui.autorec = 0;
         KillTimer(hwnd, 1);
         eng_stop();
         devio_close();

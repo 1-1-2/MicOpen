@@ -613,17 +613,20 @@ void ui_slider(HDC dc, RECT r, int pos, int id)
     ui_stroke_round(dc, th, sd(8), g_th.stroke, 255, 1);
 }
 
+/* 开关（C-08 形态 52×32）：滑块直径随控件高度走，40×20 / 52×32 都能用 */
 void ui_switch(HDC dc, RECT r, int on)
 {
-    int rad = (r.bottom - r.top) / 2;
-    int d = sd(12);
+    int h = r.bottom - r.top;
+    int rad = h / 2;
+    int inset = sd(4);
+    int d = h - inset * 2;
     RECT knob;
+    if (d < sd(8)) d = sd(8);
     ui_fill_round(dc, r, rad, on ? g_th.accent : g_th.sunken, 255);
-    if (on) knob.left = r.left + sd(24);
-    else    knob.left = r.left + sd(4);
-    knob.top = r.top + sd(4);
-    knob.right = knob.left + d;
+    knob.top = r.top + inset;
     knob.bottom = knob.top + d;
+    knob.left = on ? (r.right - inset - d) : (r.left + inset);
+    knob.right = knob.left + d;
     ui_fill_round(dc, knob, d / 2, on ? RGB(255, 255, 255) : g_th.text_mute, 255);
 }
 
@@ -706,36 +709,57 @@ void ui_breath_glow(HDC dc, RECT r)
 }
 
 /* ------------------------------------------------------- 增益 dB 刻度 */
-int ui_gain_pos(int gain)
+/* R-31：内部一律 dB（0.1 dB 精度），不再存百分比。
+ *   pos(0..1000) ↔ dB 线性：dB = -60 + 66 * pos/1000
+ *   倍率 = pow(10, dB/20) —— -60 dB 是 0.001 倍，不是 0（不再是静音）
+ * 旧实现存百分比，并在 pos→gain 里 `if (v <= 1) v = 0`：-38 dB 就掉成静音，
+ * 而且 -60…-36 dB 整段被压进 0.1%…1.6%，半条轨道不可用。 */
+static const int g_snap_db10[6]   = { 0, -120, -240, -360, -480, -600 };
+static const int g_snap_radius[6] = { 15, 8, 8, 8, 8, 8 };   /* 1.5 dB / 0.75 dB */
+
+int ui_pos_to_db10(int pos)
 {
-    /* gain%(0..200) → 位置 0..1000，按 dB 线性：dB = -60 + 66 * p */
-    double g = gain <= 0 ? 1e-4 : gain / 100.0;
-    double db = 20.0 * log10(g);
-    double p = (db + 60.0) / 66.0;
+    int db10, i;
+    if (pos < 0) pos = 0;
+    if (pos > 1000) pos = 1000;
+    db10 = -600 + (660 * pos) / 1000;
+    /* R-32：只对"落点"吸附。每个新 pos 都重新算，所以继续拖就能离开吸附区，
+     * 不会粘死在刻度上（不做累积吸附）。 */
+    for (i = 0; i < 6; i++)
+        if (db10 - g_snap_db10[i] <= g_snap_radius[i] &&
+            g_snap_db10[i] - db10 <= g_snap_radius[i])
+            return g_snap_db10[i];
+    return db10;
+}
+
+int ui_gain_pos(int db10)
+{
+    int p;
+    if (db10 < GAIN_DB10_MIN) db10 = GAIN_DB10_MIN;
+    if (db10 > GAIN_DB10_MAX) db10 = GAIN_DB10_MAX;
+    p = ((db10 + 600) * 1000) / 660;
     if (p < 0) p = 0;
-    if (p > 1) p = 1;
-    return (int)(p * 1000.0 + 0.5);
+    if (p > 1000) p = 1000;
+    return p;
 }
 
-int ui_pos_to_gain(int pos)
+int ui_gain_snap_target(int db10)
 {
-    double p = pos / 1000.0;
-    double db = -60.0 + 66.0 * p;
-    double g = pow(10.0, db / 20.0) * 100.0;
-    int v = (int)(g + 0.5);
-    if (v <= 1) v = 0;
-    if (v > 200) v = 200;
-    return v;
+    int i;
+    for (i = 0; i < 6; i++)
+        if (db10 == g_snap_db10[i]) return g_snap_db10[i];
+    return 1000;                       /* 未吸附（1000 不是合法 dB10） */
 }
 
-void ui_gain_reading(wchar_t *out, int cap, int gain)
+void ui_gain_reading(wchar_t *out, int cap, int db10)
 {
-    /* 读数格式「增益 N% · ±X.X dB」；±0.5 dB 内吸附到 100% / 0.0 dB（D-07） */
-    double db = (gain > 0) ? 20.0 * log10(gain / 100.0) : -96.0;
-    if (gain > 0 && fabs(db) <= 0.5) { gain = 100; db = 0.0; }
-    if (gain <= 0) swprintf(out, cap, L"增益 静音");
-    else if (fabs(db) < 0.05) swprintf(out, cap, L"增益 %d%% · 0.0 dB", gain);
-    else swprintf(out, cap, L"增益 %d%% · %+.1f dB", gain, db);
+    double db = (double)db10 / 10.0;
+    double pct = pow(10.0, db / 20.0) * 100.0;
+    if (!out || cap <= 0) return;
+    /* % 只用于显示：由 dB 反算；小于 10% 时给一位小数，别把 0.1% 显示成 0% */
+    if (pct < 10.0) swprintf(out, cap, L"增益 %.1f%% · %+.1f dB", pct, db);
+    else            swprintf(out, cap, L"增益 %d%% · %+.1f dB", (int)(pct + 0.5), db);
+    if (db10 == 0) swprintf(out, cap, L"增益 100%% · 0.0 dB");
 }
 
 /* ------------------------------------------------------------ 业务卡片 */
@@ -1201,8 +1225,8 @@ void ui_draw_stats_card(HDC dc)
 /* ------------------------------------------------------- 事件面板 */
 void ui_draw_log_card(HDC dc)
 {
-    static const wchar_t *lv_name[3] = { L"INFO", L"ERROR", L"OK" };
-    COLORREF lv_col[3];
+    static const wchar_t *lv_name[4] = { L"INFO", L"ERROR", L"OK", L"WARN" };
+    COLORREF lv_col[4];
     int y, i, line_h = sd(22);
     RECT c = g_lo.card_log;
     wchar_t sum[160];
@@ -1211,6 +1235,7 @@ void ui_draw_log_card(HDC dc)
     lv_col[0] = g_th.text_dim;
     lv_col[1] = g_th.err;
     lv_col[2] = g_th.ok;
+    lv_col[3] = g_th.warn;
 
     if (ui_log_count() > 0) {
         const LogLine *L = ui_log_get(0);
@@ -1241,7 +1266,7 @@ void ui_draw_log_card(HDC dc)
         if (y + line_h > c.bottom - sd(8)) break;
         MultiByteToWideChar(CP_UTF8, 0, L->text, -1, msg, LOG_LEN);
         msg[LOG_LEN - 1] = 0;
-        lc = lv_col[L->kind < 0 || L->kind > 2 ? 0 : L->kind];
+        lc = lv_col[L->kind < 0 || L->kind > 3 ? 0 : L->kind];
         /* 左侧 3px 级别竖条 */
         {
             RECT bar = { c.left + ui_pad(), y + sd(3), c.left + ui_pad() + sd(3), y + line_h - sd(3) };
@@ -1252,7 +1277,7 @@ void ui_draw_log_card(HDC dc)
         ui_text(dc, tr, L->ts, tf, g_th.text_mute, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         /* 级别标签（着色） */
         SetRect(&lr, c.left + sd(126), y, c.left + sd(126) + sd(52), y + line_h);
-        ui_text(dc, lr, lv_name[L->kind < 0 || L->kind > 2 ? 0 : L->kind], lf, lc,
+        ui_text(dc, lr, lv_name[L->kind < 0 || L->kind > 3 ? 0 : L->kind], lf, lc,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         /* 消息正文 text-1 */
         SetRect(&mr, c.left + sd(182), y, c.right - ui_pad(), y + line_h);
@@ -1285,8 +1310,20 @@ void ui_draw_statusbar(HDC dc)
     ui_fill_round(dc, r, 0, g_th.sunken, 255);
     ui_fill_round(dc, ln, 0, g_th.stroke, 255);
 
+    /* R-28：右段 40% 留给「最新一条事件」，左段（状态徽标 … 时长）夹在 58% 内，
+     * 两段各画各的，互不越界。 */
+    {
+        int sp = g_ui.w * 58 / 100;
+        int saved_l = ui_clip_push(dc, (RECT){ 0, r.top, sp, r.bottom });
+        (void)saved_l;   /* 左段裁剪在函数末尾 pop，见下 */
+
     /* [状态徽标] · 传输方式 · 抖动 XX ms · 丢包 X.X% · 音量 ±dB · 时长 MM:SS（缺项「—」） */
-    if (g_ui.running && s->state == ST_STREAMING) {
+    if (g_ui.autorec && g_ui.rc_armed && g_ui.rc_count > 0) {
+        /* R-27：重连期间徽标直接显示次数，比另起一段更容易看见 */
+        swprintf(item, 128, L"重连中 (第 %d 次)", g_ui.rc_count);
+        badge_txt = item; badge_fg = g_th.warn; badge_bg = g_th.warn_12;
+        badge_txt = item;
+    } else if (g_ui.running && s->state == ST_STREAMING) {
         badge_txt = L"已连接"; badge_fg = g_th.ok; badge_bg = g_th.ok_12;
     } else if (g_ui.running) {
         badge_txt = L"连接中"; badge_fg = g_th.accent; badge_bg = g_th.acc_12;
@@ -1371,6 +1408,36 @@ void ui_draw_statusbar(HDC dc)
     }
     ui_text(dc, (RECT){ x, r.top, x + sd(80), r.bottom }, item, mf, g_th.text,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        ui_clip_pop(dc, saved_l);
+    }
+
+    /* ---- R-28 右段：最新一条事件（HH:MM:SS + 级别 + 消息，单行省略号） ----
+     * 级别色只用于左侧 3px 竖条与级别词；只在被下一条替换时更新（取环形里最新）。 */
+    if (ui_log_count() > 0) {
+        const LogLine *L = ui_log_get(0);
+        int rx = g_ui.w * 60 / 100 + sd(4);
+        int savedr = ui_clip_push(dc, (RECT){ g_ui.w * 60 / 100, r.top, g_ui.w - sd(8), r.bottom });
+        static const wchar_t *lvw[4] = { L"INFO", L"ERROR", L"OK", L"WARN" };
+        wchar_t msg[LOG_LEN];
+        COLORREF lc;
+        int k = (L->kind < 0 || L->kind > 3) ? 0 : L->kind;
+        RECT bar = { rx, r.top + sd(7), rx + sd(3), r.bottom - sd(7) };
+        RECT tr, vr, mr;
+        lc = (k == 1) ? g_th.err : (k == 2) ? g_th.ok : (k == 3) ? g_th.warn : g_th.text_mute;
+        MultiByteToWideChar(CP_UTF8, 0, L->text, -1, msg, LOG_LEN);
+        msg[LOG_LEN - 1] = 0;
+        ui_fill_round(dc, bar, sd(1), lc, 255);
+        SetRect(&tr, rx + sd(9), r.top, rx + sd(9) + sd(84), r.bottom);
+        ui_text(dc, tr, L->ts, ui_font(11, FW_NORMAL, 1), g_th.text_dim,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        SetRect(&vr, rx + sd(97), r.top, rx + sd(97) + sd(48), r.bottom);
+        ui_text(dc, vr, lvw[k], ui_font(11, FW_SEMIBOLD, 1), lc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        SetRect(&mr, rx + sd(149), r.top, g_ui.w - sd(8), r.bottom);
+        ui_text(dc, mr, msg, ui_font(12, FW_NORMAL, 0), g_th.text,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        ui_clip_pop(dc, savedr);
+    }
 }
 
 /* ------------------------------------------------------- 整窗绘制 */
@@ -1465,7 +1532,8 @@ int ui_log_copy_all(void)
     buf[0] = 0;
     for (i = n - 1; i >= 0; i--) {
         const LogLine *L = ui_log_get(i);
-        const wchar_t *lv = (L->kind == 1) ? L"ERROR" : (L->kind == 2) ? L"OK" : L"INFO";
+        const wchar_t *lv = (L->kind == 1) ? L"ERROR" : (L->kind == 2) ? L"OK"
+                          : (L->kind == 3) ? L"WARN" : L"INFO";
         wchar_t msg[LOG_LEN];
         size_t used = wcslen(buf);
         if (!L) continue;

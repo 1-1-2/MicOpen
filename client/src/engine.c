@@ -21,6 +21,7 @@
 #include "opusdec.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mmsystem.h>          /* R-39 监听：waveOut（winmm） */
 #include <process.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -36,6 +37,12 @@
 static volatile LONG g_run;
 static HANDLE        g_thread;
 static SOCKET        g_tcp = INVALID_SOCKET, g_udp = INVALID_SOCKET;
+/* R-38w 对账通道：旁路 UDP（media_port+1）。只在收到探针时回 report，
+ * 绝不主动发 —— 对官方客户端零影响。 */
+static SOCKET        g_side = INVALID_SOCKET;
+static int           g_echo_state;      /* 0 未启用 / 1 正常 / 2 对端未回执 */
+static int           g_echo_probes;
+static DWORD         g_echo_warned;
 static CRITICAL_SECTION g_cs;
 static int           g_cs_inited;
 static EngineStats   g_st;
@@ -43,7 +50,7 @@ static LogFn         g_log;
 
 static int           g_rate_idx = 2;      /* 2=48k 1=16k 0=8k */
 static int           g_buf_ms   = 60;
-static volatile LONG g_gain     = 100;     /* UI 线程可随时改（eng_set_gain） */
+static volatile LONG g_gain_db10 = 0;      /* 本地增益，0.1 dB（eng_set_gain_db） */
 static DevFeedMode   g_mode     = DEV_FEED_IOCTL;
 static volatile LONG g_mute;               /* D-06：静音（灌音前零填充） */
 
@@ -104,6 +111,18 @@ static void elog(const char *fmt, ...)
     elog_lvl(0, "%s", buf);
 }
 
+/* WARN 级（事件面板橙色）：可疑但没坏，例如"对端未回执""监听打不开" */
+static void elog_warn(const char *fmt, ...)
+{
+    va_list ap;
+    char buf[512];
+    va_start(ap, fmt);
+    _vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
+    va_end(ap);
+    buf[sizeof(buf) - 1] = 0;
+    elog_lvl(3, "%s", buf);
+}
+
 /* ERROR 级（事件面板红色；「复制全部」同样收入） */
 static void elog_err(const char *fmt, ...)
 {
@@ -135,12 +154,17 @@ static void upsample_int(const int16_t *in, int n, int16_t *out, int factor)
     }
 }
 
-static void apply_gain(int16_t *p, int n, int gain_pct)
+/* 本地增益（R-31）：按 dB 算倍率 pow(10, dB/20)，-60 dB = 0.001 倍（不是 0）。
+ * 旧实现存百分比并在 pos→gain 里做 `v<=1 → 0`，-38 dB 就掉成静音，
+ * 而且 -60…-36 dB 整段被压进 0.1%…1.6% 的窄区间，半条轨道不可用。 */
+static void apply_gain(int16_t *p, int n)
 {
+    double m = pow(10.0, (double)g_gain_db10 / 200.0);
     int i;
-    if (gain_pct == 100) return;
+    if (n <= 0) return;
+    if (g_gain_db10 == 0) return;              /* 0.0 dB = 原样，省一次乘 */
     for (i = 0; i < n; i++) {
-        int v = ((int)p[i] * gain_pct) / 100;
+        int v = (int)((double)p[i] * m + (m >= 0 ? 0.5 : -0.5));
         if (v > 32767) v = 32767;
         if (v < -32768) v = -32768;
         p[i] = (int16_t)v;
@@ -272,7 +296,13 @@ static int do_handshake(int rate_idx)
     if (!msg_recv(&type, rsp, sizeof(rsp), &len, 6000)) { strcpy(g_st.last_error, "101 无应答"); return 0; }
     if (type != 101 || len < 2) { sprintf(g_st.last_error, "101 应答异常 type=%u len=%d", type, len); return 0; }
     if (rsp[0] != 0) { sprintf(g_st.last_error, "对端拒绝 hello，status=%u", rsp[0]); return 0; }
-    if (rsp[1] != 4) { sprintf(g_st.last_error, "对端头格式=%u（预期 4）", rsp[1]); return 0; }
+    /* R-38w：bit0 现在兼作"支持回执"标志（官方端恒为 0，不影响兼容）。
+     * 头格式本体仍然必须是 4，只是允许最低位带上能力位。 */
+    if ((rsp[1] & (unsigned char)~1u) != 4) {
+        sprintf(g_st.last_error, "对端头格式=%u（预期 4）", rsp[1]);
+        return 0;
+    }
+    if (len >= 2 && (rsp[1] & 1)) elog("对端支持回执（cap=1），旁路对账通道可用");
     elog("101 hello 成功：头格式 C（variant=4）");
 
     /* 102：codec=2(Opus) / rateIdx / 媒体端口（大端） */
@@ -295,6 +325,110 @@ static int do_handshake(int rate_idx)
     if (len < 1 || rsp[0] != 0) { strcpy(g_st.last_error, "103 被拒"); return 0; }
     elog("103 推流已启动，等待 UDP 音频…");
     return 1;
+}
+
+/* ------------------------------------------------ 监听（R-39）
+ * 把灌给驱动的**同一份处理后 PCM**（已应用协议 vol + 本地增益 + 静音）
+ * 再送一遍系统默认输出设备。用途：没有虚拟声卡、或想直接确认"到 PC 的声音"。
+ *
+ * 设备格式：优先 48k/mono/16bit；打不开再退 48k/stereo/16bit（mono→stereo 直接
+ * 复制，不做 SRC —— 复杂重采样在这个场景里没有收益）；仍失败就返回 0，
+ * UI 回弹开关并记一条 WARN。绝不崩。
+ * 缓冲：3×20 ms 预分配，取「不在播放队列里」的槽写入；全忙就丢掉这一帧
+ * （监听丢帧不影响驱动链路，也不是测量数据）。
+ * 关闭：waveOutReset + unprepare + close，立刻停。 */
+#define MON_BUFS   3
+#define MON_SAMPLES (DEV_SAMPLES_20MS)          /* 20 ms @48k */
+static HWAVEOUT       g_wo;
+static WAVEHDR        g_wo_hdr[MON_BUFS];
+static short         *g_wo_mem;
+static int            g_wo_ch = 1;              /* 1 = mono / 2 = stereo */
+static int            g_wo_open;
+static int            g_mon_want;               /* 用户希望监听（跨会话保持） */
+static CRITICAL_SECTION g_mon_cs;
+static int            g_mon_cs_ready;
+
+static void mon_lock(void)
+{
+    if (!g_mon_cs_ready) { InitializeCriticalSection(&g_mon_cs); g_mon_cs_ready = 1; }
+    EnterCriticalSection(&g_mon_cs);
+}
+static void mon_unlock(void) { LeaveCriticalSection(&g_mon_cs); }
+
+static void mon_close_locked(void)
+{
+    int i;
+    if (!g_wo_open) return;
+    waveOutReset(g_wo);
+    for (i = 0; i < MON_BUFS; i++) {
+        if (g_wo_hdr[i].dwFlags & WHDR_PREPARED)
+            waveOutUnprepareHeader(g_wo, &g_wo_hdr[i], sizeof(WAVEHDR));
+    }
+    waveOutClose(g_wo);
+    g_wo = NULL;
+    if (g_wo_mem) { free(g_wo_mem); g_wo_mem = NULL; }
+    g_wo_open = 0;
+}
+
+static int mon_open_locked(void)
+{
+    WAVEFORMATEX wf;
+    MMRESULT r = MMSYSERR_ERROR;
+    int ch, i;
+
+    if (g_wo_open) return 1;
+    for (ch = 1; ch <= 2; ch++) {
+        memset(&wf, 0, sizeof(wf));
+        wf.wFormatTag = WAVE_FORMAT_PCM;
+        wf.nChannels = (WORD)ch;
+        wf.nSamplesPerSec = DEV_RATE;
+        wf.wBitsPerSample = 16;
+        wf.nBlockAlign = (WORD)(ch * 2);
+        wf.nAvgBytesPerSec = DEV_RATE * wf.nBlockAlign;
+        r = waveOutOpen(&g_wo, WAVE_MAPPER, &wf, 0, 0, CALLBACK_NULL);
+        if (r == MMSYSERR_NOERROR) { g_wo_ch = ch; break; }
+        g_wo = NULL;
+    }
+    if (r != MMSYSERR_NOERROR) return 0;
+
+    g_wo_mem = (short *)calloc((size_t)MON_BUFS * MON_SAMPLES * g_wo_ch,
+                               sizeof(short));
+    if (!g_wo_mem) { waveOutClose(g_wo); g_wo = NULL; return 0; }
+    for (i = 0; i < MON_BUFS; i++) {
+        memset(&g_wo_hdr[i], 0, sizeof(WAVEHDR));
+        g_wo_hdr[i].lpData = (LPSTR)(g_wo_mem + (size_t)i * MON_SAMPLES * g_wo_ch);
+        g_wo_hdr[i].dwBufferLength = (DWORD)(MON_SAMPLES * g_wo_ch * 2);
+        if (waveOutPrepareHeader(g_wo, &g_wo_hdr[i], sizeof(WAVEHDR)) != MMSYSERR_NOERROR) {
+            mon_close_locked();
+            return 0;
+        }
+    }
+    g_wo_open = 1;
+    return 1;
+}
+
+/* 送一帧（调用方已处理 vol/gain/mute）。监听晚了/设备慢就丢帧，不阻塞收包。 */
+static void mon_feed(const int16_t *pcm, int samples)
+{
+    int i, slot = -1;
+    if (!pcm || samples <= 0) return;
+    mon_lock();
+    if (!g_wo_open) { mon_unlock(); return; }
+    for (i = 0; i < MON_BUFS; i++)
+        if (!(g_wo_hdr[i].dwFlags & WHDR_INQUEUE)) { slot = i; break; }
+    if (slot >= 0) {
+        short *dst = (short *)g_wo_hdr[slot].lpData;
+        int n = samples > MON_SAMPLES ? MON_SAMPLES : samples;
+        if (g_wo_ch == 1) {
+            memcpy(dst, pcm, (size_t)n * 2);
+        } else {
+            int k;
+            for (k = 0; k < n; k++) { dst[k * 2] = pcm[k]; dst[k * 2 + 1] = pcm[k]; }
+        }
+        g_wo_hdr[slot].dwBufferLength = (DWORD)(n * g_wo_ch * 2);
+        waveOutWrite(g_wo, &g_wo_hdr[slot], sizeof(WAVEHDR));
+    }
+    mon_unlock();
 }
 
 /* ------------------------------------------------ UDP 帧解析（格式 C） */
@@ -392,11 +526,15 @@ static void on_udp_frame(const unsigned char *buf, int n)
     upsample_int(g_decbuf, samples, g_feedbuf, factor);
     samples *= factor;                       /* 正好 960（20 ms @48k） */
     apply_vol(g_feedbuf, samples, vol);      /* 先协议 vol（含饱和钳制） */
-    apply_gain(g_feedbuf, samples, g_gain);  /* 再本地增益，顺序固定 */
+    apply_gain(g_feedbuf, samples);          /* 再本地增益（dB→倍率），顺序固定 */
 
     /* D-06 静音：灌入驱动前把 PCM 零填充。电平表照常显示输入电平
      * （上面的 rms/level 统计在静音之前就算完了），静音只截输出。 */
     if (g_mute) memset(g_feedbuf, 0, (size_t)samples * sizeof(int16_t));
+
+    /* R-39：监听与灌驱动用**同一份**样本（静音时这里已经被零填充，
+     * 所以监听也跟着静音，符合"静音时监听也静音"） */
+    if (g_mon_want) mon_feed(g_feedbuf, samples);
 
     {
         double acc = 0;
@@ -503,6 +641,30 @@ static unsigned __stdcall worker(void *arg)
              g_media_port_req > 0 ? "--media-port 指定" : "系统随机分配");
     }
 
+    /* R-38w：旁路对账端口 = media_port+1。bind 失败只降级（不启用回执），
+     * 绝不影响主链路 —— 这个通道纯属附加观测。 */
+    g_echo_state = 0;
+    g_echo_probes = 0;
+    g_echo_warned = 0;
+    if (g_st.media_port > 0 && g_st.media_port < 65535) {
+        SOCKADDR_IN sa2;
+        g_side = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (g_side != INVALID_SOCKET) {
+            memset(&sa2, 0, sizeof(sa2));
+            sa2.sin_family = AF_INET;
+            sa2.sin_addr.s_addr = INADDR_ANY;
+            sa2.sin_port = htons((u_short)(g_st.media_port + 1));
+            if (bind(g_side, (SOCKADDR *)&sa2, sizeof(sa2)) == 0) {
+                elog("对账通道已就绪（UDP %d，仅回执不主动发包）", g_st.media_port + 1);
+            } else {
+                elog_warn("对账通道不可用（UDP %d 绑定失败，WSA=%d）：不影响录音",
+                          g_st.media_port + 1, WSAGetLastError());
+                closesocket(g_side);
+                g_side = INVALID_SOCKET;
+            }
+        }
+    }
+
     /* 2) 再连 TCP（port 已在上面校验过 1..65535，这里的 u_short 转换是恒等映射，
      *    不再是截断兜底） */
     memset(&sa, 0, sizeof(sa));
@@ -537,8 +699,50 @@ static unsigned __stdcall worker(void *arg)
         FD_ZERO(&rf);
         FD_SET(g_tcp, &rf);
         FD_SET(g_udp, &rf);
+        if (g_side != INVALID_SOCKET) FD_SET(g_side, &rf);
         int sel = select(0, &rf, NULL, NULL, &tv);
         if (sel > 0) {
+            if (g_side != INVALID_SOCKET && FD_ISSET(g_side, &rf)) {
+                /* 探针：magic4 "MLK1" + type1(=1) + seq4 + packets4 + last_seq2 + rsv1
+                 * 回 report：同布局，type=2，packets/last_seq 填我们这边的真实计数。 */
+                unsigned char pb[64], rb[16];
+                SOCKADDR_IN from;
+                int fl = sizeof(from);
+                int rn = recvfrom(g_side, (char *)pb, sizeof(pb), 0,
+                                  (SOCKADDR *)&from, &fl);
+                if (rn >= 16 && memcmp(pb, "MLK1", 4) == 0 && pb[4] == 1) {
+                    uint32_t seq = ((uint32_t)pb[5] << 24) | ((uint32_t)pb[6] << 16) |
+                                   ((uint32_t)pb[7] << 8) | (uint32_t)pb[8];
+                    uint16_t last;
+                    EnterCriticalSection(&g_cs);
+                    last = (uint16_t)g_st.last_seq;
+                    LeaveCriticalSection(&g_cs);
+                    memcpy(rb, "MLK1", 4);
+                    rb[4] = 2;
+                    rb[5]  = (unsigned char)(seq >> 24); rb[6] = (unsigned char)(seq >> 16);
+                    rb[7]  = (unsigned char)(seq >> 8);  rb[8] = (unsigned char)seq;
+                    EnterCriticalSection(&g_cs);
+                    rb[9]  = (unsigned char)(g_st.frames >> 24);
+                    rb[10] = (unsigned char)(g_st.frames >> 16);
+                    rb[11] = (unsigned char)(g_st.frames >> 8);
+                    rb[12] = (unsigned char)(g_st.frames);
+                    LeaveCriticalSection(&g_cs);
+                    rb[13] = (unsigned char)(last >> 8);
+                    rb[14] = (unsigned char)(last & 0xFF);
+                    rb[15] = 0;
+                    sendto(g_side, (const char *)rb, 16, 0, (SOCKADDR *)&from, fl);
+                    g_echo_probes++;
+                    if (g_echo_state != 1) {
+                        g_echo_state = 1;
+                        elog("对账通道收到探针（第 %d 次），已回执：对端支持回执",
+                             g_echo_probes);
+                    }
+                    EnterCriticalSection(&g_cs);
+                    g_st.echo_state = 1;
+                    g_st.echo_probes = g_echo_probes;
+                    LeaveCriticalSection(&g_cs);
+                }
+            }
             if (FD_ISSET(g_udp, &rf)) {
                 unsigned char buf[MAX_PKT];
                 int n = recv(g_udp, (char *)buf, sizeof(buf), 0);
@@ -563,6 +767,18 @@ static unsigned __stdcall worker(void *arg)
         /* R-01：START 后 5 秒零媒体包 → 防火墙引导（ERROR，一次性）。
          * 不做自动 netsh：改防火墙要管理员，弹 UAC 的体验比一句可复制的
          * 命令差得多。命令里带本 exe 完整路径，复制即可用。 */
+        /* R-38w：旁路通道开着但对方从不发探针 → 一次 WARN（不刷屏）。
+         * 官方客户端不会发探针，这是预期现象，只是让用户知道"回执没开"。 */
+        if (g_side != INVALID_SOCKET && g_echo_state != 1 && !g_echo_warned &&
+            (int)(now - g_start_at) > 10000) {
+            g_echo_warned = 1;
+            g_echo_state = 2;
+            EnterCriticalSection(&g_cs);
+            g_st.echo_state = 2;
+            LeaveCriticalSection(&g_cs);
+            elog_warn("对端未回执（可能是原厂客户端或防火墙拦截）；录音不受影响，"
+                      "对账通道 UDP %d 已就绪", g_st.media_port + 1);
+        }
         if (!g_got_media && !g_fw_hint_shown &&
             (int)(now - g_start_at) > 5000) {
             wchar_t exe[MAX_PATH];
@@ -594,11 +810,15 @@ static unsigned __stdcall worker(void *arg)
     }
 
 out:
+    mon_lock();
+    mon_close_locked();          /* 设备随会话释放；g_mon_want 这个偏好保留 */
+    mon_unlock();
     if (g_tcp != INVALID_SOCKET) {
         msg_send(104, NULL, 0);                   /* 主动停止推流 */
         closesocket(g_tcp); g_tcp = INVALID_SOCKET;
     }
     if (g_udp != INVALID_SOCKET) { closesocket(g_udp); g_udp = INVALID_SOCKET; }
+    if (g_side != INVALID_SOCKET) { closesocket(g_side); g_side = INVALID_SOCKET; }
     WSACleanup();
     devio_stop();
     if (g_st.state != ST_ERROR) g_st.state = ST_IDLE;
@@ -620,10 +840,10 @@ int eng_media_port(void) { return g_media_port_req; }
 
 /* 本地增益：0..200（%），运行中可随时改（滑杆拖动即时生效）。
  * 旧实现只在 eng_start() 里赋一次值，滑杆要等下次连接才起作用。 */
-int eng_set_gain(int gain_pct)
+int eng_set_gain_db(int db10)
 {
-    int g = (gain_pct < 0) ? 0 : (gain_pct > 200) ? 200 : gain_pct;
-    InterlockedExchange(&g_gain, g);
+    int g = (db10 < -600) ? -600 : (db10 > 60) ? 60 : db10;
+    InterlockedExchange(&g_gain_db10, g);
     return g;
 }
 
@@ -641,14 +861,14 @@ static int cap_from_ms(int ms)
     return DEV_CAP_120MS;
 }
 
-int eng_start(const char *hostport, int ctrl_port, int rate_idx, int buffer_ms, int gain)
+int eng_start(const char *hostport, int ctrl_port, int rate_idx, int buffer_ms, int gain_db10)
 {
     if (g_run) return 0;
     if (!g_cs_inited) { InitializeCriticalSection(&g_cs); g_cs_inited = 1; }
 
     g_rate_idx = (rate_idx >= 0 && rate_idx <= 2) ? rate_idx : 2;
     g_buf_ms = (buffer_ms == 26 || buffer_ms == 60 || buffer_ms == 120) ? buffer_ms : 60;
-    eng_set_gain(gain);
+    eng_set_gain_db(gain_db10);
 
     EnterCriticalSection(&g_cs);
     memset(&g_st, 0, sizeof(g_st));
@@ -670,7 +890,7 @@ int eng_start(const char *hostport, int ctrl_port, int rate_idx, int buffer_ms, 
     g_st.rate = g_rate_idx == 0 ? 8000 : g_rate_idx == 1 ? 16000 : 48000;
     g_st.rate_out = DEV_RATE;
     g_st.buffer_ms = g_buf_ms;
-    g_st.gain = g_gain;
+    g_st.gain_db10 = g_gain_db10;
     /* 控制端口最后一道闸门（D-01）：上层（main.c 的输入框、cli.c 的 --port）
      * 已经先行校验并给出可读错误，走到这里还把非法值带进来，只能是有人新增
      * 调用点漏了校验 —— 明确拒绝，绝不用 htons((u_short)port) 截断后照连
@@ -692,6 +912,16 @@ int eng_start(const char *hostport, int ctrl_port, int rate_idx, int buffer_ms, 
         elog("Opus 解码器已就绪（%s，%d Hz → 输出 48000 Hz）", opusdec_source(), g_st.rate);
     }
     snprintf(g_st.opus_src, sizeof(g_st.opus_src), "%s", opusdec_source());
+
+    /* R-39：上个会话结束时设备已释放，这里按用户偏好重开 */
+    if (g_mon_want) {
+        mon_lock();
+        if (!mon_open_locked()) {
+            g_mon_want = 0;
+            elog_warn("监听无法开启（无可用输出设备），已关闭「监听」开关");
+        }
+        mon_unlock();
+    }
 
     /* 设备：复用全局唯一句柄。打开失败不阻塞连接（协议与统计照跑）。 */
     if (devio_open()) {
@@ -766,7 +996,23 @@ void eng_snapshot(EngineStats *out)
     LeaveCriticalSection(&g_cs);
 }
 
-void eng_set_monitor(int on) { (void)on; }
+/* R-39 监听开关：on=1 打开（失败返回 0，UI 回弹并记 WARN）；on=0 立刻停。 */
+int eng_set_monitor(int on)
+{
+    int ok;
+    mon_lock();
+    if (on) {
+        g_mon_want = 1;
+        ok = mon_open_locked();
+        if (!ok) g_mon_want = 0;
+    } else {
+        g_mon_want = 0;
+        mon_close_locked();
+        ok = 1;
+    }
+    mon_unlock();
+    return ok;
+}
 
 /* D-06 静音：只截输出（灌音前零填充），不碰电平统计，
  * 所以电平表照常显示输入电平、静音不会「变红」。 */
