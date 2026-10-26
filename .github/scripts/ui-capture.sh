@@ -65,35 +65,54 @@ def center(node):
     return (int(left) + int(right)) // 2, (int(top) + int(bottom)) // 2
 
 
-clickable = []   # (area, x, y)：同名可点节点取面积最小者
-fallback = None
+# 两遍法 v3：① 收集**所有** text/desc 匹配点（精确匹配优先于子串匹配，
+# 避免「连接」撞上徽标「等待连接」、「音源」撞上提示「手机端音源档位」）；
+# ② 对**每个**匹配点，找包含该点的面积最小可点节点（Compose 的可点容器
+# 常是空文本 View，文字只是其不可点子节点）。v2 的缺陷：只为文档序第一个
+# 匹配点找祖先——「音源」先撞提示文本（周围无可点祖先）→ 永远点在死点，
+# 而 tab 容器明明包含另一个匹配点（三轮 CI 复现，01-connect.xml 实证）。
+# 多候选取面积最小（顶栏分段 < 摘要行 < 卡片）。
+def bounds_of(b):
+    l, t = b.split("][")[0].strip("[").split(",")
+    r, b2 = b.split("][")[1].strip("]").split(",")
+    return int(l), int(t), int(r), int(b2)
+
+
+def area_of(b):
+    l, t, r, b2 = bounds_of(b)
+    return (r - l) * (b2 - t)
+
+
+clickables = []   # (area, x, y, l, t, r, b2)：全部可点节点
+exact, fuzzy = [], []   # 匹配点 (x, y)
 for node in root.iter("node"):
     text = node.get("text") or ""
     desc = node.get("content-desc") or ""
-    if needle in text or needle in desc:
-        try:
-            x, y = center(node)
-        except Exception:
-            continue
-        b = node.get("bounds") or ""
-        try:
-            l, t = b.split("][")[0].strip("[").split(",")
-            r2, b2 = b.split("][")[1].strip("]").split(",")
-            area = (int(r2) - int(l)) * (int(b2) - int(t))
-        except Exception:
-            area = 1 << 30
-        if node.get("clickable") == "true":
-            clickable.append((area, x, y))
-        elif fallback is None:
-            fallback = (x, y)
-if clickable:
-    # 顶栏分段是小可点块，摘要行/卡片是大可点块：点错的后果是落在
-    # 错误的可点元素上（真机 02-source 实测踩过），故取面积最小者。
-    clickable.sort()
-    print(clickable[0][1], clickable[0][2])
+    b = node.get("bounds") or ""
+    try:
+        x, y = center(node)
+        l, t, r, b2 = bounds_of(b)
+    except Exception:
+        continue
+    if node.get("clickable") == "true":
+        clickables.append((area_of(b), x, y, l, t, r, b2))
+    if text == needle or desc == needle:
+        exact.append((x, y))
+    elif needle in text or needle in desc:
+        fuzzy.append((x, y))
+
+pts = exact or fuzzy
+best = None
+for mx, my in pts:
+    for area, cx, cy, l, t, r, b2 in clickables:
+        if l <= mx <= r and t <= my <= b2 and (best is None or area < best[0]):
+            best = (area, cx, cy)
+
+if best:
+    print(best[1], best[2])
     sys.exit(0)
-if fallback:
-    print(*fallback)
+if pts:
+    print(*pts[0])
     sys.exit(0)
 sys.exit(1)
 PY
@@ -104,7 +123,7 @@ PY
 # 曾出现「点了音源还在连接页」：点击落在重组中的节点上被丢弃）。
 tap_text() {  # tap_text <needle> [expect_after]
     local needle="$1" expect="${2:-}" pos try
-    for try in 1 2; do
+    for try in 1 2 3; do
         dump_ui _tap || { echo "::warning::tap_text($needle)：dump 失败"; return 1; }
         pos=$(find_center "$OUT/_tap.xml" "$needle") || { echo "::warning::找不到控件：$needle"; return 1; }
         # shellcheck disable=SC2086
@@ -115,7 +134,7 @@ tap_text() {  # tap_text <needle> [expect_after]
         if grep -qF "$expect" "$OUT/_tap2.xml" 2>/dev/null; then
             return 0
         fi
-        echo "::warning::tap_text($needle)：点按后未见「$expect」，重试（$try/2）"
+        echo "::warning::tap_text($needle)：点按后未见「$expect」，重试（$try/3）"
     done
 }
 
