@@ -59,7 +59,10 @@ void  ui_icon(HDC dc, RECT r, int kind, COLORREF c, int width);
 void  ui_card(HDC dc, RECT r);                  /* bg-card + R3 + 1px border */
 void  ui_card_title(HDC dc, RECT r, const wchar_t *title);
 
-enum { BTN_PRIMARY = 0, BTN_SECONDARY, BTN_DANGER, BTN_TEXT, BTN_ACCENT_OUT };
+/* BTN_DANGER_OUT（R-40）：与 BTN_ACCENT_OUT 同构的"危险描边"——err 1px 描边 +
+ * err 文字、透明底。用于"进行态可取消"的按钮（取消连接 / 停止重连）。 */
+enum { BTN_PRIMARY = 0, BTN_SECONDARY, BTN_DANGER, BTN_TEXT, BTN_ACCENT_OUT,
+       BTN_DANGER_OUT };
 /* D-10：hover 描边 border→accent 40%（T1 120ms 过渡，fade 由 g_ui.hover_fade 驱动）；
  *       press 矩形内缩 1px 重绘。enabled=0 为可见禁用（text-3）。 */
 void  ui_button(HDC dc, RECT r, const wchar_t *label, int id, int style, int enabled);
@@ -68,7 +71,12 @@ void  ui_button(HDC dc, RECT r, const wchar_t *label, int id, int style, int ena
 void  ui_seg_group(HDC dc, RECT r, const wchar_t * const *labels, int n,
                    int active, int id_base, const int *enabled);
 void  ui_slider(HDC dc, RECT r, int pos, int id);       /* pos 0..1000 */
-void  ui_switch(HDC dc, RECT r, int on);                /* C-08 开关 40×20 */
+void  ui_switch(HDC dc, RECT r, int on, int pos);      /* 开关：pos = 动画位置 0..1000 */
+enum { SWI_MUTE = 0, SWI_MON, SWI_REC, SWI_COUNT };
+void  ui_switch_anim_set(int which, int on);   /* 设定目标态（点击时调用） */
+int   ui_switch_anim_step(void);              /* 推进动画，返回 1 = 仍在动（需重绘） */
+int   ui_switch_anim_pos(int which);          /* 当前动画位置 0..1000 */
+void  ui_switch_anim_sync(void);              /* 位置直接对齐目标（不播动画） */
 void  ui_badge(HDC dc, RECT r, const wchar_t *text, COLORREF fg, COLORREF bg);
 void  ui_pill(HDC dc, RECT r, const wchar_t *key, const wchar_t *val);
 void  ui_panel_hdr(HDC dc, RECT r, const wchar_t *title, const wchar_t *sum,

@@ -557,10 +557,20 @@ void ui_button(HDC dc, RECT r, const wchar_t *label, int id, int style, int enab
         fg = g_th.accent;
         f = ui_font(14, FW_NORMAL, 0);
         break;
+    case BTN_DANGER_OUT:
+        /* R-40 进行态可取消（取消连接 / 停止重连）：err 描边 + err 文字，透明底。
+         * 与 BTN_ACCENT_OUT 同构，只换颜色令牌；hover 时向 text 提亮。 */
+        ui_stroke_round(dc, rr, sd(8),
+                        fade ? mix_c(g_th.err, g_th.text, 30 * fade / 1000)
+                             : g_th.err, 255, 1);
+        fg = g_th.err;
+        f = ui_font(14, FW_NORMAL, 0);
+        break;
     case BTN_TEXT:
     default:
-        /* 小文字按钮（11/15）：text-3 → hover text-1 */
-        ui_text(dc, rr, label, ui_font(11, FW_NORMAL, 0),
+        /* 小文字按钮（R-43：11px / Semibold，与状态徽标同字重同基线）：
+         * text-3 → hover 只提亮前景，宽度由布局按"文字 + 左右各 8px"算好，hover 不变宽 */
+        ui_text(dc, rr, label, ui_font(11, FW_SEMIBOLD, 0),
                 fade ? mix_c(g_th.text_mute, g_th.text, 100 * fade / 1000) : g_th.text_mute,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         return;
@@ -628,22 +638,6 @@ void ui_slider(HDC dc, RECT r, int pos, int id)
     ui_stroke_round(dc, th, sd(8), g_th.stroke, 255, 1);
 }
 
-/* 开关（C-08 形态 52×32）：滑块直径随控件高度走，40×20 / 52×32 都能用 */
-void ui_switch(HDC dc, RECT r, int on)
-{
-    int h = r.bottom - r.top;
-    int rad = h / 2;
-    int inset = sd(4);
-    int d = h - inset * 2;
-    RECT knob;
-    if (d < sd(8)) d = sd(8);
-    ui_fill_round(dc, r, rad, on ? g_th.accent : g_th.sunken, 255);
-    knob.top = r.top + inset;
-    knob.bottom = knob.top + d;
-    knob.left = on ? (r.right - inset - d) : (r.left + inset);
-    knob.right = knob.left + d;
-    ui_fill_round(dc, knob, d / 2, on ? RGB(255, 255, 255) : g_th.text_mute, 255);
-}
 
 void ui_badge(HDC dc, RECT r, const wchar_t *text, COLORREF fg, COLORREF bg)
 {
@@ -965,22 +959,49 @@ void ui_draw_conn_card(HDC dc)
     draw_input(dc, g_lo.ed_port, L"控制端口");
     draw_input(dc, g_lo.ed_media, L"媒体端口（留空 = 随机）");
 
-    /* 主按钮：状态机着色 + D-04 运行态呼吸 */
+    /* 主按钮：状态机着色 + D-04 运行态呼吸
+     *
+     * R-40：自动重连也是"进行态"，必须给出口。优先级：
+     *   重连中（!running && autorec && rc_armed && rc_count>0）→「停止重连」
+     *   running && 非推流                                    →「取消连接」
+     *   running && 推流                                      →「断开连接」
+     *   其余                                                 →「连接」
+     * 前两个是"可取消"的进行态，用危险描边（BTN_DANGER_OUT）；否则空闲态在
+     * 重连期间长得跟空闲一模一样，用户没有任何办法停下来。 */
     {
+        int reconnecting = (!g_ui.running && g_ui.autorec && g_ui.rc_armed &&
+                            g_ui.rc_count > 0);
         const wchar_t *lbl = L"连接";
         int style = BTN_PRIMARY;
         int enabled = (g_ui.drv.state == DRV_READY);
-        if (g_ui.running) {
+        if (reconnecting) {
+            lbl = L"停止重连"; style = BTN_DANGER_OUT;
+            enabled = 1;                       /* "停"不需要驱动，永远可点 */
+        } else if (g_ui.running) {
             if (g_ui.st.state == ST_STREAMING) {
                 lbl = L"断开连接"; style = BTN_DANGER;
             } else {
-                lbl = L"连接中…"; style = BTN_ACCENT_OUT;
+                lbl = L"取消连接"; style = BTN_DANGER_OUT;
             }
             enabled = 1;
         }
         if (g_ui.running && g_ui.st.state == ST_STREAMING)
             ui_breath_glow(dc, g_lo.btn_conn);
         ui_button(dc, g_lo.btn_conn, lbl, ID_CONN, style, enabled);
+    }
+
+    /* R-44：自动重连开关（连接行为，归位到连接卡）。
+     * 排在端口输入与主按钮之间，右对齐到卡片内距，标签在开关左侧。
+     * 「自动重连」与「连接/断开」是同一件事的两端：断了自动续上。 */
+    {
+        RECT sr = g_lo.sw_autorec;
+        HFONT f = ui_font(14, FW_NORMAL, 0);
+        int lw = ui_measure_text(L"自动重连", f);
+        RECT lr = { sr.left - sd(8) - lw, sr.top, sr.left - sd(8), sr.bottom };
+        ui_text(dc, lr, L"自动重连", f,
+                g_ui.autorec ? g_th.text : g_th.text_dim,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        ui_switch(dc, sr, g_ui.autorec, ui_switch_anim_pos(SWI_REC));
     }
 }
 
@@ -994,10 +1015,14 @@ void ui_draw_drv_card(HDC dc)
     ui_card(dc, r);
     ui_card_title(dc, r, L"驱动");
 
-    /* 标题行右侧：状态徽标（C-11 三通道）+ 两个小文字按钮 */
+    /* 标题行右侧：状态徽标（C-11 三通道）+ 两个小文字按钮。
+     * R-43：三个元素统一 11px/Semibold、同一行高（top+12 .. top+32）、垂直居中，
+     * 间距统一 8px、按钮左右内边距各 8px；徽标宽度也按 8+8 算，三者基线一致。 */
     {
         HFONT bf = ui_font(11, FW_SEMIBOLD, 0);
         const wchar_t *txt = drv_state_text(d->state);
+        /* 徽标内边距 26 = 左 8 + 圆点 6 + 间隙 4 + 右 8（ui_badge 的固定布局）；
+         * 按钮才是"文字 + 8 + 8"。两者口径不同，别合并。 */
         int bw = ui_measure_text(txt, bf) + sd(26);
         RECT br = { g_lo.btn_uninstall.left - sd(8) - bw, r.top + sd(12),
                     g_lo.btn_uninstall.left - sd(8), r.top + sd(32) };
@@ -1023,7 +1048,20 @@ void ui_draw_drv_card(HDC dc)
             : L"未检测到虚拟麦克风驱动。先装驱动，才能把手机麦克风送进 Windows。";
         ui_text(dc, sr, why, ui_font(12, FW_NORMAL, 0), g_th.text_dim,
                 DT_LEFT | DT_TOP | DT_WORDBREAK);
-        ui_button(dc, g_lo.btn_install, L"安装驱动", ID_INSTALL, BTN_PRIMARY, 1);
+        /* R-42：同目录扫到官方安装包 → 明示来源，并把主按钮改成导入（仍是 primary）；
+         * 找不到就保持「安装驱动」+ 原有空包提示路径。 */
+        if (g_ui.setup_name[0]) {
+            wchar_t line[300];
+            RECT lr = { r.left + ui_pad(), g_lo.btn_install.top - sd(19),
+                        r.right - ui_pad(), g_lo.btn_install.top - sd(3) };
+            swprintf(line, 300, L"检测到官方安装包：%ls", g_ui.setup_name);
+            ui_text(dc, lr, line, ui_font(12, FW_NORMAL, 0), g_th.text_dim,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            ui_button(dc, g_lo.btn_install, L"从安装包导入驱动", ID_INSTALL,
+                      BTN_PRIMARY, 1);
+        } else {
+            ui_button(dc, g_lo.btn_install, L"安装驱动", ID_INSTALL, BTN_PRIMARY, 1);
+        }
     }
 }
 
