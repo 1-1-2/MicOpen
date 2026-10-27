@@ -729,8 +729,12 @@ exit 0
 if ($Stage -eq 's17') {
 $dir = "probe-results/screenshots"
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
+$env:MICLINK_EXPAND_ALL = '1'
+$env:MICLINK_SHOW_MONITOR = '1'
+$env:MICLINK_SHOW_HELP = '1'
 $p = Start-Process -FilePath "$env:GITHUB_WORKSPACE\dist\womic.exe" `
   -WorkingDirectory "$env:GITHUB_WORKSPACE\dist" -PassThru
+Remove-Item Env:MICLINK_EXPAND_ALL, Env:MICLINK_SHOW_MONITOR, Env:MICLINK_SHOW_HELP
 
 # 等主窗口就绪（最多 10s，每 0.5s 轮询一次）
 $hwnd = [IntPtr]::Zero
@@ -786,6 +790,8 @@ if ($w -gt 0 -and $h -gt 0) {
   "printwindow=$ok" | Out-File -Append "$dir/h2-gui-info.txt"
   $shotOk = Test-Path "$dir/gui-main.png"
 }
+# Monitor and help screenshots are captured during the native UI test, when
+# those child windows are known to be visible in the interactive session.
 # 整屏兜底：PrintWindow 在个别会话下会出全黑，留一张屏幕截图对照
 try {
   Add-Type -AssemblyName System.Windows.Forms

@@ -109,9 +109,8 @@ const char *cli_help_text(void)
     "驱动归属:\n"
     "  womic.sys / womic.inf / womic.cat 版权归 " DRV_OWNER " 所有，\n"
     "  版本 " DRV_VERSION "，来源 " DRV_SOURCE_URL "。\n"
-    "  本项目原样再分发：未修改、未重新签名，仅复用其已签名的虚拟声卡功能。\n"
-    "  ⚠ 这些第三方二进制**不在本 exe 里**，只随 womic-drvinst.exe 分发；\n"
-    "    本 exe 不含任何第三方二进制，下面的「驱动包来源」也会如实显示未内置。\n"
+    "  客户端使用电脑上已安装的兼容虚拟麦克风驱动。\n"
+    "  本应用不内嵌驱动；安装器是否含驱动取决于所使用的驱动包。\n"
     "\n"
     "被杀软误报时的处理:\n"
     "  1. 右键 womic.exe → 属性 → 勾选「解除锁定」（若有）\n"
@@ -477,8 +476,8 @@ int cli_run(CliArgs *a)
         char line[160];
         cli_ensure_console(1);
         g_ui.gain_ext = a->gain_ext;   /* 映射函数读这个标志，切量程 */
-        out(a->gain_ext ? "pos\tdB\t倍率\t读数（扩展量程 0–501%）\n"
-                        : "pos\tdB\t倍率\t读数（常态量程 0–200%）\n");
+        out(a->gain_ext ? "pos\tdB\t倍率\t读数（扩展量程 0.1–501%）\n"
+                        : "pos\tdB\t倍率\t读数（常态量程 0.1–200%）\n");
         for (pos = 0; pos <= 1000; pos += 50) {
             int db10 = ui_pos_to_db10(pos);
             double m = pow(10.0, db10 / 200.0);

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">WO Mic 采集端</string>
+    <string name="app_name">MicLink 采集端</string>
 
     <!-- ==================== 前台服务通知（D-16：通知标题 = 状态词，与主页徽标同一事实来源） ==================== -->
     <string name="notification_action_stop">停止</string>
@@ -66,28 +66,28 @@
     <string name="capture_source_camcorder">摄像录音</string>
     <string name="capture_source_unprocessed">原始数据</string>
     <!-- R-37：竖排列表右侧的一句特性说明（必须准确，别写"更好/更差"这类无依据的话） -->
-    <string name="capture_source_default_desc">系统默认处理，最省心</string>
-    <string name="capture_source_mic_desc">原始麦克风，未做语音优化</string>
-    <string name="capture_source_voice_recognition_desc">为识别优化，可能压动态</string>
-    <string name="capture_source_voice_communication_desc">为通话优化，含回声抑制</string>
+    <string name="capture_source_default_desc">由系统选择处理方式</string>
+    <string name="capture_source_mic_desc">普通麦克风采集</string>
+    <string name="capture_source_voice_recognition_desc">面向语音识别</string>
+    <string name="capture_source_voice_communication_desc">面向通话，处理因设备而异</string>
     <string name="capture_source_camcorder_desc">随视频录制调优</string>
-    <string name="capture_source_unprocessed_desc">不做任何系统处理（降噪失效）</string>
-    <string name="capture_source_unprocessed_unsupported">当前设备不支持 UNPROCESSED 音源（系统属性未声明），已禁用。</string>
+    <string name="capture_source_unprocessed_desc">尽量减少系统处理</string>
+    <string name="capture_source_unprocessed_unsupported">设备未声明支持原始音源，暂不可选。</string>
 
     <string name="capture_mic_auto">跟随系统</string>
     <string name="capture_mic_routed">当前实际生效：%1$s</string>
     <string name="capture_mic_not_recording">当前未在录音，所选设备将在下次开始推流时生效。</string>
-    <string name="capture_mic_hint">选中后经 AudioRecord.setPreferredDevice 应用；设备失效时自动回退系统默认并提示。</string>
+    <string name="capture_mic_hint">选择后尝试切换；设备不可用时使用系统默认设备并提示。</string>
     <string name="capture_device_submix_disabled">远程混音捕获的是系统播放声（录屏场景），不能作为麦克风输入。</string>
 
     <string name="capture_effect_ns">降噪（NS）</string>
-    <string name="capture_effect_ns_desc">系统 NoiseSuppressor，抑制稳态噪声。</string>
+    <string name="capture_effect_ns_desc">使用系统降噪，效果因设备而异。</string>
     <string name="capture_effect_aec">回声消除（AEC）</string>
-    <string name="capture_effect_aec_desc">系统 AcousticEchoCanceler，消除扬声器回声。单向推流一般不需要。</string>
+    <string name="capture_effect_aec_desc">尝试抑制手机端回声；此处没有电脑扬声器的播放参考。</string>
     <string name="capture_effect_agc">自动增益（AGC）</string>
-    <string name="capture_effect_agc_desc">系统 AutomaticGainControl，自动放大过小声级。</string>
+    <string name="capture_effect_agc_desc">使用系统自动调整输入音量。</string>
     <string name="capture_effect_unavailable">当前设备不支持该效果（系统未提供对应音效实现）</string>
-    <string name="capture_effect_hint">开关变更即时生效：正在推流时会自动重建录音链路（可能有半秒左右杂音）。「原始数据」音源下系统可能拒绝附加效果。</string>
+    <string name="capture_effect_hint">更改后会重建采集链路，声音可能短暂中断；「原始数据」音源可能不支持系统效果。</string>
     <string name="capture_debug_tone_note">调试音模式已开启：不打开 AudioRecord，输入与系统效果暂不生效。</string>
 
     <!-- 高级卡（D-21） -->
@@ -111,6 +111,8 @@
     <string name="capture_msg_effect_failed">系统%1$s启用失败：%2$s</string>
 
     <!-- ==================== R-34 连接页只读状态栏 ==================== -->
+    <string name="capture_status_title">采集与传输状态</string>
+    <string name="capture_status_effect_hint">效果显示为所选设置，实际启用情况取决于系统。</string>
     <string name="status_sent">已发送</string>
     <string name="status_device_selected">已选设备</string>
     <string name="status_ns">降噪</string>
@@ -145,16 +147,18 @@
     <string name="palette_stone">石灰</string>
     <string name="palette_brand_blue">品牌蓝</string>
     <string name="theme_dynamic_unsupported">当前系统（Android 11 及以下）不支持动态取色，已回退到「%1$s」</string>
+    <string name="theme_preview_badge">预览</string>
+    <string name="theme_preview_address">示例地址 · 192.168.1.5:8125</string>
     <string name="theme_section_amoled">AMOLED 纯黑</string>
     <string name="theme_amoled_hint">仅深色模式生效：背景与卡片统一为纯黑，用灰度梯度区分层级</string>
     <string name="theme_amoled_unavailable">当前为浅色模式，AMOLED 仅在深色模式下生效</string>
 
     <!-- ==================== 关于与帮助 ==================== -->
     <string name="usage_title">使用方式</string>
-    <string name="usage_body">1. 手机与 PC 接入同一局域网；\n2. 点「启动」，等待状态变为「等待连接」；\n3. 在 PC 端 WO Mic 客户端填入主页显示的地址；\n4. PC 端点开始推流后，手机自动开始采集并发送。</string>
-    <string name="protocol_note">协议实现见 docs/protocol/womic-wifi-protocol-v1.md（双端实证）。</string>
-    <string name="about_protocol">协议说明</string>
-    <string name="about_protocol_body">手机是 TCP 服务端（默认端口 8125）+ UDP 发送端：PC 客户端连入后经 CONFIG 消息协商采样率与媒体端口，随后 Opus 编码音频经 UDP 发出。控制通道与媒体通道分离，心跳 5s 超时断开。</string>
+    <string name="usage_body">1. 手机与电脑连接同一网络；\n2. 手机点「启动」，等待连接；\n3. 在电脑的 MicLink 客户端输入手机显示的地址；\n4. 电脑点「连接」，手机开始采集和发送声音。</string>
+    <string name="protocol_note">电脑需要预先安装兼容的 WO Mic 虚拟麦克风驱动。</string>
+    <string name="about_protocol">连接与兼容性</string>
+    <string name="about_protocol_body">手机通过网络向电脑发送声音，采样率由电脑端连接时选择。连接建立后，在录音软件中选择虚拟麦克风即可使用。</string>
     <string name="about_version">版本</string>
     <string name="about_app_version">应用版本</string>
     <string name="about_opus_version">libopus 版本</string>

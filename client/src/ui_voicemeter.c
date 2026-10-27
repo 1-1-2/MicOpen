@@ -373,13 +373,13 @@ static void draw_gain(HDC dc, RECT card)
     wchar_t rd[48];
     RECT rr = { x1 - sd(220), gy, x1, gy + sd(18) };
     /* R-24：读数右对齐；窄窗（900×560）放不下全称时逐级缩短，绝不与读数重叠。
-     * R-47：量程随「扩展增益」开关变化（0–200% ↔ 0–501%），标题跟着读数走 ——
+     * R-47：量程随「扩展增益」开关变化（0.1–200% ↔ 0.1–501%），标题跟着读数走 ——
      * 不然标题写死 200%、读数却是 501%，两者互相打架。 */
-    static const wchar_t *const lbl_full_n   = L"电脑端本地增益（0–200%）";
-    static const wchar_t *const lbl_mid_n    = L"本地增益（0–200%）";
+    static const wchar_t *const lbl_full_n   = L"电脑端本地增益（0.1–200%）";
+    static const wchar_t *const lbl_mid_n    = L"本地增益（0.1–200%）";
     static const wchar_t *const lbl_short    = L"本地增益";
-    static const wchar_t *const lbl_full_e   = L"电脑端本地增益（0–501%）";
-    static const wchar_t *const lbl_mid_e    = L"本地增益（0–501%）";
+    static const wchar_t *const lbl_full_e   = L"电脑端本地增益（0.1–501%）";
+    static const wchar_t *const lbl_mid_e    = L"本地增益（0.1–501%）";
     const wchar_t *lbl;
     int lw, rw, avail = x1 - x0;
     RECT lr;
@@ -415,23 +415,24 @@ static void draw_gain(HDC dc, RECT card)
                     g_lo.slider.top - sd(7) + sd(8), g_th.accent, 2.0, 255);
         }
     }
-    /* 0 dB 刻度：90.9% 处 1.5×12 accent 竖线（D-07） */
+    /* 0 dB 刻度按当前量程计算，扩展档会向左移动。 */
     {
-        int zx = x0 + (x1 - x0) * 909 / 1000;
+        int zx = x0 + (x1 - x0) * ui_gain_pos(0) / 1000;
         ui_line(dc, zx, g_lo.slider.top + sd(2), zx, g_lo.slider.top + sd(14),
                 g_th.accent, 1.5, 255);
     }
-    /* dB 刻度：-60/-36/-24/-12/0 dB/+6 @ 0/36.4/54.5/72.7/90.9/100% */
+    /* 刻度与吸附点共用 dB 值和当前量程的映射。 */
     {
-        static const wchar_t *sc[6] = { L"-60", L"-36", L"-24", L"-12", L"0 dB", L"+6" };
-        static const int pos[6] = { 0, 364, 545, 727, 909, 1000 };
+        static const wchar_t *sc[7] = { L"-60", L"-48", L"-36", L"-24", L"-12", L"0 dB", L"+6" };
+        static const int db10[7] = { -600, -480, -360, -240, -120, 0, 60 };
         HFONT f = ui_font(11, FW_NORMAL, 1);
         int sy = g_lo.slider.bottom + sd(2);
         int k;
-        for (k = 0; k < 6; k++) {
-            int sx = x0 + (x1 - x0) * pos[k] / 1000;
+        for (k = 0; k < 7; k++) {
+            int target = (k == 6 && g_ui.gain_ext) ? GAIN_DB10_MAX_EXT : db10[k];
+            int sx = x0 + (x1 - x0) * ui_gain_pos(target) / 1000;
             ui_text(dc, (RECT){ sx - sd(30), sy, sx + sd(30), sy + sd(14) },
-                    sc[k], f, (k == 4) ? g_th.text_dim : g_th.text_mute,
+                    (k == 6 && g_ui.gain_ext) ? L"+14" : sc[k], f, (k == 5) ? g_th.text_dim : g_th.text_mute,
                     DT_CENTER | DT_SINGLELINE);
         }
     }
@@ -441,7 +442,7 @@ static void draw_gain(HDC dc, RECT card)
 /* 三个开关同形态（52×32），标签画在各自开关左侧（右对齐贴开关 6px）。
  * 静音 = 输出截断（D-06）；监听设置按钮打开独立监听面板；
  * 扩展增益（R-47）= 把增益上限从 +6 dB（200%）抬到 +14 dB（501%），
- * 超过 100% 就会削波 —— 这是刻意留的"炸麦"档位。
+ * 较高输入电平叠加增益可能削波。
  * R-44：自动重连开关已移出电平卡，挪到左侧连接卡（连接行为归连接卡）。
  *
  * 标签文案由布局决定（ui_lbl_gainext()），绘制只负责画——和顶栏
