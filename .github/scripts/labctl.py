@@ -19,6 +19,14 @@ import uuid
 import zipfile
 import io
 
+SSH_TRANSPORT_NAMES={'tailnet':'Tailscale Tailnet','relay':'Upterm Relay'}
+
+
+def ssh_transport(value):
+    for key,name in SSH_TRANSPORT_NAMES.items():
+        if value in [key,name]:return key
+    raise ValueError('ssh_transport: choose Tailscale Tailnet or Upterm Relay')
+
 
 def repo():
     value=os.environ.get('GH_REPO') or os.environ.get('GITHUB_REPOSITORY')
@@ -42,7 +50,10 @@ def api(path,method='GET',data=None,raw=False):
     try:
         with urllib.request.build_opener(NoRedirect()).open(request,timeout=30) as response:body=response.read()
     except urllib.error.HTTPError as e:
-        if e.code not in [301,302,303,307,308]:raise ValueError(f'GitHub HTTP {e.code}: {method} {path}') from None
+        if e.code not in [301,302,303,307,308]:
+            try:detail=str(json.loads(e.read(8192)).get('message','')).replace(token,'[REDACTED]')
+            except (ValueError,UnicodeError):detail=''
+            raise ValueError(f'GitHub HTTP {e.code}: {method} {path}: {detail[:2000]}') from None
         # 下载签名地址时不把 GitHub token 转发给另一台主机。
         with urllib.request.urlopen(e.headers['Location'],timeout=30) as response:body=response.read()
     return body if raw else json.loads(body) if body else {}
@@ -55,20 +66,32 @@ def output(values):
     print(json.dumps(values,ensure_ascii=False))
 
 
+def integer_input(value,name,minimum,maximum):
+    if isinstance(value,bool):raise ValueError(name+' must be an integer')
+    if isinstance(value,str):
+        if not re.fullmatch(r'[0-9]+',value):raise ValueError(name+' must contain decimal digits only')
+        value=int(value)
+    if not isinstance(value,(int,float)) or value!=int(value) or not minimum<=value<=maximum:raise ValueError(name+' outside allowed integer range')
+    return int(value)
+
+
 def plan():
     a=json.loads(os.environ['LAB_INPUTS']);scenario=a['scenario'];target=a['target'];minutes=a['session_minutes'];source=a['artifact_run_id'];pause=a['pause_at']
+    transport=ssh_transport(a.get('ssh_transport','Tailscale Tailnet'))
     if scenario not in ['base','toolchain','built','installed','verify','dual'] or target not in ['windows','linux','android','both']:raise ValueError('invalid scenario/target')
-    if not isinstance(minutes,(int,float)) or int(minutes)!=minutes or not 1<=minutes<=120:raise ValueError('session_minutes must be an integer 1–120')
-    if not isinstance(source,(int,float)) or int(source)!=source or source<0:raise ValueError('artifact_run_id must be a nonnegative integer')
+    minutes=integer_input(minutes,'session_minutes',1,120)
+    source=integer_input(source,'artifact_run_id',0,2**63-1)
     if scenario=='dual':
         target='both'
         if pause not in ['ready','after-test','on-failure','none']:raise ValueError('dual pause_at: ready/after-test/on-failure/none')
     elif target=='linux' and scenario not in ['base','toolchain']:raise ValueError('linux only supports base/toolchain; choose android for the emulator')
     elif target in ['android','both'] and pause in ['before-permissions','after-permissions']:raise ValueError('permission matrix pause points are Windows-only')
+    if scenario not in ['verify','dual'] and pause not in ['ready','none']:raise ValueError('pause_at applies to verify/dual; preparation scenes use ready/none')
     products=['android','windows'] if target=='both' else [target]
     needs_product=scenario in ['built','installed','verify','dual']
     flags={p:str(needs_product and p in products and source==0).lower() for p in ['android','windows']}
     flags['dual']=str(scenario=='dual').lower()
+    flags['ssh_transport']=transport
     flags['matrix']=json.dumps({'include':[{'role':p,'os':'windows-latest' if p=='windows' else 'ubuntu-latest'} for p in products]},separators=(',',':'))
     source=int(source)
     if source:
@@ -85,7 +108,7 @@ def plan():
     output(flags)
     if os.environ.get('GITHUB_STEP_SUMMARY'):
         with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:
-            f.write(f'## Lab 执行计划\n\n场景 `{scenario}`；目标 `{target}`；暂停 `{pause}`；会话 {int(minutes)} 分钟；SSH 正文公开 `{a["stream_logs"]}`。\n\n产物来源：'+('本次构建' if not source else '指定运行 `'+str(source)+'`')+'。\n')
+            f.write(f'## Lab 执行计划\n\n场景 `{scenario}`；目标 `{target}`；暂停 `{pause}`；会话 {int(minutes)} 分钟；接入 **{SSH_TRANSPORT_NAMES[transport]}**；SSH 正文公开 `{a["stream_logs"]}`。\n\n产物来源：'+('本次构建' if not source else '指定运行 `'+str(source)+'`')+'。\n')
 
 
 def connection(run,role,attempt,timeout):
@@ -168,10 +191,12 @@ def dispatch(workflow,ref,items):
     inputs={}
     for item in items:
         k,v=item.split('=',1)
-        try:v=json.loads(v)
-        except json.JSONDecodeError:pass
+        # REST dispatch 的 inputs 走字符串；workflow 的类型声明负责还原布尔/数字。
         inputs[k]=v
     inputs.setdefault('request_id',uuid.uuid4().hex[:12])
+    # 网页 choice 使用完整名称；本工具仍接受旧的简写并在发送前转换。
+    if workflow=='lab.yml' and 'ssh_transport' in inputs:
+        inputs['ssh_transport']=SSH_TRANSPORT_NAMES[ssh_transport(inputs['ssh_transport'])]
     try:result=api('/actions/workflows/'+workflow+'/dispatches','POST',{'ref':ref,'inputs':inputs})
     except (urllib.error.URLError,TimeoutError):
         raise ValueError('dispatch response uncertain; inspect request_id='+inputs['request_id']+' before retrying') from None
@@ -247,7 +272,10 @@ def main():
     if a.cmd=='connection':
         if a.output:
             p=Path(a.output);p.write_text(json.dumps(c,ensure_ascii=False,indent=2));p.chmod(0o600);print('Connection metadata saved: '+str(p))
-        else:print(json.dumps(c,ensure_ascii=False,indent=2))
+        else:
+            visible={k:c[k] for k in ['run_id','attempt','role','sha','host','user','port','deadline_epoch','stream_logs']}
+            visible.update(transport='relay' if 'relay' in c else 'tailnet',hint='Use --output to save complete metadata without displaying relay connection material')
+            print(json.dumps(visible,ensure_ascii=False,indent=2))
         return 0
     if a.cmd=='ssh-config':
         if not a.output:raise ValueError('ssh-config requires --output')

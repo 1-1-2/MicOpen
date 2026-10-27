@@ -33,6 +33,13 @@ class ArtifactTests(unittest.TestCase):
     def test_required_skipped_job_does_not_pass(self):
         needs={'plan':{'result':'success','outputs':{'android':'false','windows':'true','verify':'true'}},'checks':{'result':'success'},'build-windows':{'result':'success'},'verify-windows':{'result':'skipped'}}
         with patch.dict(os.environ,{'NEEDS_JSON':json.dumps(needs)}):self.assertTrue(ci.summary())
+    def test_selected_lab_scene_cannot_be_skipped(self):
+        needs={'plan':{'result':'success','outputs':{'dual':'false'}},'scene':{'result':'skipped'},'linux-app':{'result':'skipped'},'windows-client':{'result':'skipped'}}
+        with patch.dict(os.environ,{'NEEDS_JSON':json.dumps(needs)}):self.assertTrue(ci.summary())
+        needs['plan']['outputs']['dual']='true';needs['linux-app']['result']='success'
+        with patch.dict(os.environ,{'NEEDS_JSON':json.dumps(needs)}):self.assertTrue(ci.summary())
+        needs['windows-client']['result']='success'
+        with patch.dict(os.environ,{'NEEDS_JSON':json.dumps(needs)}):self.assertFalse(ci.summary())
     def test_deadline_kills_process(self):
         self.assertEqual(ci.run(.05,[sys.executable,'-c','import time;time.sleep(10)']),124)
     def test_invalid_lab_combinations_fail_before_runner_allocation(self):
@@ -43,10 +50,12 @@ class ArtifactTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d);(root/'probe-results').mkdir();(root/'probe-results/private-note.txt').write_text('DO NOT UPLOAD')
             (root/'probe-results/capture.wav').write_bytes(b'personal audio')
+            (root/'probe-results/record').mkdir();(root/'probe-results/record/personal-note.json').write_text('{\"private\":true}')
+            (root/'probe-results/personal-verdict.json').write_text('{\"private\":true}')
             (root/'probe-results/verdict.txt').write_text('RESULT=PASS')
             with patch.object(ci,'ROOT',root),patch.object(ci.subprocess,'check_output',return_value='fake-sha\n'):
                 ci.stage('lab-report')
             out=root/'_public/lab-report'
-            self.assertTrue((out/'verdict.txt').exists());self.assertFalse((out/'private-note.txt').exists());self.assertFalse((out/'capture.wav').exists())
+            self.assertTrue((out/'verdict.txt').exists());self.assertFalse((out/'private-note.txt').exists());self.assertFalse((out/'capture.wav').exists());self.assertFalse((out/'record/personal-note.json').exists());self.assertFalse((out/'personal-verdict.json').exists())
 
 if __name__=='__main__':unittest.main()

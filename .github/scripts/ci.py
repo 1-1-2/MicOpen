@@ -57,7 +57,7 @@ def stage(kind):
     else:
         # 不上传整个 probe-results。人工 Lab 只导出结构化摘要；不会自动打包桌面或音频。
         base=ROOT/'probe-results'
-        patterns=['verdict.txt','*verdict*.json','relay-stats.json','record/*.json']
+        patterns=['verdict.txt','relay-stats.json','record/summary.json']
         if kind=='report':patterns+=['logs/[a-h]*.txt','logs/0-env.txt','logs/hello*.txt','interop/attempt-*.out','ui-screenshots/*.png','ui-screenshots/*.xml','screenshots/*.png']
         for pattern in patterns:files.extend(base.glob(pattern))
         files=sorted(set(p for p in files if p.is_file() and not p.is_symlink()))
@@ -127,12 +127,16 @@ def summary():
     jobs=json.loads(os.environ.get('NEEDS_JSON','{}'));failed=[]
     # 汇总必须区分“未选中”和“依赖失败后被跳过”，不能让 skipped 洗绿。
     plan_outputs=jobs.get('plan',{}).get('outputs',{})
-    required={'checks'}
+    required={'plan'}
+    if 'checks' in jobs:required.add('checks')
+    if 'scene' in jobs:
+        required.update(['linux-app','windows-client'] if plan_outputs.get('dual')=='true' else ['scene'])
     if plan_outputs.get('android')=='true':required.add('build-android')
     if plan_outputs.get('windows')=='true':required.add('build-windows')
     if plan_outputs.get('verify')=='true':
         if 'build-android' in required:required.update(['protocol-tests','verify-android'])
         if 'build-windows' in required:required.add('verify-windows')
+    failed.extend(sorted(required-set(jobs)))
     for name,j in jobs.items():
         print(name,j.get('result'))
         if j.get('result') in ['failure','cancelled'] or (name in required and j.get('result')!='success'):failed.append(name)
