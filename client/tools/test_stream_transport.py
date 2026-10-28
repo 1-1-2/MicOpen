@@ -40,6 +40,7 @@ def exercise(exe, scenario):
                         assert head[0] == expected
                         if expected == 101:
                             assert payload[-1] == 0x53
+                            if scenario == 'closed': return
                             peer.sendall(frame(101,bytes([0,4,0 if scenario=='legacy' else 2])))
                             if scenario == 'legacy': return
                         else: peer.sendall(frame(expected,b'\0'))
@@ -51,7 +52,9 @@ def exercise(exe, scenario):
                         # WO Mic format C, Opus silence, original datagram preserved.
                         packet = struct.pack('>BBHHIB',4,0,10,seq,seq*960,5)+b'\xf8\xff\xfe'
                         wire = frame(200,packet)
-                        peer.sendall(wire[:3]); peer.sendall(wire[3:])
+                        peer.sendall(wire[:3])
+                        if scenario == 'slowheader' and seq == 0: time.sleep(.25)
+                        peer.sendall(wire[3:])
                         seq = (seq + 1) & 0xffff
                         time.sleep(.02)
         except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError):
@@ -63,16 +66,18 @@ def exercise(exe, scenario):
     worker.join(16)
     assert not worker.is_alive(), 'fixture did not stop'
     assert not errors, errors
-    if scenario=='media':
+    if scenario in ('media', 'slowheader'):
         assert p.returncode==0, p.stdout
         # CLI prints ASCII "OK" only after ST_STREAMING; require received media too.
         text=p.stdout.decode('utf-8',errors='replace')
         assert 'OK' in text, text
         import re
         assert re.search(r'帧=[1-9]\d*',text), text
-    else: assert p.returncode!=0, (scenario,p.stdout)
+    else:
+        assert p.returncode!=0, (scenario,p.stdout)
+        if scenario == 'closed': assert '对端已关闭连接' in p.stdout.decode('utf-8', errors='replace'), p.stdout
     print('PASS stream transport:',scenario)
 
 
 if __name__=='__main__':
-    for case in ('media','legacy','oversize'): exercise(sys.argv[1],case)
+    for case in ('media','slowheader','legacy','oversize','closed'): exercise(sys.argv[1],case)
