@@ -190,6 +190,7 @@ typedef struct {
 } EngineStats;
 
 /* 引擎线程生命周期 */
+void eng_set_transport(int mode);
 int  eng_start(const char *host, int ctrl_port, int rate_idx, int buffer_ms, int gain);
 void eng_stop(void);
 /* 回收「worker 已自行结束」的会话资源（线程句柄 / 设备 / 解码器），
@@ -255,6 +256,7 @@ void singleinst_shutdown(void);
 /* ------------------------------------------------------------- CLI */
 typedef struct {
     const wchar_t *host_pos;  /* --host 的原始（宽字符）值 */
+    int         transport;
     int         port;         /* --port，默认 8125 */
     int         media_port;   /* --media-port，0 = 随机分配（默认） */
     int         rate;         /* --rate 48000/16000/8000 → rate_idx 2/1/0 */
@@ -327,7 +329,7 @@ typedef struct {
     int   gain_ext;            /* R-47 扩展增益范围：1 = 上限 +14 dB（501%，炸麦档） */
     int   dark;
     int   running;
-    int   transport;           /* 0 Wi-Fi（默认且唯一已实现）/1 Wi-Fi 直连 /2 蓝牙 /3 USB */
+    int   transport;           /* 0 Wi-Fi /1 手机热点直连 /2 蓝牙 RFCOMM /3 USB ADB */
     int   mute;                /* 静音开关（D-06，eng_set_mute 真实生效） */
     int   exp_audio, exp_stats, exp_log;      /* 折叠面板展开标志（D-11 默认收起） */
     float hist[HIST_BARS];     /* 最近 10 秒电平历史（0=旧 … hist_count-1=新） */
