@@ -54,7 +54,10 @@ class WifiDirectTransport(
                     if (intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1) == WifiP2pManager.WIFI_P2P_STATE_DISABLED)
                         error("无线直连已关闭，请开启 Wi-Fi 后重新启动")
                 }
-                WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> if (owned) inspect()
+                WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> if (owned) {
+                    log("connection changed; checking group clients")
+                    inspect()
+                }
                 WifiP2pManager.WIFI_P2P_DISCOVERY_CHANGED_ACTION -> {
                     val active = intent.getIntExtra(WifiP2pManager.EXTRA_DISCOVERY_STATE, -1) == WifiP2pManager.WIFI_P2P_DISCOVERY_STARTED
                     log("discovery active=$active")
@@ -169,9 +172,11 @@ class WifiDirectTransport(
                             if (!delivered) handler.postDelayed({ if (!closed) inspect() }, 300)
                             return@requestGroupInfo
                         }
-                        deviceName = group.owner?.deviceName ?: "本手机"
+                        deviceName = group.owner?.deviceName?.takeIf { it.isNotBlank() }
+                            ?: "本手机（系统未返回名称）"
                         val wasConnected = connectedPeer
                         connectedPeer = group.clientList.isNotEmpty()
+                        log("group owner=${info.isGroupOwner} clients=${group.clientList.size}")
                         if (connectedPeer) invitedPeer = false
                         if (!delivered) {
                             delivered = true
@@ -179,7 +184,7 @@ class WifiDirectTransport(
                             ready(address)
                             if (closed) return@requestGroupInfo
                             log("group ready interface=${group.`interface`} clients=${group.clientList.size}")
-                            message("无线直连已就绪：在电脑搜索并选择 ${group.owner?.deviceName ?: "本手机"}，确认配对后连接")
+                            message("无线直连已就绪：在电脑搜索并选择 $deviceName，确认配对后连接")
                             makeVisible()
                         } else if (wasConnected && !connectedPeer) {
                             visibleRequested = false
@@ -214,7 +219,7 @@ class WifiDirectTransport(
                         discoveryOwned = true
                         listeningActive = true
                         isDiscoverable = !connectedPeer && !invitedPeer
-                        message("可被发现：$deviceName · 等待电脑连接")
+                        message("已请求可发现：$deviceName · 等待电脑连接")
                     }
                     override fun onFailure(reason: Int) {
                         if (!closed) {
@@ -242,7 +247,7 @@ class WifiDirectTransport(
                     discoveryOwned = true
                     log("peer discovery started")
                     isDiscoverable = !connectedPeer && !invitedPeer
-                    message("可被发现：$deviceName · 等待电脑连接")
+                    message("已请求可发现：$deviceName · 等待电脑连接")
                 }
                 override fun onFailure(reason: Int) {
                     if (closed) return
@@ -269,6 +274,17 @@ class WifiDirectTransport(
                 val wasInvited = invitedPeer
                 invitedPeer = peers.deviceList.any { it.status == WifiP2pDevice.INVITED }
                 log("peers=${peers.deviceList.size} invited=$invitedPeer")
+                peers.deviceList.forEachIndexed { index, peer ->
+                    val status = when (peer.status) {
+                        WifiP2pDevice.CONNECTED -> "CONNECTED"
+                        WifiP2pDevice.INVITED -> "INVITED"
+                        WifiP2pDevice.AVAILABLE -> "AVAILABLE"
+                        WifiP2pDevice.FAILED -> "FAILED"
+                        WifiP2pDevice.UNAVAILABLE -> "UNAVAILABLE"
+                        else -> "UNKNOWN(${peer.status})"
+                    }
+                    log("peer[$index] status=$status groupOwner=${peer.isGroupOwner} wpsPbc=${peer.wpsPbcSupported()} wpsDisplay=${peer.wpsDisplaySupported()} wpsKeypad=${peer.wpsKeypadSupported()}")
+                }
                 if (invitedPeer) {
                     if (isDiscoverable) message("正在配对，请查看系统确认提示")
                     isDiscoverable = false

@@ -3,6 +3,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include "direct.h"
+#include "pairing_policy.h"
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Devices.Enumeration.h>
@@ -14,6 +15,7 @@
 #include <cstdio>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 using namespace winrt;
@@ -22,6 +24,7 @@ using namespace Windows::Devices::Enumeration;
 using namespace Windows::Devices::WiFiDirect;
 namespace {
 constexpr wchar_t className[] = L"MicLink.WiFiDirect.Selector.v1";
+std::optional<bool> aepFlag(DeviceInformation const& target,wchar_t const* key);
 struct PairPrompt {
     DevicePairingRequestedEventArgs args{nullptr};
     Deferral deferral{nullptr};
@@ -42,6 +45,10 @@ struct Picker {
     bool compact{}, pairing{};
     std::atomic_bool aborted{false};
     std::atomic_int ceremony{-1};
+    std::atomic_bool accepted{false};
+    std::atomic_long pairingError{0};
+    wchar_t const* stage = L"初始化";
+    hstring pairingState;
     DeviceInformation choice{nullptr};
     ULONGLONG deadline = GetTickCount64() + 120000;
     ~Picker() {
@@ -59,6 +66,7 @@ void selectDevice(Picker& p) {
     if (i<0 || i>=(LRESULT)p.drawnIds.size()) return;
     auto selected=std::find_if(p.devices.begin(),p.devices.end(),[&](auto const& d){return d.Id()==p.drawnIds[(size_t)i];});
     if (selected==p.devices.end()) return;
+    if (aepFlag(*selected,L"System.Devices.Aep.IsPresent")==false) return;
     p.choice=*selected; p.done=true;
 }
 void refresh(Picker& p) {
@@ -69,13 +77,16 @@ void refresh(Picker& p) {
     p.drawnIds.clear();
     SendMessageW(p.list, LB_RESETCONTENT, 0, 0);
     for (auto const& d : p.devices) {
+        // The system also enumerates cached paired endpoints. An explicitly
+        // absent endpoint must not masquerade as a newly discovered phone.
+        if (aepFlag(d,L"System.Devices.Aep.IsPresent")==false) continue;
         auto i = p.drawnIds.size(); p.drawnIds.push_back(d.Id());
         SendMessageW(p.list, LB_ADDSTRING, 0, (LPARAM)d.Name().c_str());
         if (d.Id()==selected) SendMessageW(p.list, LB_SETCURSEL, i, 0);
     }
     EnableWindow(p.button,SendMessageW(p.list,LB_GETCURSEL,0,0)!=LB_ERR);
     p.drawn = p.revision;
-    SetWindowTextW(p.status, p.devices.empty()
+    SetWindowTextW(p.status, p.drawnIds.empty()
         ? L"正在搜索附近设备…\n请在手机选择无线直连并启动。"
         : L"点击手机名称完成选择。\n首次连接时还需在手机确认配对。");
 }
@@ -89,6 +100,7 @@ void showPrompts(Picker& p) {
             auto text=L"请在手机上输入此配对 PIN："+prompt->args.Pin()+L"\n确认后继续；此 PIN 不写入日志。";
             SetWindowTextW(p.status,text.c_str());
             prompt->args.Accept();
+            p.accepted=true;
         } else if (kind==DevicePairingKinds::ProvidePin) {
             p.pendingPin=prompt;
             ShowWindow(p.pin,SW_SHOW); ShowWindow(p.button,SW_SHOW);
@@ -154,7 +166,8 @@ LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM a, LPARAM b) {
             p->aborted=true;p->done=true;p->pendingPin.reset();ShowWindow(w,SW_HIDE);
         } else {
             try {showPrompts(*p);if (!p->choice) refresh(*p);}
-            catch (...) {p->aborted=true;p->pendingPin.reset();}
+            catch (hresult_error const& e) {p->pairingError=e.code().value;p->aborted=true;p->pendingPin.reset();}
+            catch (...) {p->pairingError=E_FAIL;p->aborted=true;p->pendingPin.reset();}
         }
         return 0;
     case WM_COMMAND:
@@ -165,8 +178,9 @@ LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM a, LPARAM b) {
             if ((n!=4 && n!=8) || std::any_of(value,value+n,[](wchar_t c){return c<L'0'||c>L'9';})) {
                 SetWindowTextW(p->status,L"请输入手机显示的 4 位或 8 位数字 PIN。");return 0;
             }
-            try {p->pendingPin->args.Accept(value);}
-            catch (...) {p->aborted=true;}
+            try {p->pendingPin->args.Accept(value);p->accepted=true;}
+            catch (hresult_error const& e) {p->pairingError=e.code().value;p->aborted=true;}
+            catch (...) {p->pairingError=E_FAIL;p->aborted=true;}
             p->pendingPin.reset();
             SecureZeroMemory(value,sizeof(value));SetWindowTextW(p->pin,L"");
             ShowWindow(p->pin,SW_HIDE);ShowWindow(p->button,SW_HIDE);
@@ -191,7 +205,11 @@ void pump(Picker& p) {
 }
 template<class Operation> auto await(Picker& p, Operation const& op) {
     while (op.Status()==AsyncStatus::Started && !cancelled(p)) pump(p);
-    if (cancelled(p)) {op.Cancel();p.pendingPin.reset();throw hresult_canceled();}
+    if (cancelled(p)) {
+        op.Cancel();p.pendingPin.reset();
+        if (p.pairingError) throw hresult_error(hresult(p.pairingError.load()),L"提交系统配对确认失败");
+        throw hresult_canceled();
+    }
     return op.GetResults();
 }
 struct Session {
@@ -233,6 +251,7 @@ void createPicker(std::shared_ptr<Picker> const& p,int x=CW_USEDEFAULT,int y=CW_
     }
 }
 void advertise(Session& session,Picker& p) {
+    p.stage=L"启动本机直连广播";
     session.publisher=WiFiDirectAdvertisementPublisher();
     session.publisher.Advertisement().IsAutonomousGroupOwnerEnabled(false);
     session.publisher.Advertisement().LegacySettings().IsEnabled(false);
@@ -247,7 +266,9 @@ void advertise(Session& session,Picker& p) {
         throw hresult_error(E_FAIL,L"无线直连启动超时，请检查网卡支持及 Wi-Fi 开关");
 }
 DeviceInformation discover(std::shared_ptr<Picker> const& p) {
-    auto watcher=DeviceInformation::CreateWatcher(WiFiDirectDevice::GetDeviceSelector(WiFiDirectDeviceSelectorType::AssociationEndpoint));
+    p->stage=L"搜索设备";
+    auto watcher=DeviceInformation::CreateWatcher(WiFiDirectDevice::GetDeviceSelector(WiFiDirectDeviceSelectorType::AssociationEndpoint),
+        {L"System.Devices.Aep.IsPaired",L"System.Devices.Aep.CanPair",L"System.Devices.Aep.IsPresent"});
     auto added=watcher.Added(auto_revoke,[p](auto const&,DeviceInformation const& d) noexcept {
         try {std::lock_guard lock(p->mutex);
             auto i=std::find_if(p->devices.begin(),p->devices.end(),[&](auto const& v){return v.Id()==d.Id();});
@@ -287,8 +308,26 @@ const wchar_t* pairingStatus(DevicePairingResultStatus status) {
     default:return L"系统未完成配对";
     }
 }
+std::optional<bool> aepFlag(DeviceInformation const& target,wchar_t const* key) {
+    if (!target) return std::nullopt;
+    auto props=target.Properties();
+    if (!props.HasKey(key)) return std::nullopt;
+    auto value=props.Lookup(key).try_as<IPropertyValue>();
+    if (!value || value.Type()!=PropertyType::Boolean) return std::nullopt;
+    return value.GetBoolean();
+}
+wchar_t const* flagName(std::optional<bool> flag) {
+    return !flag.has_value()?L"未知":*flag?L"是":L"否";
+}
+DeviceInformation resolveDevice(Picker& p,hstring const& id) {
+    return await(p,DeviceInformation::CreateFromIdAsync(id,
+        {L"System.Devices.Aep.IsPaired",L"System.Devices.Aep.CanPair",L"System.Devices.Aep.IsPresent"},
+        DeviceInformationKind::AssociationEndpoint));
+}
 void connectDevice(Session& session,std::shared_ptr<Picker> const& p,DeviceInformation const& target,
                    char* remote,int rcap,char* local,int lcap) {
+    p->stage=L"读取设备配对信息";
+    if (!target) throw hresult_error(HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND),L"所选设备记录已不可用，请重新搜索并选择手机");
     p->pairing=true;p->done=false;p->deadline=GetTickCount64()+90000;
     ShowWindow(p->list,SW_HIDE);ShowWindow(p->button,SW_HIDE);
     SetWindowTextW(p->status,L"正在配对与连接… 请查看手机上的确认提示。");
@@ -303,36 +342,75 @@ void connectDevice(Session& session,std::shared_ptr<Picker> const& p,DeviceInfor
     auto kinds=DevicePairingKinds::None;
     for (auto method:params.PreferenceOrderedConfigurationMethods())
         kinds=kinds|WiFiDirectConnectionParameters::GetDevicePairingKinds(method);
-    if (!target.Pairing().IsPaired()) {
+    auto paired=aepFlag(target,L"System.Devices.Aep.IsPaired");
+    auto canPair=aepFlag(target,L"System.Devices.Aep.CanPair");
+    bool isPaired=paired.value_or(target.Pairing().IsPaired());
+    auto present=aepFlag(target,L"System.Devices.Aep.IsPresent");
+    p->pairingState=hstring(L"端点已配对=")+flagName(paired)+L"，可配对="+flagName(canPair)+L"，在场="+flagName(present);
+    if (present==false)
+        throw hresult_error(HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED),L"所选设备已不在场，请重新搜索并选择手机");
+    if (!isPaired) {
+        p->stage=L"系统配对";
+        ULONGLONG started=GetTickCount64();
         auto custom=target.Pairing().Custom();
         auto pairing=custom.PairingRequested(auto_revoke,[p](auto const&,DevicePairingRequestedEventArgs const& e) noexcept {
             try {
                 p->ceremony=(int)e.PairingKind();
                 if (cancelled(*p)) return;
-                if (e.PairingKind()==DevicePairingKinds::ConfirmOnly) {e.Accept();return;}
+                if (e.PairingKind()==DevicePairingKinds::ConfirmOnly) {e.Accept();p->accepted=true;return;}
                 if (e.PairingKind()==DevicePairingKinds::DisplayPin || e.PairingKind()==DevicePairingKinds::ProvidePin) {
                     auto prompt=std::make_shared<PairPrompt>();prompt->args=e;prompt->deferral=e.GetDeferral();
                     std::lock_guard lock(p->mutex);p->prompts.push_back(prompt);
                 }
-            } catch (...) {}
+            } catch (hresult_error const& error) {p->pairingError=error.code().value;p->aborted=true;}
+            catch (...) {p->pairingError=E_FAIL;p->aborted=true;}
         });
         auto result=await(*p,custom.PairAsync(kinds,DevicePairingProtectionLevel::Default,params));
+        auto pairElapsed=GetTickCount64()-started;
         pairing.revoke();p->pendingPin.reset();
-        if (result.Status()!=DevicePairingResultStatus::Paired && result.Status()!=DevicePairingResultStatus::AlreadyPaired)
+        bool freshlyPaired=false;
+        if (result.Status()==DevicePairingResultStatus::Failed) {
+            p->stage=L"复核系统配对状态";
+            try {
+                auto fresh=resolveDevice(*p,target.Id());
+                auto freshFlag=aepFlag(fresh,L"System.Devices.Aep.IsPaired");
+                freshlyPaired=freshFlag.value_or(false);
+                p->pairingState=p->pairingState+L"，失败后复核已配对="+flagName(freshFlag);
+            } catch (hresult_canceled const&) {throw;}
+            catch (hresult_error const& error) {
+                p->pairingState=p->pairingState+L"，复核错误="+to_hstring(error.code().value);
+            }
+        }
+        p->stage=L"系统配对";
+        if (!mic_direct_pairing_allows_session(result.Status(),freshlyPaired))
             throw hresult_error(E_FAIL,hstring(pairingStatus(result.Status()))+L"，状态="+to_hstring((int)result.Status())+
-                L"；过程=Invitation，方式="+to_hstring(p->ceremony.load()));
+                L"；过程=Invitation，方式="+to_hstring(p->ceremony.load())+
+                L"，确认已提交="+(p->accepted.load()?L"是":L"否")+
+                L"，耗时="+to_hstring(pairElapsed)+L"ms。尚未进入音频握手。");
     }
-    session.device=await(*p,WiFiDirectDevice::FromIdAsync(target.Id(),params));
+    p->stage=L"建立直连会话";
+    // Pairing settings were applied above. Reuse the resulting profile as in
+    // Microsoft's connector sample, rather than requesting Invitation twice.
+    session.device=await(*p,WiFiDirectDevice::FromIdAsync(target.Id()));
     if (!session.device) throw hresult_error(E_FAIL,L"无法建立无线直连会话");
+    if (session.device.ConnectionStatus()!=WiFiDirectConnectionStatus::Connected)
+        throw hresult_error(E_FAIL,L"配对记录已存在，但无线直连链路尚未建立");
+    p->stage=L"读取直连地址";
     for (auto const& pair:session.device.GetConnectionEndpointPairs()) {
         auto r=to_string(pair.RemoteHostName().CanonicalName()),l=to_string(pair.LocalHostName().CanonicalName());
         if (ipv4(r) && ipv4(l)) {snprintf(remote,rcap,"%s",r.c_str());snprintf(local,lcap,"%s",l.c_str());return;}
     }
     throw hresult_error(E_FAIL,L"无线直连已建立，但系统没有提供 IPv4 端点");
 }
-void report(char* error,int cap) noexcept {
+void report(Picker const& p,char* error,int cap) noexcept {
     try {throw;} catch (hresult_canceled const&) {snprintf(error,cap,"无线直连已取消或超时");}
-    catch (hresult_error const& e) {auto text=to_string(e.message());snprintf(error,cap,"无线直连：%s (0x%08X)",text.c_str(),(unsigned)e.code().value);}
+    catch (hresult_error const& e) {
+        auto text=to_string(e.message()),stage=to_string(p.stage),state=to_string(p.pairingState);
+        char const* hint=e.code()==HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+            ? "；设备记录或关联可能已失效，请重新搜索并选择手机" : "";
+        snprintf(error,cap,"无线直连[%s]：%s%s%s%s (0x%08X)",stage.c_str(),text.c_str(),hint,
+            state.empty()?"":"；",state.c_str(),(unsigned)e.code().value);
+    }
     catch (...) {snprintf(error,cap,"无线直连初始化失败，请检查系统及网卡支持");}
 }
 }
@@ -353,7 +431,7 @@ extern "C" __declspec(dllexport) int __cdecl ml_direct_pick(volatile LONG* cance
         if (id.size()>=sizeof(output->id)) throw hresult_error(E_BOUNDS,L"设备标识过长，无法选择");
         snprintf(output->id,sizeof(output->id),"%s",id.c_str());
         wcsncpy_s(output->name,device.Name().c_str(),_TRUNCATE);return 1;
-    } catch (...) {report(error,cap);return 0;}
+    } catch (...) {report(*p,error,cap);return 0;}
 }
 extern "C" __declspec(dllexport) void* __cdecl ml_direct_connect(volatile LONG* cancel,char const* id,HWND owner,
     MicDirectTheme const* theme,char* remote,int rcap,char* local,int lcap,char* error,int cap) {
@@ -366,9 +444,10 @@ extern "C" __declspec(dllexport) void* __cdecl ml_direct_connect(volatile LONG* 
     try {
         init_apartment(apartment_type::single_threaded);session->apartment=true;
         createPicker(p);advertise(*session,*p);
-        auto target=await(*p,DeviceInformation::CreateFromIdAsync(to_hstring(id),nullptr,DeviceInformationKind::AssociationEndpoint));
+        p->stage=L"解析所选设备标识";
+        auto target=resolveDevice(*p,to_hstring(id));
         connectDevice(*session,p,target,remote,rcap,local,lcap);return session.release();
-    } catch (...) {report(error,cap);return nullptr;}
+    } catch (...) {report(*p,error,cap);return nullptr;}
 }
 extern "C" __declspec(dllexport) void* __cdecl ml_direct_open(volatile LONG* cancel,
     char* remote,int rcap,char* local,int lcap,char* error,int cap) {
@@ -380,9 +459,12 @@ extern "C" __declspec(dllexport) void* __cdecl ml_direct_open(volatile LONG* can
         init_apartment(apartment_type::single_threaded);session->apartment=true;
         createPicker(p);advertise(*session,*p);auto target=discover(p);
         connectDevice(*session,p,target,remote,rcap,local,lcap);return session.release();
-    } catch (...) {report(error,cap);return nullptr;}
+    } catch (...) {report(*p,error,cap);return nullptr;}
 }
 #ifdef MICLINK_DIRECT_TEST
+extern "C" __declspec(dllexport) int __cdecl ml_direct_test_pairing_policy(int status,int fresh) {
+    return mic_direct_pairing_allows_session(static_cast<DevicePairingResultStatus>(status),fresh!=0);
+}
 // Native window/pump/cancellation fixture; no radio required.
 extern "C" __declspec(dllexport) int __cdecl ml_direct_test_wait(volatile LONG* cancel,unsigned timeout,unsigned mode) {
     auto p=std::make_shared<Picker>();p->cancel=cancel;UiScope ui{p};

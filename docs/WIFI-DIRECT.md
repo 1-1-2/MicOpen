@@ -30,7 +30,7 @@ Wi-Fi Direct 仍有组所有者和组客户端，并非无中心网状网络。�
 
 主程序沿用 Linux / WSL2 MinGW；Direct DLL 在 Windows 使用 Visual Studio C++ 和 Windows SDK 构建，见[构建说明](BUILD.md#wi-fi-direct-原生适配模块)。不引入音频/驱动依赖，也不强制整个客户端改用 Windows SDK。
 
-[修复后 CI 40824427124](https://github.com/1-1-2/MicOpen/actions/runs/40824427124) 已全部通过，构建源码为 `9bfefab`：两端构建、Android 单元与协议测试、debug/release 模拟器回归、Windows 协议/驱动/监听/ADB 回归，以及直连适配器 ABI 2、参数边界、预取消、重复调用、窗口取消/关闭/超时和深浅色只读控件检查。Windows 地址栏的实际渲染像素已核对，不再只比较控件消息返回值。
+[本轮 CI 40866305729](https://github.com/1-1-2/MicOpen/actions/runs/40866305729) 的 10 个作业均已通过，构建源码为 `c3f269a`：两端构建、Android 单元与协议测试、debug/release 模拟器回归、Windows 协议/驱动/监听/ADB 回归，以及直连适配器 ABI 2、参数边界、预取消、重复调用、窗口取消/关闭/超时和深浅色只读控件检查。Windows 地址栏的实际渲染像素已核对；日志面板通过真实鼠标事件与剪贴板验证独立滚动、暂停期间缓冲覆写、清除与继续记录。Android 日志缓冲的清除、版本失效、保留界限和并发测试已通过；紧凑日志栏已在 debug/release 模拟器以 1.0、1.3 字号检查同行且不重叠，并留存截图；配对恢复策略验证了各拒绝/取消结果不会继续会话。离线设备过滤经过代码核对；20 秒自动跟随与实体配对仍需作者复测。
 
 首轮实机反馈与修正见下节；新包仍待作者复测。云端 runner 没有这对实体无线设备，**CI 成功不等于状态 19 已在实体设备上消失，也不等于实体无线配对或音频已验收**。
 
@@ -67,3 +67,25 @@ Wi-Fi Direct 仍有组所有者和组客户端，并非无中心网状网络。�
 这些修改针对代码中已经确认的缺项，状态 19 的具体设备原因仍需新包实测，不能把 CI 成功当成无线配对成功。下一轮优先确认：手机留在 MicLink 内能否被发现；手机是否弹出确认或 PIN；Windows 的状态及配对方式。
 
 参考：[Android 发现与监听 API](https://developer.android.com/reference/android/net/wifi/p2p/WifiP2pManager#startListening(android.net.wifi.p2p.WifiP2pManager.Channel,%20android.net.wifi.p2p.WifiP2pManager.ActionListener))、[微软官方配对示例](https://github.com/microsoft/Windows-universal-samples/blob/main/Samples/WiFiDirect/cs/ConnectionSettingsPanel.xaml.cs)、[配对状态](https://learn.microsoft.com/en-us/uwp/api/windows.devices.enumeration.devicepairingresultstatus)、[配对过程](https://learn.microsoft.com/en-us/uwp/api/windows.devices.wifidirect.wifidirectpairingprocedure)。
+
+### 第二轮反馈：已触发配对，仍返回 19
+
+作者反馈 Windows 在约 12 秒后返回 `状态=19；过程=Invitation，方式=1`；手机有 `discovery active=true`、`peers=1 invited=false`。`方式=1` 是 `ConfirmOnly`，证明 Windows 配对回调已触发；`peers=1` 只表示有一个邻居，`invited=false` 不等于确认窗口已出现，也不等于入组成功。虚拟麦克风、Opus 和 UDP 就绪信息属于本机初始化，尚未证明无线链路或音频握手成功。配对窗口随失败结束而关闭，不据此判断程序崩溃。
+
+这轮保持官方配对参数，补充「确认已提交」与配对耗时；回调提交异常不再静默吞掉。手机日志分别记录每个邻居的状态、WPS 能力与实际组客户端数量，不记录 MAC、配对 PIN 或密码。可见性文案改为「已请求可发现」，区分系统接受请求和电脑实际搜到设备。状态 19 的根因与实体连通仍待确认，本轮没有宣称已修复实体配对。
+
+两端日志新增「清除日志」。Windows 新增「暂停更新／继续更新」、日志正文独立滚轮和可拖动滚动条，工具栏直接衔接标题与正文。暂停只固定显示快照，后台继续记录；暂停时复制全部对应此快照。清除同时清空后台与暂停快照，保留暂停状态，后续仍可记录。Windows 保留最近 200 条，手机保留最近 300 条及 64 Ki 字符；均为当前进程内日志。
+
+补充反馈：手机未出现系统确认，在系统 WLAN 直连页尝试加入电脑也失败，Windows 偶发 `0x80070002`。该 HRESULT 不能独自证明安装目录缺文件；新日志标出「解析所选设备标识／系统配对／建立直连会话」等失败阶段，设备记录为空时明确拒绝并提示重新选择。当前流程仍由手机建组、电脑主动加入，未实现手机系统页主动连接电脑的反向接入。
+
+鼠标位于展开的 Windows 日志面板（含标题和工具栏）时滚轮只滚日志，面板外滚右栏。Android 默认跟随最新日志；手动翻阅后暂停跟随，20 秒未滚动时回到最新，暂停更新期间不自动跳转。
+
+### 第三轮反馈：Huawei JSN-AL00a / Android 10
+
+手机已创建组且始终 `clients=0`；电脑已经选择设备，Windows 的 `ConfirmOnly` 回调已提交，但 `PairAsync` 在 781ms 后返回 19。日志总等待约 11 秒，不能把它全部称为配对等待时间。手机邻居的 `AVAILABLE` 和 WPS 能力只证明发现，不证明收到入组请求。没有证据说明用户漏点了手机确认。
+
+这轮显式请求并使用 `System.Devices.Aep.IsPaired/CanPair/IsPresent` 属性，避免仅依赖默认属性袋判断配对。系统也会枚举已配对的缓存设备，因此「选中手机」不单独证明本次空口发现成功；列表排除明确 `IsPresent=false` 的设备，选中与连接前再次检查，未知值不会冒充明确不在场。只有通用 `Failed` 返回时才重新查询：必须得到新查询的明确已配对值，才能尝试打开会话；拒绝、认证失败、取消等结果仍立即结束。打开会话沿用微软 connector 示例的无附加配对参数重载，并要求连接状态为 Connected 且有真实 IPv4 端点。此修改覆盖已知状态不一致情况，尚不能证明是本机状态 19 的根因或已解决实体入组。
+
+手机系统返回空设备名时显示明确的名称缺失提示。手机日志改为标题同行三个短按钮「清除／暂停（继续）／复制」，删除长篇跟随说明；「长按可复制」放在原有卡片底部内边距中，不增加单独一行高度。
+
+参考：[设备端点属性](https://learn.microsoft.com/en-us/windows/apps/develop/devices-sensors/device-information-properties)、[微软示例状态问题 #1399](https://github.com/microsoft/Windows-universal-samples/issues/1399)、[官方 connector](https://github.com/microsoft/Windows-universal-samples/blob/main/Samples/WiFiDirect/cs/Scenario2_Connector.xaml.cs)。本轮继续不创建 Release。
