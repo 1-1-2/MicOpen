@@ -7,13 +7,11 @@ import android.os.Build
 import androidx.core.content.ContextCompat
 
 /**
- * Permissions -- 运行时权限申请（麦克风 + Android 13 通知）。
+ * Permissions -- 权限需求与运行时申请。
  *
- * 说明：
- *   - `RECORD_AUDIO` 是危险权限，必须在运行时申请；缺了它 AudioRecord 会直接初始化失败；
- *   - `POST_NOTIFICATIONS` 自 Android 13（API 33）起需要申请，否则前台服务通知不可见
- *     （服务仍能跑，但用户看不到停止入口，体验很差，所以一起申请）；
- *   - `INTERNET` / `FOREGROUND_SERVICE` / `WAKE_LOCK` 是普通权限，安装时自动授予。
+ * 权限需求是“连接选择 + 系统版本 + 已授予集合”的纯函数：界面提示、权限申请与
+ * 服务启动校验共用同一规则（需求清单由 [TransportSelection.requiredPermissions] 派生）。
+ * Android 侧只负责把已授予集合读出来。
  *
  * 申请动作统一走 Activity Result API（`ActivityResultContracts.RequestMultiplePermissions`）：
  * 由调用方注册 launcher 并发起，结果回调里重新检查 [allGranted] 判定成败
@@ -21,46 +19,55 @@ import androidx.core.content.ContextCompat
  */
 object Permissions {
 
-    /** 采集所需的全部危险权限。 */
-    fun requiredPermissions(): List<String> {
-        val list = mutableListOf(Manifest.permission.RECORD_AUDIO)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            list.add(Manifest.permission.POST_NOTIFICATIONS)
-        }
-        return list
-    }
+    /** 可能被要求授予的全部权限（用于把系统已授予集合读成集合）。 */
+    private val knownPermissions: List<String> = listOf(
+        Manifest.permission.RECORD_AUDIO,
+        Manifest.permission.POST_NOTIFICATIONS,
+        Manifest.permission.BLUETOOTH_CONNECT,
+        Manifest.permission.NEARBY_WIFI_DEVICES,
+        Manifest.permission.ACCESS_FINE_LOCATION,
+        LocalNetworkPermission.NAME
+    )
 
-    /** 尚未授予的权限列表。 */
-    fun missing(context: Context): List<String> {
-        val required = requiredPermissions().toMutableList()
-        val mode = ConnectionMode.read(context)
-        if (LocalNetworkPermission.required(Build.VERSION.SDK_INT, mode == ConnectionMode.WIFI || mode == ConnectionMode.DIRECT)) {
-            required.add(LocalNetworkPermission.NAME)
-        }
-        if (Build.VERSION.SDK_INT >= 31 && ConnectionMode.read(context) == ConnectionMode.BLUETOOTH) {
-            required.add(Manifest.permission.BLUETOOTH_CONNECT)
-        }
-        if (ConnectionMode.read(context) == ConnectionMode.DIRECT) {
-            required.add(if (Build.VERSION.SDK_INT >= 33) Manifest.permission.NEARBY_WIFI_DEVICES
-                else Manifest.permission.ACCESS_FINE_LOCATION)
-        }
-        return required.filter {
-            ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
-        }
-    }
+    /** 纯函数：选择 + SDK 决定的必需权限（顺序稳定）。 */
+    fun required(selection: TransportSelection, sdk: Int = Build.VERSION.SDK_INT): List<String> =
+        selection.requiredPermissions(sdk)
 
-    /** 是否全部已授予。 */
-    fun allGranted(context: Context): Boolean = missing(context).isEmpty()
+    /** 纯函数：选择 + SDK + 已授予集合 -> 尚未授予的权限。 */
+    fun missing(selection: TransportSelection, sdk: Int = Build.VERSION.SDK_INT, granted: Set<String>): List<String> =
+        required(selection, sdk).filterNot { it in granted }
+
+    /** 纯函数：是否全部已授予。 */
+    fun allGranted(selection: TransportSelection, sdk: Int = Build.VERSION.SDK_INT, granted: Set<String>): Boolean =
+        missing(selection, sdk, granted).isEmpty()
+
+    /** 系统已授予集合（Android 侧读取；不参与规则判断）。 */
+    fun granted(context: Context): Set<String> =
+        knownPermissions.filter {
+            ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+        }.toSet()
+
+    /** 当前选择下缺少的权限（界面申请与服务启动校验共用）。 */
+    fun missing(context: Context, selection: TransportSelection): List<String> =
+        missing(selection, Build.VERSION.SDK_INT, granted(context))
+
+    fun allGranted(context: Context, selection: TransportSelection): Boolean =
+        missing(context, selection).isEmpty()
 
     /** 给用户看的权限说明（被拒绝时展示）。 */
-    fun describeMissing(context: Context): String {
-        val miss = missing(context)
-        if (miss.isEmpty()) {
+    fun describeMissing(missing: List<String>): String {
+        if (missing.isEmpty()) {
             return "权限已就绪"
         }
-        val names = miss.map { nameOf(it) }
+        val names = missing.map { nameOf(it) }
         return "缺少权限：${names.joinToString("、")}"
     }
+
+    fun describeMissing(selection: TransportSelection, sdk: Int, granted: Set<String>): String =
+        describeMissing(missing(selection, sdk, granted))
+
+    fun describeMissing(context: Context, selection: TransportSelection): String =
+        describeMissing(missing(context, selection))
 
     /** 权限 -> 中文名（避免把 Manifest.permission.* 原文丢给用户）。 */
     fun nameOf(permission: String): String = when (permission) {

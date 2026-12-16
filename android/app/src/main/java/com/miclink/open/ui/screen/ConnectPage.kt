@@ -7,7 +7,6 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.material3.TextButton
@@ -32,6 +31,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import kotlinx.coroutines.delay
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -91,8 +91,9 @@ fun ConnectPage(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    var mode by remember { mutableStateOf(ConnectionMode.read(context)) }
     val state = vm.uiState
+    val selection = state.selection
+    val mode = selection.mode
     val tokens = LocalMicLinkTokens.current
     // 波形无障碍标签（semantics lambda 不是 @Composable 上下文，组合层先取好）
     val waveformA11y = stringResource(R.string.waveform_caption)
@@ -114,7 +115,7 @@ fun ConnectPage(
                                 selected = mode == option,
                                 enabled = !state.isRunning,
                                 role = Role.RadioButton,
-                                onClick = { mode = option; ConnectionMode.save(context, option) }
+                                onClick = { vm.onTransportModeChanged(option) }
                             ).padding(vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -136,44 +137,41 @@ fun ConnectPage(
                     Text("打开对应设置")
                 }
             }
-            HintText(mode.preparation)
+            HintText(selection.preparation())
             HintText(if (state.isRunning) "当前使用${mode.title}。更换方式请先停止。"
-                else if (mode == ConnectionMode.DIRECT) "2. 电脑进入等待状态后，点击下方“启动”搜索电脑。"
-                else "2. 准备完成后点击下方“启动”，等待 Windows 连接。")
+                else selection.stepHint())
         }
 
         if (mode == ConnectionMode.DIRECT) {
             SectionCard {
                 Text("直连方向", style = MaterialTheme.typography.titleSmall)
                 DirectDirectionSelector(
-                    phoneGo = state.directPhoneGo,
+                    phoneGo = selection.directPhoneGo,
                     enabled = !state.isRunning,
-                    onSelect = { go ->
-                        ConnectionMode.savePhoneGo(context, go)
-                        // 立即反映，无需等待服务绑定：启动前方向就应可见。
-                        vm.onDirectDirectionChanged(go)
-                    }
+                    // 立即反映并落盘，无需等待服务绑定：启动前方向就应可见。
+                    onSelect = vm::onDirectDirectionChanged
                 )
-                HintText(
-                    if (state.directPhoneGo)
-                        "手机建组：保持 Wi-Fi 开启，点下方“启动”后手机建立直连组并显示组名与口令，电脑用 2.4GHz 无线网卡加入。"
-                    else
-                        "手机加入电脑组（旧方向，可回退对照）：电脑先建组并等待，手机点“启动”后搜索并加入电脑。"
-                )
+                HintText(selection.directionHint())
                 val group = state.directGroup
-                if (state.directPhoneGo && state.isRunning && group != null) {
+                if (selection.directPhoneGo && state.isRunning && group != null) {
                     Spacer(Modifier.height(8.dp))
                     Text("在电脑加入这个组", style = MaterialTheme.typography.titleSmall)
                     GoField(label = "组名（SSID）", value = group.networkName)
-                    GoField(label = "口令", value = group.passphrase)
+                    val passphrase = group.passphrase
+                    if (passphrase.isNullOrBlank()) {
+                        // 系统有限等待后仍未给出口令：明确说明，绝不把空字符串当口令展示。
+                        HintText("系统未提供口令，请在系统 WLAN 直连设置中查看本机热点口令；请勿用空口令加入。")
+                    } else {
+                        GoField(label = "口令", value = passphrase)
+                    }
                     HintText(group.bandHint)
-                } else if (state.directPhoneGo && state.isRunning) {
+                } else if (selection.directPhoneGo && state.isRunning) {
                     HintText("正在建立直连组，组名与口令就绪后显示…")
                 }
             }
         }
 
-        if (mode == ConnectionMode.DIRECT && !state.directPhoneGo &&
+        if (mode == ConnectionMode.DIRECT && !selection.directPhoneGo &&
             state.isRunning && state.listeningAddress.isBlank()
         ) {
             SectionCard {

@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
@@ -65,10 +66,16 @@ class MainActivity : ComponentActivity() {
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
-        if (Permissions.allGranted(this)) {
+        val selection = vm.uiState.selection
+        if (Permissions.allGranted(selection, Build.VERSION.SDK_INT, Permissions.granted(this))) {
             startCaptureService()
         } else {
-            vm.onError(getString(R.string.permission_denied, Permissions.describeMissing(this)))
+            vm.onError(
+                getString(
+                    R.string.permission_denied,
+                    Permissions.describeMissing(selection, Build.VERSION.SDK_INT, Permissions.granted(this))
+                )
+            )
         }
     }
 
@@ -137,7 +144,7 @@ class MainActivity : ComponentActivity() {
         // 主题默认值与预置表自洽，否则直接崩在启动阶段，而不是静默丢设置。
         Prefs.verifyDefaults()
         val prefs = Prefs(this)
-        vm.loadConfig(prefs, ConnectionMode.phoneGo(this))
+        vm.loadConfig(prefs, TransportSelection.read(this)) { TransportSelection.save(this, it) }
         vm.loadTheme(prefs)
 
         // 通知「停止」经本 Activity 打开（singleTop）：冷启动走 onCreate 的
@@ -225,8 +232,10 @@ class MainActivity : ComponentActivity() {
             return
         }
         Prefs(this).save(config)
-        if (!Permissions.allGranted(this)) {
-            permissionLauncher.launch(Permissions.missing(this).toTypedArray())
+        val selection = vm.uiState.selection
+        val missing = Permissions.missing(selection, Build.VERSION.SDK_INT, Permissions.granted(this))
+        if (missing.isNotEmpty()) {
+            permissionLauncher.launch(missing.toTypedArray())
             return
         }
         startCaptureService()
@@ -238,7 +247,8 @@ class MainActivity : ComponentActivity() {
         // 当前生效音量（静音中启动 = 0），避免"界面静音、服务却有声"的窗口。
         val intent = MicCaptureService.buildStartIntent(
             this,
-            config.copy(volume = vm.effectiveVolume())
+            config.copy(volume = vm.effectiveVolume()),
+            vm.uiState.selection
         )
         try {
             ContextCompat.startForegroundService(this, intent)

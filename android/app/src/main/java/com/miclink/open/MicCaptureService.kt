@@ -97,8 +97,6 @@ class MicCaptureService : Service() {
         const val EXTRA_CONTROL_PORT = "extra.control_port"
         const val EXTRA_VOLUME = "extra.volume"
         const val EXTRA_DEBUG_TONE = "extra.debug_tone"
-        /** Optional explicit mode for scripted/local verification; UI never sends it. */
-        const val EXTRA_CONNECTION_MODE = "extra.connection_mode"
 
         // 采集选项（CaptureSettings，均有默认值：缺省即改动前行为）
         const val EXTRA_AUDIO_SOURCE = "extra.audio_source"
@@ -174,9 +172,14 @@ class MicCaptureService : Service() {
 
         /**
          * 构造启动 Intent（建议用本方法，避免漏传参数）。
+         * 请求自带完整连接选择（方式 + 直连方向）；服务不再回读设置决定方式/方向。
          */
-        fun buildStartIntent(context: Context, config: Prefs.Config): Intent {
-            return Intent(context, MicCaptureService::class.java).apply {
+        fun buildStartIntent(
+            context: Context,
+            config: Prefs.Config,
+            selection: TransportSelection
+        ): Intent {
+            val intent = Intent(context, MicCaptureService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_CONTROL_PORT, config.controlPort)
                 putExtra(EXTRA_VOLUME, config.volume)
@@ -187,6 +190,13 @@ class MicCaptureService : Service() {
                 putExtra(EXTRA_ECHO_CANCELER, config.capture.echoCanceler)
                 putExtra(EXTRA_GAIN_CONTROL, config.capture.gainControl)
             }
+            for ((key, value) in selection.startExtras()) {
+                when (value) {
+                    is Boolean -> intent.putExtra(key, value)
+                    is String -> intent.putExtra(key, value)
+                }
+            }
+            return intent
         }
 
         fun buildStopIntent(context: Context): Intent {
@@ -240,21 +250,22 @@ class MicCaptureService : Service() {
     @Volatile
     private var connection: Socket? = null
     private var bluetoothTransport: BluetoothTransport? = null
-    private var directTransport: WifiDirectTransport? = null
-    private var directGoTransport: WifiDirectGoTransport? = null
+    /** 服务唯一的直连入口：两条方向都在 [DirectSession] 内部。 */
+    private var directSession: DirectSession? = null
     @Volatile private var directGroupInfo: DirectGroupCredential? = null
     private var directHint = ""
-    fun directSearching(): Boolean = directTransport?.isDiscovering == true && !isConnected()
-    fun directPeers(): List<DirectPeer> = directTransport?.peers.orEmpty()
-    fun directConnecting(): Boolean = directTransport?.isConnecting == true
-    fun connectDirectPeer(id: String) { directTransport?.connect(id) }
-    fun refreshDirectPeers() { directTransport?.discover() }
-    /** 无线直连方向：手机建组（GO，默认）还是手机加入电脑组（旧对照路径）。 */
-    fun directPhoneGo(): Boolean = ConnectionMode.phoneGo(this)
+    fun directSearching(): Boolean = directSession?.isDiscovering == true && !isConnected()
+    fun directPeers(): List<DirectPeer> = directSession?.peers.orEmpty()
+    fun directConnecting(): Boolean = directSession?.isConnecting == true
+    fun connectDirectPeer(id: String) { directSession?.connect(id) }
+    fun refreshDirectPeers() { directSession?.discover() }
+    /** 本次启动请求携带的完整选择；未启动时为 null。 */
+    fun sessionSelection(): TransportSelection? = connectionSelection
     /** 手机建组时展示给用户的组名/口令（无组时为 null）。 */
     fun directGoGroup(): DirectGroupCredential? = directGroupInfo
-    private var connectionMode = ConnectionMode.WIFI
-    private var connectionModeOverride: ConnectionMode? = null
+    /** 当前会话的完整选择；方式/方向都只由启动请求决定，不再回读设置。 */
+    private var connectionSelection: TransportSelection? = null
+    private val connectionMode: ConnectionMode get() = connectionSelection?.mode ?: ConnectionMode.WIFI
     @Volatile private var streamConnection: Socket? = null
     @Volatile private var streamWriter: ((ByteArray) -> Unit)? = null
 
@@ -359,9 +370,11 @@ class MicCaptureService : Service() {
                 volume = intent.getIntExtra(EXTRA_VOLUME, Prefs.DEFAULT_VOLUME)
                 debugTone = intent.getBooleanExtra(EXTRA_DEBUG_TONE, false)
                 captureSettings = readCaptureSettings(intent)
-                connectionModeOverride = intent.getStringExtra(EXTRA_CONNECTION_MODE)
-                    ?.let { runCatching { ConnectionMode.valueOf(it) }.getOrNull() }
-                startCapture()
+                val extras = intent.extras
+                val values: Map<String, Any?> = extras?.let { bundle ->
+                    bundle.keySet().associateWith { key -> bundle.get(key) }
+                } ?: emptyMap()
+                startCapture(TransportSelection.fromStartExtras(values))
             }
             else -> {
                 // 系统重启服务（START_STICKY 场景）时没有参数：直接停止，避免空跑。
@@ -555,7 +568,7 @@ class MicCaptureService : Service() {
     // ------------------------------------------------------------------
 
     /** 启动服务：上前台通知，打开 TCP 控制端口，进入监听。 */
-    private fun startCapture() {
+    private fun startCapture(selection: TransportSelection?) {
         if (isRunning) {
             return
         }
@@ -581,45 +594,41 @@ class MicCaptureService : Service() {
             return
         }
 
-        // 3) WakeLock：息屏后保持 CPU 运行
-        acquireWakeLock()
-
-        // 4) TCP 控制服务器（手机 = server，等 PC 客户端连入）
-        connectionMode = connectionModeOverride ?: ConnectionMode.read(this)
-        if (LocalNetworkPermission.required(android.os.Build.VERSION.SDK_INT,
-                connectionMode == ConnectionMode.WIFI || connectionMode == ConnectionMode.DIRECT) &&
-            androidx.core.content.ContextCompat.checkSelfPermission(this, LocalNetworkPermission.NAME) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            fail("缺少本地网络权限，请返回连接页点击启动并授权")
+        // 3) 启动请求必须携带完整选择；缺少选择明确失败，不猜默认值。
+        if (selection == null) {
+            fail("启动请求缺少连接选择，请返回连接页重新启动")
             return
         }
-        if (connectionMode == ConnectionMode.DIRECT) {
+        connectionSelection = selection
+        // 4) 权限兜底检查只看本次会话的服务内选择（与界面申请共用同一纯函数）。
+        val missingPermissions = Permissions.missing(selection, Build.VERSION.SDK_INT, Permissions.granted(this))
+        if (missingPermissions.isNotEmpty()) {
+            fail("${Permissions.describeMissing(missingPermissions)}，请返回连接页点击启动并授权")
+            return
+        }
+
+        // 5) WakeLock：息屏后保持 CPU 运行
+        acquireWakeLock()
+
+        // 6) TCP 控制服务器（手机 = server，等 PC 客户端连入）
+        if (selection.mode == ConnectionMode.DIRECT) {
             isRunning = true
-            if (ConnectionMode.phoneGo(this)) {
-                directHint = "正在准备手机建组…"
-                val adapter = WifiDirectGoTransport(this,
-                    ready = { address -> openServer(address) },
-                    message = { text ->
-                        directHint = text
-                        if (!isConnected()) notifyState(STATE_LISTENING, text)
-                        if (!isConnected()) updateNotification(text)
-                    },
-                    failed = { text -> fail(text) },
-                    groupInfo = { credential -> directGroupInfo = credential })
-                directGoTransport = adapter
-                adapter.start()
-            } else {
-                directHint = "正在准备无线直连…"
-                val adapter = WifiDirectTransport(this,
-                    ready = { address -> openServer(address) },
-                    message = { text ->
-                        directHint = text
-                        if (!isConnected()) notifyState(STATE_LISTENING, text)
-                        if (!isConnected()) updateNotification(text)
-                    },
-                    failed = { text -> fail(text) })
-                directTransport = adapter
-                adapter.start()
-            }
+            directHint = if (selection.directPhoneGo) "正在准备手机建组…" else "正在准备无线直连…"
+            val session = DirectSession(
+                platform = AndroidDirectPlatform(this),
+                phoneGo = selection.directPhoneGo,
+                ready = { address -> openServer(address) },
+                message = { text ->
+                    directHint = text
+                    if (!isConnected()) notifyState(STATE_LISTENING, text)
+                    if (!isConnected()) updateNotification(text)
+                },
+                failed = { text -> fail(text) },
+                groupInfo = { credential -> directGroupInfo = credential },
+                logSink = { text -> AppLog.i("DirectSession", text) }
+            )
+            directSession = session
+            session.start()
             return
         }
         if (connectionMode == ConnectionMode.BLUETOOTH) {
@@ -664,10 +673,8 @@ class MicCaptureService : Service() {
     /** 停止服务并释放全部资源（可重复调用）。 */
     private fun stopCapture(state: String, reason: String) {
         // 采集链路
-        directTransport?.close()
-        directTransport = null
-        directGoTransport?.close()
-        directGoTransport = null
+        directSession?.close()
+        directSession = null
         directGroupInfo = null
         directHint = ""
         bluetoothTransport?.close()

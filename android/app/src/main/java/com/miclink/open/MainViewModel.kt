@@ -50,8 +50,8 @@ data class MainUiState(
     val directSearching: Boolean = false,
     val directPeers: List<DirectPeer> = emptyList(),
     val directConnecting: Boolean = false,
-    /** DIRECT 方向：true = 手机建组（GO，默认），false = 手机加入电脑组（旧对照路径）。 */
-    val directPhoneGo: Boolean = true,
+    /** 连接选择（方式 + 直连方向）；界面、权限、启动请求共用这一份。 */
+    val selection: TransportSelection = TransportSelection(ConnectionMode.WIFI),
     /** 手机建组后展示的组名 / 口令（无组时为 null）。 */
     val directGroup: DirectGroupCredential? = null,
     val eventLog: EventLog.Snapshot = AppLog.snapshot(),
@@ -87,6 +87,8 @@ data class MainUiState(
     // 「停止」二次确认待决（C-05：主页按钮与通知停止共用同一确认路径）
     val stopConfirmPending: Boolean = false
 ) {
+    /** DIRECT 方向：true = 手机建组（GO，默认），false = 手机加入电脑组（旧对照路径）。 */
+    val directPhoneGo: Boolean get() = selection.directPhoneGo
     val isRunning: Boolean get() = MicCaptureService.isRunning
     val isStreaming: Boolean get() = MicCaptureService.isStreaming
 }
@@ -101,16 +103,34 @@ data class MainUiState(
 class MainViewModel : ViewModel() {
     private var pendingDirectPeer: String? = null
     private var pendingDirectRefresh = false
+    private var selectionStore: ((TransportSelection) -> Unit)? = null
     fun connectDirectPeer(id: String) { pendingDirectPeer = id }
     fun refreshDirectPeers() { pendingDirectRefresh = true }
 
     /**
      * 直连方向切换（仅 DIRECT 且未运行时）：落盘 + 立即反映到 UI。
-     * 真正的方向选择在服务启动时经 [ConnectionMode.phoneGo] 读取，运行中不可切换。
+     * 启动请求携带这份选择，运行中不可切换。
      */
     fun onDirectDirectionChanged(phoneGo: Boolean) {
         if (uiState.isRunning) return
-        uiState = uiState.copy(directPhoneGo = phoneGo, directGroup = null)
+        applySelection(uiState.selection.copy(directPhoneGo = phoneGo), clearGroup = true)
+    }
+
+    /** 连接方式切换（未运行时）：落盘并更新界面选择。 */
+    fun onTransportModeChanged(mode: ConnectionMode) {
+        if (uiState.isRunning) return
+        applySelection(
+            uiState.selection.copy(mode = mode),
+            clearGroup = uiState.selection.mode != mode
+        )
+    }
+
+    private fun applySelection(selection: TransportSelection, clearGroup: Boolean) {
+        uiState = uiState.copy(
+            selection = selection,
+            directGroup = if (clearGroup) null else uiState.directGroup
+        )
+        selectionStore?.invoke(selection)
     }
 
     fun clearEventLog(): EventLog.Snapshot = AppLog.clear().also {
@@ -185,15 +205,20 @@ class MainViewModel : ViewModel() {
     }
 
     /** Activity 创建时从 Prefs 灌入可编辑配置。 */
-    fun loadConfig(prefs: Prefs, directPhoneGo: Boolean = true) {
+    fun loadConfig(
+        prefs: Prefs,
+        selection: TransportSelection = TransportSelection(ConnectionMode.WIFI),
+        persistSelection: (TransportSelection) -> Unit = {}
+    ) {
         configStore = prefs
+        selectionStore = persistSelection
         val config = prefs.load()
         uiState = uiState.copy(
             controlPortText = config.controlPort.toString(),
             volume = config.volume,
             debugTone = config.debugTone,
             capture = config.capture,
-            directPhoneGo = directPhoneGo
+            selection = selection
         )
     }
 
@@ -450,10 +475,11 @@ class MainViewModel : ViewModel() {
             return
         }
         uiState = uiState.copy(
+            // 运行中的界面选择与本次会话实际使用的选择保持一致（启动前由界面持有）。
+            selection = if (MicCaptureService.isRunning) svc.sessionSelection() ?: uiState.selection else uiState.selection,
             directSearching = svc.directSearching(),
             directPeers = svc.directPeers(),
             directConnecting = svc.directConnecting(),
-            directPhoneGo = svc.directPhoneGo(),
             directGroup = svc.directGoGroup(),
             packets = svc.packetsSent(),
             bytes = svc.bytesSent(),
