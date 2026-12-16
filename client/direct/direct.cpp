@@ -331,8 +331,9 @@ DeviceInformation resolveDevice(Picker& p,DeviceInformation const& target) {
  * Best-effort: failures are traced, never propagated. */
 void unpairStale(Picker& p, DeviceInformation const& device) {
     try {
-        auto custom = device.Pairing().Custom();
-        auto result = await(p, custom.UnpairAsync());
+        // UnpairAsync lives on DeviceInformationPairing, NOT on Custom()
+        // (which only exposes PairAsync).
+        auto result = await(p, device.Pairing().UnpairAsync());
         trace(p, std::string("UnpairAsync stale result=")+std::to_string((int)result.Status()));
         emitStage("无线直连：已清理陈旧配对状态");
     } catch (hresult_canceled const&) { throw; }
