@@ -27,21 +27,14 @@ using namespace Windows::Devices::WiFiDirect;
 namespace {
 std::atomic<MicDirectLog> stageLogger{nullptr};
 void emitStage(const char* text) noexcept { if (auto logger=stageLogger.load()) logger(text,0); }
-/* Diagnostic runtime switches (default preserves shipped behavior):
- *   MIC_DIRECT_AUTOGO=0  -> IsAutonomousGroupOwnerEnabled(false), let the two
- *                           peers run a clean GO Negotiation instead of the
- *                           PC pre-forming an autonomous GO.
- *   MIC_DIRECT_NOGATE=1  -> auto-accept the incoming connection request
- *                           without waiting for the UI "允许连接" click.
- * Used only to A/B the fifth-state (PC as GO) negotiation failure. */
-bool envFlag(const wchar_t* name, bool fallback) {
-    wchar_t buf[8]{};
-    DWORD n = GetEnvironmentVariableW(name, buf, 8);
-    if (n == 0 || n >= 8) return fallback;
-    if (buf[0] == L'0') return false;
-    if (buf[0] == L'1') return true;
-    return fallback;
-}
+/* PC-as-GO (fifth transport state) product settings, validated on device:
+ *   - Do NOT pre-form an autonomous GO. Android peers initiate a classic GO
+ *     Negotiation; a pre-formed autonomous GO makes the two sides' transactions
+ *     interleave and stall (1 REQ / N RESP / "Was not expecting response").
+ *   - Auto-accept the inbound connection request without a UI gate: the gate
+ *     delay lets the phone's GO-Neg window expire. */
+constexpr bool kAutonomousGO = false;
+constexpr bool kAutoAcceptInbound = true;
 constexpr wchar_t className[] = L"MicLink.WiFiDirect.Listener.v1";
 std::optional<bool> aepFlag(DeviceInformation const& target,wchar_t const* key);
 struct PairPrompt {
@@ -275,15 +268,14 @@ void configurePbc(Windows::Foundation::Collections::IVector<WiFiDirectConfigurat
 void advertise(Session& session,Picker& p) {
     p.stage=L"启动本机直连广播";
     session.publisher=WiFiDirectAdvertisementPublisher();
-    bool autoGO = envFlag(L"MIC_DIRECT_AUTOGO", true);
-    session.publisher.Advertisement().IsAutonomousGroupOwnerEnabled(autoGO);
+    session.publisher.Advertisement().IsAutonomousGroupOwnerEnabled(kAutonomousGO);
     session.publisher.Advertisement().ListenStateDiscoverability(WiFiDirectAdvertisementListenStateDiscoverability::Normal);
     configurePbc(session.publisher.Advertisement().SupportedConfigurationMethods());
     session.publisher.Advertisement().LegacySettings().IsEnabled(false);
     session.publisherEvents=session.publisher.StatusChanged(auto_revoke, [](auto const&, WiFiDirectAdvertisementPublisherStatusChangedEventArgs const& e) noexcept {
         try { emitStage(("无线直连：publisher status="+std::to_string((int)e.Status())+" error="+std::to_string((int)e.Error())).c_str()); } catch (...) {}
     });
-    trace(p,std::string("experiment=PBC_ONLY advertising autoGO=")+(autoGO?"true":"false")+" methods=PBC legacy=false gate="+(envFlag(L"MIC_DIRECT_NOGATE",false)?"auto":"user"));
+    trace(p,std::string("config=PBC_ONLY advertising autoGO=")+(kAutonomousGO?"true":"false")+" methods=PBC legacy=false gate="+(kAutoAcceptInbound?"auto":"user"));
     session.publisher.Start();ULONGLONG start=GetTickCount64();
     while (session.publisher.Status()!=WiFiDirectAdvertisementPublisherStatus::Started && GetTickCount64()-start<5000 && !cancelled(p)) {
         if (session.publisher.Status()==WiFiDirectAdvertisementPublisherStatus::Aborted)
@@ -331,6 +323,26 @@ DeviceInformation resolveDevice(Picker& p,DeviceInformation const& target) {
     return await(p,DeviceInformation::CreateFromIdAsync(target.Id(),
         {L"System.Devices.Aep.IsPaired",L"System.Devices.Aep.CanPair",L"System.Devices.Aep.IsPresent"},target.Kind()));
 }
+/* Clear stale/pending pairing state for this phone before a fresh attempt.
+ * Windows retains a half-finished DeviceAssociation transaction after the
+ * first successful connection (see Windows-universal-samples #1354: first
+ * connection OK, later FromIdAsync/PairAsync fail with Element-not-found or
+ * OperationAlreadyInProgress). UnpairAsync cancels that stale transaction.
+ * Best-effort: failures are traced, never propagated. */
+void unpairStale(Picker& p, DeviceInformation const& device) {
+    try {
+        auto custom = device.Pairing().Custom();
+        auto result = await(p, custom.UnpairAsync());
+        trace(p, std::string("UnpairAsync stale result=")+std::to_string((int)result.Status()));
+        emitStage("无线直连：已清理陈旧配对状态");
+    } catch (hresult_canceled const&) { throw; }
+    catch (hresult_error const& e) {
+        trace(p, std::string("UnpairAsync skipped hr=0x")+std::to_string((unsigned)e.code().value));
+    } catch (...) { trace(p,"UnpairAsync skipped (unknown)"); }
+    // Let the system release the association lock before pairing again.
+    DWORD waited = 0;
+    while (waited < 3000 && !cancelled(p)) { pump(p); Sleep(50); waited += 50; }
+}
 const wchar_t* procedureName(WiFiDirectPairingProcedure procedure) {
     return procedure==WiFiDirectPairingProcedure::GroupOwnerNegotiation?L"GroupOwnerNegotiation":L"Invitation";
 }
@@ -359,6 +371,9 @@ void connectDevice(Session& session,std::shared_ptr<Picker> const& p,DeviceInfor
         p->stage=L"系统配对";
         ULONGLONG started=GetTickCount64();
         emitStage("无线直连：系统配对开始，配置偏好=GroupOwnerNegotiation，方式=PBC；请按两端实际提示确认");
+        // 清掉上一次连接残留的配对事务（win-universal-samples #1354：首次成功后
+        // 二次配对会拿到 OperationAlreadyInProgress(15)/ElementNotFound(19)）。
+        unpairStale(*p, target);
         auto custom=target.Pairing().Custom();
         auto pairing=custom.PairingRequested(auto_revoke,[p](auto const&,DevicePairingRequestedEventArgs const& e) noexcept {
             try {
@@ -500,9 +515,12 @@ extern "C" __declspec(dllexport) void* __cdecl ml_direct_listen(volatile LONG* c
             auto name=target.Name();if (name.empty()) name=L"未命名手机";
             auto prompt=hstring(L"允许这台手机连接？\n")+name+L"\n请核对手机名称后选择允许。";
             SetWindowTextW(p->status,prompt.c_str());
-            if (envFlag(L"MIC_DIRECT_NOGATE", false)) {
-                emitStage("无线直连：诊断开关 NOGATE，立即接受请求（无人工闸门）");
-                p->decision=1;  /* 零延迟接受，验证允许闸门延迟是否影响手机协商 */
+            if (kAutoAcceptInbound) {
+                /* 手机主动发起的连接：零延迟接受。人工闸门会让手机的
+                 * GO-Negotiation 窗口过期，导致配对失败（白皮书 E2/E3）。
+                 * 设备名仍在状态栏显示，用户可在系统层拒绝/断开。 */
+                emitStage("无线直连：已自动接受手机连接请求");
+                p->decision=1;
             } else {
                 ShowWindow(p->button,SW_SHOW);EnableWindow(p->button,TRUE);ShowWindow(p->reject,SW_SHOW);
                 p->deadline=GetTickCount64()+90000;
