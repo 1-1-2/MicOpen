@@ -27,6 +27,21 @@ using namespace Windows::Devices::WiFiDirect;
 namespace {
 std::atomic<MicDirectLog> stageLogger{nullptr};
 void emitStage(const char* text) noexcept { if (auto logger=stageLogger.load()) logger(text,0); }
+/* Diagnostic runtime switches (default preserves shipped behavior):
+ *   MIC_DIRECT_AUTOGO=0  -> IsAutonomousGroupOwnerEnabled(false), let the two
+ *                           peers run a clean GO Negotiation instead of the
+ *                           PC pre-forming an autonomous GO.
+ *   MIC_DIRECT_NOGATE=1  -> auto-accept the incoming connection request
+ *                           without waiting for the UI "允许连接" click.
+ * Used only to A/B the fifth-state (PC as GO) negotiation failure. */
+bool envFlag(const wchar_t* name, bool fallback) {
+    wchar_t buf[8]{};
+    DWORD n = GetEnvironmentVariableW(name, buf, 8);
+    if (n == 0 || n >= 8) return fallback;
+    if (buf[0] == L'0') return false;
+    if (buf[0] == L'1') return true;
+    return fallback;
+}
 constexpr wchar_t className[] = L"MicLink.WiFiDirect.Listener.v1";
 std::optional<bool> aepFlag(DeviceInformation const& target,wchar_t const* key);
 struct PairPrompt {
@@ -260,14 +275,15 @@ void configurePbc(Windows::Foundation::Collections::IVector<WiFiDirectConfigurat
 void advertise(Session& session,Picker& p) {
     p.stage=L"启动本机直连广播";
     session.publisher=WiFiDirectAdvertisementPublisher();
-    session.publisher.Advertisement().IsAutonomousGroupOwnerEnabled(true);
+    bool autoGO = envFlag(L"MIC_DIRECT_AUTOGO", true);
+    session.publisher.Advertisement().IsAutonomousGroupOwnerEnabled(autoGO);
     session.publisher.Advertisement().ListenStateDiscoverability(WiFiDirectAdvertisementListenStateDiscoverability::Normal);
     configurePbc(session.publisher.Advertisement().SupportedConfigurationMethods());
     session.publisher.Advertisement().LegacySettings().IsEnabled(false);
     session.publisherEvents=session.publisher.StatusChanged(auto_revoke, [](auto const&, WiFiDirectAdvertisementPublisherStatusChangedEventArgs const& e) noexcept {
         try { emitStage(("无线直连：publisher status="+std::to_string((int)e.Status())+" error="+std::to_string((int)e.Error())).c_str()); } catch (...) {}
     });
-    trace(p,"experiment=PBC_ONLY advertising autoGO=true methods=PBC legacy=false");
+    trace(p,std::string("experiment=PBC_ONLY advertising autoGO=")+(autoGO?"true":"false")+" methods=PBC legacy=false gate="+(envFlag(L"MIC_DIRECT_NOGATE",false)?"auto":"user"));
     session.publisher.Start();ULONGLONG start=GetTickCount64();
     while (session.publisher.Status()!=WiFiDirectAdvertisementPublisherStatus::Started && GetTickCount64()-start<5000 && !cancelled(p)) {
         if (session.publisher.Status()==WiFiDirectAdvertisementPublisherStatus::Aborted)
@@ -484,9 +500,14 @@ extern "C" __declspec(dllexport) void* __cdecl ml_direct_listen(volatile LONG* c
             auto name=target.Name();if (name.empty()) name=L"未命名手机";
             auto prompt=hstring(L"允许这台手机连接？\n")+name+L"\n请核对手机名称后选择允许。";
             SetWindowTextW(p->status,prompt.c_str());
-            ShowWindow(p->button,SW_SHOW);EnableWindow(p->button,TRUE);ShowWindow(p->reject,SW_SHOW);
-            p->deadline=GetTickCount64()+90000;
-            while (!p->decision && !cancelled(*p)) pump(*p);
+            if (envFlag(L"MIC_DIRECT_NOGATE", false)) {
+                emitStage("无线直连：诊断开关 NOGATE，立即接受请求（无人工闸门）");
+                p->decision=1;  /* 零延迟接受，验证允许闸门延迟是否影响手机协商 */
+            } else {
+                ShowWindow(p->button,SW_SHOW);EnableWindow(p->button,TRUE);ShowWindow(p->reject,SW_SHOW);
+                p->deadline=GetTickCount64()+90000;
+                while (!p->decision && !cancelled(*p)) pump(*p);
+            }
             if (cancelled(*p)) throw hresult_canceled();
             p->incoming=false;
             if (p->decision<0) {
