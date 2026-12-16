@@ -2,11 +2,51 @@
 #define MICLINK_TRANSPORT_H
 #include <winsock2.h>
 #include "../direct/direct.h"
-/* Modes match the UI: LAN (router or phone hotspot), Wi-Fi Direct, RFCOMM, ADB. */
+/* Modes match the UI: LAN (router or phone hotspot), Wi-Fi Direct, RFCOMM, ADB.
+ * 4 is the hidden TCP diagnostic mode used by the command-line replay tests. */
+#define TRANSPORT_MODE_WIFI            0
+#define TRANSPORT_MODE_DIRECT          1
+#define TRANSPORT_MODE_BLUETOOTH       2
+#define TRANSPORT_MODE_USB             3
+#define TRANSPORT_MODE_TCP_DIAGNOSTIC  4
+#define TRANSPORT_MODE_COUNT           5
+
+typedef enum {
+    TRANSPORT_MEDIA_UDP = 0,            /* 媒体：独立 UDP 数据报，发往本机媒体端口 */
+    TRANSPORT_MEDIA_CONTROL_STREAM = 1  /* 媒体：控制连接内的 200 流式帧 */
+} TransportMedia;
+
+/* 显式会话能力说明：一种连接方式的全部协议要求只在连接层映射一次，
+ * 音频引擎只按这里的说明办事，不再比较模式编号。 */
+typedef struct {
+    TransportMedia media;
+    int stream_extension;          /* 1 = 101 带流式扩展字节，并要求应答能力位 */
+    int echo_bypass;               /* 1 = 启用回执（对账）旁路 socket（media_port+1） */
+    int connect_retry_refused;     /* 1 = 连接被拒时连接层约 5 秒有限重试 */
+    int connect_cancel_transport;  /* 1 = 连接阶段取消由连接层 transport_cancel() 负责 */
+    char media_bind[16];           /* 媒体 socket 本地绑定地址；空 = 所有本地地址 */
+    char echo_bind[16];            /* 回执 socket 本地绑定地址；空 = 所有本地地址 */
+    char link_label[24];           /* 连接后日志里的链路名称；空 = 不输出专用日志 */
+    int refresh_peer_from_socket;  /* 1 = 连接后以套接字实际对端刷新 peer */
+} TransportCapabilities;
+
+/* 一次连接选择 = 稳定模式编号 + 该模式的会话能力说明。 */
+typedef struct { int mode; TransportCapabilities caps; } TransportChoice;
+
+/* 会话建立的完整结果：连接与本次会话的能力说明一起返回。 */
+typedef struct { SOCKET sock; TransportCapabilities caps; } TransportConnection;
+
 typedef struct { wchar_t name[248]; char address[13]; } TransportDevice;
 int transport_paired_devices(TransportDevice *devices, int capacity);
 void transport_set_logger(MicDirectLog logger);
 void transport_configure_direct(HWND owner, const MicDirectTheme *theme);
+/* 模式 → 会话能力（连接层的唯一映射）。未知模式返回 0，out 清零。 */
+int transport_select(int mode, TransportChoice *out);
+/* 建立会话并同时交出连接与能力说明。返回 1 成功 / 0 失败；失败时
+ * out->sock 为 INVALID_SOCKET，out->caps 仍填好该模式的能力说明。 */
+int transport_connect_session(int mode, const char *endpoint, int port,
+                              TransportConnection *out, char *error, int cap);
+/* 兼容旧调用（ADB 生命周期探针等）：只返回连接，丢弃能力说明。 */
 SOCKET transport_connect(int mode, const char *endpoint, int port, char *error, int cap);
 void transport_prepare(void);
 void transport_cancel(void);

@@ -37,9 +37,11 @@
 #define DEV_FRAME_BYTES  (DEV_SAMPLES_20MS * 2)  /* 1920 */
 
 static volatile LONG g_run;
-static int g_transport;
-void eng_set_transport(int mode) { if (!g_run) g_transport = mode; }
-static HANDLE        g_thread;
+/* 当前会话的不可变启动单副本：由 eng_start 校验后一次写入，worker 只读。 */
+static EngLaunch     g_launch;
+/* worker 结束事件：worker 自己完成资源回收后置位；eng_stop 等它而不再轮询。 */
+static HANDLE        g_done;
+static int           g_done_inited;
 static SOCKET        g_tcp = INVALID_SOCKET, g_udp = INVALID_SOCKET;
 /* R-38w 对账通道：旁路 UDP（media_port+1）。只在收到探针时回 report，
  * 绝不主动发 —— 对官方客户端零影响。 */
@@ -52,13 +54,10 @@ static int           g_cs_inited;
 static EngineStats   g_st;
 static LogFn         g_log;
 
-static int           g_rate_idx = 2;      /* 2=48k 1=16k 0=8k */
-static int           g_buf_ms   = 60;
 static volatile LONG g_gain_db10 = 0;      /* 本地增益，0.1 dB（eng_set_gain_db） */
 /* R-47 扩展增益范围：0 = 上限 +6 dB（常态）；1 = +14 dB（501%，过载档）。
  * 与 UI 共用 ui_draw.h 的 GAIN_DB10_MAX / GAIN_DB10_MAX_EXT，不另留一份常量。 */
 static int g_gain_ext = 0;
-static DevFeedMode   g_mode     = DEV_FEED_IOCTL;
 static volatile LONG g_mute;               /* D-06：静音（灌音前零填充） */
 
 /* 协议音量字节 vol（格式 C 头第 10 字节，0..9）。只在变化时打一次日志，
@@ -86,10 +85,6 @@ static int    g_fw_hint_shown;    /* 防火墙提示是否已显示 */
  * 口径：只反映到达间隔的抖动，不是端到端延迟。 */
 static DWORD         g_last_frame_at;
 static double        g_lat_ema;
-
-/* 媒体（UDP）端口：0 = 随机分配（默认）；1..65535 = 固定。
- * 由 eng_set_media_port() 设置，必须在 eng_start() 之前调用。 */
-static int           g_media_port_req;
 
 static int16_t       g_decbuf[DEV_SAMPLES_20MS];
 static int16_t       g_feedbuf[DEV_SAMPLES_20MS];
@@ -303,7 +298,27 @@ static int msg_recv(unsigned char *type, unsigned char *pl, int cap, int *len, i
  * 顺序很关键：UDP 必须先 bind，102 才能上报真实媒体端口。
  * 否则手机端会把音频发到端口 0，表现为"握手全成功但永远收不到包"。
  */
-static int do_handshake(int rate_idx)
+/* 把会话能力里的可选本地绑定地址填进 sockaddr。空串 = 所有本地地址；
+ * 指定了地址却解析失败必须明确报错，绝不静默退回所有地址。 */
+static int fill_bind_addr(const char *text, SOCKADDR_IN *addr, char *error, int cap,
+                          const char *what)
+{
+    memset(addr, 0, sizeof(*addr));
+    addr->sin_family = AF_INET;
+    if (!text || !text[0]) {
+        addr->sin_addr.s_addr = htonl(INADDR_ANY);
+        return 1;
+    }
+    if (InetPtonA(AF_INET, text, &addr->sin_addr) != 1) {
+        if (error && cap > 0)
+            snprintf(error, cap, "%s本地绑定地址非法：%s（须为 IPv4 字面量；留空表示所有地址）",
+                     what, text);
+        return 0;
+    }
+    return 1;
+}
+
+static int do_handshake(int rate_idx, const TransportCapabilities *caps)
 {
     unsigned char pl[64], type, rsp[256];
     int len, mport;
@@ -318,12 +333,12 @@ static int do_handshake(int rate_idx)
 
     EnterCriticalSection(&g_cs);
     g_st.media_port = mport;
-    g_st.media_fixed = (g_media_port_req != 0);
+    g_st.media_fixed = (g_launch.media_port != 0);
     LeaveCriticalSection(&g_cs);
 
     /* 101：payload[0]=4 表示 UDP 头格式 C；其余 5 字节原样复刻官方 6.3 */
     unsigned char hello[6] = { 0x04, 0x06, 0x03, 0x00, 0x00, 0x00 };
-    if (g_transport >= 2) hello[5] = 0x53;
+    if (caps->stream_extension) hello[5] = 0x53;
     if (!msg_send(101, hello, 6)) { strcpy(g_st.last_error, "101 发送失败"); return 0; }
     if (!msg_recv(&type, rsp, sizeof(rsp), &len, 6000)) { snprintf(g_st.last_error, sizeof(g_st.last_error), "101 握手失败：%s", g_receive_detail); return 0; }
     if (type != 101 || len < 2) { sprintf(g_st.last_error, "101 应答异常 type=%u len=%d", type, len); return 0; }
@@ -334,7 +349,7 @@ static int do_handshake(int rate_idx)
         sprintf(g_st.last_error, "对端头格式=%u（预期 4）", rsp[1]);
         return 0;
     }
-    if (g_transport >= 2 && (len < 3 || !(rsp[2] & 2))) {
+    if (caps->stream_extension && (len < 3 || !(rsp[2] & 2))) {
         strcpy(g_st.last_error, "手机端不支持流式音频，请更新 Android 应用"); return 0;
     }
     if (len >= 2 && (rsp[1] & 1)) elog("对端支持回执（cap=1），旁路对账通道可用");
@@ -491,7 +506,7 @@ static void on_udp_frame(const unsigned char *buf, int n)
             /* 背压看门狗：只有 WriteFile 路径能看到「被截断」，IOCTL 路径看不到，
              * 因此这个恢复手段只在 WriteFile 模式下启用。连续被截断说明环形缓冲
              * 将满，且门控可能已被别的进程清零 —— 重新走一遍握手（不重试失败）。 */
-            if (g_mode == DEV_FEED_WRITE && w < samples * 2) {
+            if (g_launch.feed == DEV_FEED_WRITE && w < samples * 2) {
                 if (++g_short_writes > 20) {
                     g_short_writes = 0;
                     if (devio_rehandshake()) elog("检测到写入被持续截断，已重新握手");
@@ -512,54 +527,58 @@ static unsigned __stdcall worker(void *arg)
     uint64_t prev_bytes = 0;
     unsigned char type, pl[MAX_PKT];
     int len;
-    char host[64], *colon;
-    int port = 8125;
+    const char *host = g_launch.host;
+    int port = g_launch.port;
+    TransportCapabilities caps = g_launch.connection.caps;
+    int failed = 0;
+    int wsa_ready = 0;
     (void)arg;
 
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
         strcpy(g_st.last_error, "WSAStartup 失败");
-        g_st.state = ST_ERROR;
-        return 0;
+        failed = 1;
+        goto out;
     }
-
-    strncpy(host, g_st.peer, sizeof(host) - 1);
-    host[sizeof(host) - 1] = 0;
-    colon = strrchr(host, ':');
-    if (colon) { *colon = 0; port = atoi(colon + 1); }
-    /* peer 串是唯一的端口来源，取出来后再校验一次：万一有调用点绕过
-     * eng_start() 的参数闸门往 peer 里塞了越界端口，这里也要拒绝而不是
-     * 让下面的 htons((u_short)port) 悄悄改成别的端口（D-01）。 */
-    if (port < 1 || port > 65535) {
-        snprintf(g_st.last_error, sizeof(g_st.last_error),
-                 "控制端口 %d 非法：须为 1-65535 的整数（默认 8125）", port);
-        g_st.state = ST_ERROR;
-        WSACleanup();
-        return 0;
-    }
+    wsa_ready = 1;
 
     /* 1) 先建 UDP 并 bind，拿到真实端口
-     * g_media_port_req == 0 → 端口 0，由系统随机分配（默认行为，向后兼容）；
+     * media_port == 0 → 端口 0，由系统随机分配（默认行为，向后兼容）；
      * 否则绑到 --media-port 指定的固定端口（跨网络/过防火墙时必须固定）。 */
     g_udp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (g_udp == INVALID_SOCKET) { strcpy(g_st.last_error, "UDP socket 失败"); g_st.state = ST_ERROR; goto out; }
-    memset(&local, 0, sizeof(local));
-    local.sin_family = AF_INET;
-    local.sin_addr.s_addr = INADDR_ANY;
-    local.sin_port = htons((u_short)(g_media_port_req > 0 ? g_media_port_req : 0));
+    if (g_udp == INVALID_SOCKET) { strcpy(g_st.last_error, "UDP socket 失败"); failed = 1; goto out; }
+    if (!fill_bind_addr(caps.media_bind, &local, g_st.last_error,
+                        sizeof(g_st.last_error), "媒体")) {
+        failed = 1;
+        goto out;
+    }
+    local.sin_port = htons((u_short)g_launch.media_port);
+    /* Windows 对通配地址（0.0.0.0）的默认 bind 语义允许与已有“具体地址 +
+     * 同端口”的 socket 共存，导致 --media-port 指定的端口被占用却悄悄绑定
+     * 成功。显式独占地址使用让占用按既有约定明确失败（WSAEADDRINUSE=10048），
+     * 不静默回退到随机端口。 */
+    {
+        BOOL exclusive = TRUE;
+        setsockopt(g_udp, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                   (char *)&exclusive, sizeof(exclusive));
+    }
     if (bind(g_udp, (SOCKADDR *)&local, sizeof(local)) != 0) {
         int e = WSAGetLastError();
-        if (g_media_port_req > 0) {
+        if (caps.media_bind[0]) {
+            snprintf(g_st.last_error, sizeof(g_st.last_error),
+                     "UDP 无法绑定本地地址 %s（端口 %d），WSA=%d（不会回退到其他地址）",
+                     caps.media_bind, g_launch.media_port, e);
+        } else if (g_launch.media_port > 0) {
             /* 固定端口绑不上：绝大多数是端口被占用（WSAEADDRINUSE=10048）。
              * 明确带出端口与 WSA 错误码，且不静默回退到随机端口 —— 回退会让
              * "已放行防火墙"的假设悄悄失效，排查成本极高。 */
             sprintf(g_st.last_error,
                     "UDP 无法绑定固定媒体端口 %d，WSA=%d（10048=端口被占用，"
                     "10013=权限不足）；换一个 --media-port 或先释放该端口",
-                    g_media_port_req, e);
+                    g_launch.media_port, e);
         } else {
             sprintf(g_st.last_error, "UDP bind 失败 WSA=%d", e);
         }
-        g_st.state = ST_ERROR;
+        failed = 1;
         goto out;
     }
     {
@@ -568,9 +587,9 @@ static unsigned __stdcall worker(void *arg)
         int bound = 0;
         if (getsockname(g_udp, (SOCKADDR *)&ba, &bal) == 0) bound = ntohs(ba.sin_port);
         g_st.media_port = bound;
-        g_st.media_fixed = (g_media_port_req > 0);
+        g_st.media_fixed = (g_launch.media_port > 0);
         elog("UDP 已绑定媒体端口 %d（%s）", bound,
-             g_media_port_req > 0 ? "--media-port 指定" : "系统随机分配");
+             g_launch.media_port > 0 ? "--media-port 指定" : "系统随机分配");
     }
 
     /* R-38w：旁路对账端口 = media_port+1。bind 失败只降级（不启用回执），
@@ -578,19 +597,25 @@ static unsigned __stdcall worker(void *arg)
     g_echo_state = 0;
     g_echo_probes = 0;
     g_echo_warned = 0;
-    if (g_transport < 2 && g_st.media_port > 0 && g_st.media_port < 65535) {
+    if (caps.echo_bypass && g_st.media_port > 0 && g_st.media_port < 65535) {
         SOCKADDR_IN sa2;
+        char bind_error[128];
+        int bind_ok = 1;
         g_side = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (g_side != INVALID_SOCKET) {
-            memset(&sa2, 0, sizeof(sa2));
-            sa2.sin_family = AF_INET;
-            sa2.sin_addr.s_addr = INADDR_ANY;
+            BOOL exclusive = TRUE;
+            setsockopt(g_side, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                       (char *)&exclusive, sizeof(exclusive));
+            bind_ok = fill_bind_addr(caps.echo_bind, &sa2, bind_error,
+                                     sizeof(bind_error), "回执");
             sa2.sin_port = htons((u_short)(g_st.media_port + 1));
-            if (bind(g_side, (SOCKADDR *)&sa2, sizeof(sa2)) == 0) {
+            if (bind_ok && bind(g_side, (SOCKADDR *)&sa2, sizeof(sa2)) == 0) {
                 elog("对账通道已就绪（UDP %d，仅回执不主动发包）", g_st.media_port + 1);
             } else {
-                elog_warn("对账通道不可用（UDP %d 绑定失败，WSA=%d）：不影响录音",
-                          g_st.media_port + 1, WSAGetLastError());
+                if (bind_ok)
+                    snprintf(bind_error, sizeof(bind_error), "WSA=%d", WSAGetLastError());
+                elog_warn("对账通道不可用（UDP %d 绑定失败，%s）：不影响录音",
+                          g_st.media_port + 1, bind_error);
                 closesocket(g_side);
                 g_side = INVALID_SOCKET;
             }
@@ -599,22 +624,37 @@ static unsigned __stdcall worker(void *arg)
 
     /* 2) 再连 TCP（port 已在上面校验过 1..65535，这里的 u_short 转换是恒等映射，
      *    不再是截断兜底） */
-    g_tcp = transport_connect(g_transport, host, port, g_st.last_error, sizeof(g_st.last_error));
-    if (g_tcp == INVALID_SOCKET) { g_st.state = ST_ERROR; goto out; }
-    if (g_transport == 1) {
-        SOCKADDR_IN peer; int length = sizeof(peer); char address[16];
-        if (!getpeername(g_tcp, (SOCKADDR*)&peer, &length) &&
-            InetNtopA(AF_INET, &peer.sin_addr, address, sizeof(address))) {
-            EnterCriticalSection(&g_cs);
-            snprintf(g_st.peer, sizeof(g_st.peer), "%s:%d", address, port);
-            LeaveCriticalSection(&g_cs);
-            elog("Wi-Fi Direct 已连接 %s，开始 101 握手", address);
+    {
+        TransportConnection connection;
+        if (!transport_connect_session(g_launch.connection.mode, host, port, &connection,
+                                       g_st.last_error, sizeof(g_st.last_error))) {
+            failed = 1;
+            goto out;
+        }
+        g_tcp = connection.sock;
+        /* 会话建立时连接层同时交回能力说明；后续协议行为只按它执行。 */
+        caps = connection.caps;
+        if (caps.link_label[0]) {
+            if (caps.refresh_peer_from_socket) {
+                SOCKADDR_IN peer; int length = sizeof(peer); char address[16];
+                if (!getpeername(g_tcp, (SOCKADDR*)&peer, &length) &&
+                    InetNtopA(AF_INET, &peer.sin_addr, address, sizeof(address))) {
+                    EnterCriticalSection(&g_cs);
+                    snprintf(g_st.peer, sizeof(g_st.peer), "%s:%d", address, port);
+                    LeaveCriticalSection(&g_cs);
+                    elog("%s 已连接 %s，开始 101 握手", caps.link_label, address);
+                }
+            } else {
+                elog("%s 已连接，开始 101 握手", caps.link_label);
+            }
         }
     }
-    if (g_transport == 2) elog("蓝牙 RFCOMM 已连接，开始 101 握手");
 
     g_st.state = ST_HANDSHAKE;
-    if (!do_handshake(g_rate_idx)) { g_st.state = ST_ERROR; goto out; }
+    if (!do_handshake(g_launch.rate == 8000 ? 0 : g_launch.rate == 16000 ? 1 : 2, &caps)) {
+        failed = 1;
+        goto out;
+    }
 
     g_st.state = ST_STREAMING;
     g_st.started_at = GetTickCount();
@@ -626,7 +666,7 @@ static unsigned __stdcall worker(void *arg)
         struct timeval tv = { 0, 200 * 1000 };
         FD_ZERO(&rf);
         FD_SET(g_tcp, &rf);
-        FD_SET(g_udp, &rf);
+        if (caps.media == TRANSPORT_MEDIA_UDP) FD_SET(g_udp, &rf);
         if (g_side != INVALID_SOCKET) FD_SET(g_side, &rf);
         int sel = select(0, &rf, NULL, NULL, &tv);
         if (sel > 0) {
@@ -671,7 +711,7 @@ static unsigned __stdcall worker(void *arg)
                     LeaveCriticalSection(&g_cs);
                 }
             }
-            if (FD_ISSET(g_udp, &rf)) {
+            if (caps.media == TRANSPORT_MEDIA_UDP && FD_ISSET(g_udp, &rf)) {
                 unsigned char buf[MAX_PKT];
                 int n = recv(g_udp, (char *)buf, sizeof(buf), 0);
                 if (n > 0) on_udp_frame(buf, n);
@@ -680,10 +720,11 @@ static unsigned __stdcall worker(void *arg)
                 if (!msg_recv(&type, pl, sizeof(pl), &len, 2000)) {
                     elog("控制连接已断开");
                     strcpy(g_st.last_error, "对端关闭控制连接");
-                    g_st.state = ST_ERROR;
+                    failed = 1;
                     break;
                 }
-                if (type == 200 && g_transport >= 2) on_udp_frame(pl, len);
+                if (type == 200 && caps.media == TRANSPORT_MEDIA_CONTROL_STREAM)
+                    on_udp_frame(pl, len);
                 if (type == 0 && len >= 5) {      /* 手机端错误串：00 len 01 ascii */
                     char err[128] = { 0 };
                     int cp = len - 5 < 127 ? len - 5 : 127;
@@ -710,7 +751,7 @@ static unsigned __stdcall worker(void *arg)
         }
         if (!g_got_media && !g_fw_hint_shown &&
             (int)(now - g_start_at) > 5000) {
-            if (g_transport >= 2) {
+            if (caps.media == TRANSPORT_MEDIA_CONTROL_STREAM) {
                 g_fw_hint_shown = 1;
                 elog_err("已连接但没有音频：检查手机采集权限、后台运行及USB/蓝牙链路");
             } else {
@@ -757,24 +798,18 @@ out:
     transport_cleanup();
     if (g_udp != INVALID_SOCKET) { closesocket(g_udp); g_udp = INVALID_SOCKET; }
     if (g_side != INVALID_SOCKET) { closesocket(g_side); g_side = INVALID_SOCKET; }
-    WSACleanup();
+    if (wsa_ready) WSACleanup();
     devio_stop();
-    if (g_st.state != ST_ERROR) g_st.state = ST_IDLE;
+    opusdec_close();
+    /* 终态与运行标志在同一临界区里收尾：窗口程序看到 ST_ERROR/ST_IDLE 时，
+     * 资源和线程句柄都已由引擎回收完毕，下一次 eng_start 可直接开始。 */
+    EnterCriticalSection(&g_cs);
+    g_st.state = failed ? ST_ERROR : ST_IDLE;
+    if (g_done) SetEvent(g_done);
+    InterlockedExchange(&g_run, 0);
+    LeaveCriticalSection(&g_cs);
     return 0;
 }
-
-/* ------------------------------------------------- 媒体（UDP）端口 */
-/* 0 = 随机（默认，与加这个开关之前完全一致）；1..65535 = 固定端口。
- * 非法值（<=0 或 >65535）一律按 0 处理 —— 真正的取值范围校验在
- * cli.c 的 --media-port 解析里做（那里要给出明确报错 + 退出码 1）。
- * 必须在 eng_start() 之前调用；返回实际生效值。 */
-int eng_set_media_port(int port)
-{
-    g_media_port_req = (port > 0 && port <= 65535) ? port : 0;
-    return g_media_port_req;
-}
-
-int eng_media_port(void) { return g_media_port_req; }
 
 /* 本地增益：0..200（%），运行中可随时改（滑杆拖动即时生效）。
  * 旧实现只在 eng_start() 里赋一次值，滑杆要等下次连接才起作用。 */
@@ -814,18 +849,104 @@ static int cap_from_ms(int ms)
     return DEV_CAP_120MS;
 }
 
-int eng_start(const char *hostport, int ctrl_port, int rate_idx, int buffer_ms, int gain_db10)
+static int launch_error(char *error, int cap, const char *fmt, ...)
 {
-    if (g_run) return 0;
-    if (!g_cs_inited) { InitializeCriticalSection(&g_cs); g_cs_inited = 1; }
+    va_list ap;
+    if (error && cap > 0) {
+        va_start(ap, fmt);
+        _vsnprintf(error, (size_t)cap - 1, fmt, ap);
+        va_end(ap);
+        error[cap - 1] = 0;
+    }
+    return 0;
+}
 
-    g_rate_idx = (rate_idx >= 0 && rate_idx <= 2) ? rate_idx : 2;
-    g_buf_ms = (buffer_ms == 26 || buffer_ms == 60 || buffer_ms == 120) ? buffer_ms : 60;
-    eng_set_gain_db(gain_db10);
+int eng_launch_init(EngLaunch *out, int transport_mode, const char *host,
+                    int port, int media_port, int rate, int buffer_ms,
+                    int gain_db10, DevFeedMode feed, char *error, int cap)
+{
+    TransportChoice choice;
+    if (error && cap > 0) error[0] = 0;
+    if (!out) return launch_error(error, cap, "启动单为空");
+    memset(out, 0, sizeof(*out));
+    if (!transport_select(transport_mode, &choice))
+        return launch_error(error, cap, "未知连接方式 %d", transport_mode);
+    out->connection = choice;
+    if (host) {
+        if (strlen(host) >= sizeof(out->host))
+            return launch_error(error, cap, "主机地址过长（最多 %u 字节）",
+                                (unsigned)(sizeof(out->host) - 1));
+        memcpy(out->host, host, strlen(host) + 1);
+    }
+    out->port = port;
+    out->media_port = media_port;
+    out->rate = rate;
+    out->buffer_ms = buffer_ms;
+    out->gain_db10 = gain_db10;
+    out->feed = feed;
+    return 1;
+}
 
-    EnterCriticalSection(&g_cs);
-    memset(&g_st, 0, sizeof(g_st));
-    LeaveCriticalSection(&g_cs);
+int eng_launch_check(const EngLaunch *launch, char *error, int cap)
+{
+    TransportChoice expected;
+    if (error && cap > 0) error[0] = 0;
+    if (!launch) return launch_error(error, cap, "启动单为空");
+    if (!transport_select(launch->connection.mode, &expected))
+        return launch_error(error, cap, "未知连接方式 %d", launch->connection.mode);
+    if (memcmp(&expected.caps, &launch->connection.caps, sizeof(expected.caps)) != 0)
+        return launch_error(error, cap, "启动单的会话能力与连接方式不匹配");
+    if (!launch->host[0])
+        return launch_error(error, cap, "主机地址为空");
+    if (!memchr(launch->host, 0, sizeof(launch->host)))
+        return launch_error(error, cap, "主机地址未终止");
+    if (strchr(launch->host, ':'))
+        return launch_error(error, cap, "主机地址不能包含端口（主机与端口需分开填写）");
+    if (launch->port < 1 || launch->port > 65535)
+        return launch_error(error, cap,
+                            "控制端口 %d 非法：须为 1-65535 的整数（默认 8125）",
+                            launch->port);
+    if (launch->media_port < 0 || launch->media_port > 65535)
+        return launch_error(error, cap,
+                            "媒体端口 %d 非法：须为 0（随机）或 1-65535",
+                            launch->media_port);
+    if (launch->rate != 8000 && launch->rate != 16000 && launch->rate != 48000)
+        return launch_error(error, cap,
+                            "采样率 %d 非法：仅支持 8000/16000/48000", launch->rate);
+    if (launch->buffer_ms != 26 && launch->buffer_ms != 60 && launch->buffer_ms != 120)
+        return launch_error(error, cap,
+                            "缓冲档位 %d 非法：仅支持 26/60/120", launch->buffer_ms);
+    if (launch->gain_db10 < GAIN_DB10_MIN || launch->gain_db10 > GAIN_DB10_MAX_EXT)
+        return launch_error(error, cap,
+                            "增益 %d 非法：范围为 %d..%d（0.1 dB）",
+                            launch->gain_db10, GAIN_DB10_MIN, GAIN_DB10_MAX_EXT);
+    if (launch->feed != DEV_FEED_IOCTL && launch->feed != DEV_FEED_WRITE)
+        return launch_error(error, cap,
+                            "灌音方式 %d 非法：仅支持 ioctl(0) / write(1)",
+                            (int)launch->feed);
+    return 1;
+}
+
+int eng_start(const EngLaunch *launch, char *error, int cap)
+{
+    HANDLE thread;
+    int applied_gain;
+    if (error && cap > 0) error[0] = 0;
+    if (!g_cs_inited) {
+        InitializeCriticalSection(&g_cs);
+        g_done = CreateEventW(NULL, TRUE, FALSE, NULL);
+        g_done_inited = 1;
+        g_cs_inited = 1;
+    }
+    if (g_run) return launch_error(error, cap, "会话正在运行");
+    if (!eng_launch_check(launch, error, cap)) return 0;
+    if (!g_done_inited || !g_done) {
+        g_done = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!g_done) return launch_error(error, cap, "无法创建会话结束事件");
+        g_done_inited = 1;
+    }
+
+    applied_gain = eng_set_gain_db(launch->gain_db10);
     g_last_frame_at = 0;                 /* 抖动 EMA 状态随会话复位 */
     g_lat_ema = 0.0;
     /* 丢包/vol/防火墙提示的会话内状态一并复位：不清的话重连后第一帧会被
@@ -837,43 +958,38 @@ int eng_start(const char *hostport, int ctrl_port, int rate_idx, int buffer_ms, 
     g_vol = 5;
     g_vol_seen = 0;
     g_vol_warn = 0;
-    g_st.vol = -1;                       /* -1 = 还没收到包，UI 显示「—」 */
 
+    EnterCriticalSection(&g_cs);
+    ResetEvent(g_done);
+    memset(&g_st, 0, sizeof(g_st));
+    g_launch = *launch;                 /* 不可变启动单副本：worker 只读 */
+    g_st.vol = -1;                       /* -1 = 还没收到包，UI 显示「—」 */
     g_st.state = ST_CONNECTING;
-    g_st.rate = g_rate_idx == 0 ? 8000 : g_rate_idx == 1 ? 16000 : 48000;
+    g_st.rate = launch->rate;
     g_st.rate_out = DEV_RATE;
-    g_st.buffer_ms = g_buf_ms;
-    g_st.gain_db10 = g_gain_db10;
-    /* 控制端口最后一道闸门（D-01）：上层（main.c 的输入框、cli.c 的 --port）
-     * 已经先行校验并给出可读错误，走到这里还把非法值带进来，只能是有人新增
-     * 调用点漏了校验 —— 明确拒绝，绝不用 htons((u_short)port) 截断后照连
-     * （99999→34463、65536→0 这种「填的和连的不是一个端口」比连不上更难查）。 */
-    if (ctrl_port < 1 || ctrl_port > 65535) {
-        snprintf(g_st.last_error, sizeof(g_st.last_error),
-                 "控制端口 %d 非法：须为 1-65535 的整数（默认 8125）", ctrl_port);
-        g_st.state = ST_ERROR;
-        elog("%s", g_st.last_error);
-        return 0;
-    }
-    snprintf(g_st.peer, sizeof(g_st.peer), "%s:%d", hostport, ctrl_port);
+    g_st.buffer_ms = launch->buffer_ms;
+    g_st.gain_db10 = applied_gain;
+    snprintf(g_st.peer, sizeof(g_st.peer), "%s:%d", launch->host, launch->port);
     snprintf(g_st.session, sizeof(g_st.session), "local-%08X", (unsigned)GetTickCount());
     strcpy(g_st.codec, "Opus");
+    LeaveCriticalSection(&g_cs);
 
-    if (!opusdec_open(g_st.rate)) {
+    if (!opusdec_open(launch->rate)) {
         elog("Opus 解码器不可用（%s）：仅统计与电平，不注入音频", opusdec_source());
     } else {
-        elog("Opus 解码器已就绪（%s，%d Hz → 输出 48000 Hz）", opusdec_source(), g_st.rate);
+        elog("Opus 解码器已就绪（%s，%d Hz → 输出 48000 Hz）", opusdec_source(), launch->rate);
     }
     snprintf(g_st.opus_src, sizeof(g_st.opus_src), "%s", opusdec_source());
 
     /* 设备：复用全局唯一句柄。打开失败不阻塞连接（协议与统计照跑）。 */
     if (devio_open()) {
-        int cap = cap_from_ms(g_buf_ms);
-        if (devio_start(cap, g_mode)) {
+        int cap_bytes = cap_from_ms(launch->buffer_ms);
+        if (devio_start(cap_bytes, launch->feed)) {
             g_st.device_ok = 1;
             g_st.dev_handshake_ok = 1;
             elog("虚拟麦克风已就绪：容量 %d B（%d ms），灌音路径 %s",
-                 cap, g_buf_ms, g_mode == DEV_FEED_WRITE ? "WriteFile" : "IOCTL 0x222001");
+                 cap_bytes, launch->buffer_ms,
+                 launch->feed == DEV_FEED_WRITE ? "WriteFile" : "IOCTL 0x222001");
         } else {
             elog("驱动握手失败：%s", devio_last_error());
             elog("提示：2022 驱动握手失败计数没有复位点，需重启电脑或重载驱动后重试");
@@ -883,9 +999,20 @@ int eng_start(const char *hostport, int ctrl_port, int rate_idx, int buffer_ms, 
     }
 
     transport_prepare();
-    g_run = 1;
-    g_thread = (HANDLE)_beginthreadex(NULL, 0, worker, (void *)(intptr_t)g_rate_idx, 0, NULL);
-    if (!g_thread) { g_run = 0; return 0; }
+    InterlockedExchange(&g_run, 1);
+    thread = (HANDLE)_beginthreadex(NULL, 0, worker, NULL, 0, NULL);
+    if (!thread) {
+        InterlockedExchange(&g_run, 0);
+        devio_stop();
+        opusdec_close();
+        EnterCriticalSection(&g_cs);
+        snprintf(g_st.last_error, sizeof(g_st.last_error), "无法创建会话线程");
+        g_st.state = ST_ERROR;
+        LeaveCriticalSection(&g_cs);
+        return launch_error(error, cap, "无法创建会话线程");
+    }
+    /* 创建后立即关闭线程句柄；worker 自行收尾并置位 g_done，调用方无需轮询回收。 */
+    CloseHandle(thread);
     return 1;
 }
 
@@ -893,15 +1020,11 @@ void eng_stop(void)
 {
     if (!g_run) return;
     InterlockedExchange(&g_run, 0);
-    transport_cancel();
+    if (g_launch.connection.caps.connect_cancel_transport) transport_cancel();
     if (g_tcp != INVALID_SOCKET) shutdown(g_tcp, SD_BOTH);
-    if (g_thread) {
-        WaitForSingleObject(g_thread, INFINITE);
-        CloseHandle(g_thread);
-        g_thread = NULL;
-    }
-    devio_stop();
-    opusdec_close();
+    if (g_done) WaitForSingleObject(g_done, INFINITE);
+    /* worker 已按既有顺序完成清理：控制连接（104）→ 传输资源 → 媒体/回执
+     * socket → 采集设备 → 解码器。显式停止只负责把状态复位为「未连接」。 */
     EnterCriticalSection(&g_cs);
     g_st.state = ST_IDLE;
     g_st.level = 0;
@@ -909,29 +1032,6 @@ void eng_stop(void)
     g_st.db = -96.0f;
     g_st.silent_frames = 0;
     LeaveCriticalSection(&g_cs);
-}
-
-/* 回收自行结束的会话（见 app.h 的说明）。
- *
- * 与 eng_stop() 的区别只有后半段：不动 g_st.state。
- * 连接失败时 worker 已经把 state 置成 ST_ERROR 就退出了，若这里也跟着
- * 复位成 ST_IDLE，状态栏的「连接错误」徽标会瞬间变回「未连接」——
- * 那就把刚修好的「不静默」又改回去了。
- *
- * 只做资源回收，不动任何状态字段，因此幂等：
- *   · g_run 已清（回收过 / 用户主动断过）→ 直接返回；
- *   · 线程还活着（重连中/推流中）→ 直接返回，绝不打断它。 */
-void eng_reap(void)
-{
-    if (!g_run) return;
-    if (g_thread && WaitForSingleObject(g_thread, 0) == WAIT_TIMEOUT) return;
-    InterlockedExchange(&g_run, 0);
-    if (g_thread) {
-        CloseHandle(g_thread);      /* 线程自己已经退出，无需再 Wait */
-        g_thread = NULL;
-    }
-    devio_stop();
-    opusdec_close();
 }
 
 void eng_snapshot(EngineStats *out)
@@ -948,6 +1048,3 @@ int eng_set_monitor(int on) { return monitor_enable(on); }
 /* D-06 静音：只截输出（灌音前零填充），不碰电平统计，
  * 所以电平表照常显示输入电平、静音不会「变红」。 */
 void eng_set_mute(int on) { InterlockedExchange(&g_mute, on ? 1 : 0); }
-
-/* 供 CLI/GUI 选择灌音路径（默认 IOCTL，见 devio.c 顶部注释） */
-void eng_set_feed_mode(int mode) { g_mode = (DevFeedMode)mode; }

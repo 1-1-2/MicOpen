@@ -20,6 +20,40 @@ static HWND direct_owner;
 static MicDirectTheme direct_theme;
 static MicDirectLog transport_logger;
 void transport_set_logger(MicDirectLog logger) { transport_logger=logger; }
+
+/* 模式 → 会话能力：整个客户端唯一的一份映射。新增连接方式时只改这里
+ * （以及本文件里对应的连接适配器），音频引擎无需理解模式编号。 */
+static const TransportCapabilities transport_caps[TRANSPORT_MODE_COUNT] = {
+    /* mode 0: Wi-Fi (LAN / phone hotspot) */
+    { TRANSPORT_MEDIA_UDP, 0, 1, 0, 1, "", "", "", 0 },
+    /* mode 1: Wi-Fi Direct, PC creates the group and waits for the phone */
+    { TRANSPORT_MEDIA_UDP, 0, 1, 1, 1, "", "", "Wi-Fi Direct", 1 },
+    /* mode 2: Bluetooth RFCOMM */
+    { TRANSPORT_MEDIA_CONTROL_STREAM, 1, 0, 0, 1, "", "", "蓝牙 RFCOMM", 0 },
+    /* mode 3: USB ADB forward */
+    { TRANSPORT_MEDIA_CONTROL_STREAM, 1, 0, 0, 1, "", "", "", 0 },
+    /* mode 4: hidden TCP diagnostic transport (replay tests only) */
+    { TRANSPORT_MEDIA_CONTROL_STREAM, 1, 0, 0, 1, "", "", "", 0 },
+};
+
+static int caps_for_mode(int mode, TransportCapabilities *out)
+{
+    if (!out) return 0;
+    if (mode < 0 || mode >= TRANSPORT_MODE_COUNT) {
+        memset(out, 0, sizeof(*out));
+        return 0;
+    }
+    *out = transport_caps[mode];
+    return 1;
+}
+int transport_select(int mode, TransportChoice *out)
+{
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!caps_for_mode(mode, &out->caps)) return 0;
+    out->mode = mode;
+    return 1;
+}
 /* Load once from the executable directory, including concurrent UI/engine
  * callers. Failure stays local to Direct and never affects other transports. */
 static BOOL CALLBACK load_direct(PINIT_ONCE once, PVOID arg, PVOID *context)
@@ -229,28 +263,44 @@ void transport_cleanup(void)
     }
     adb_server_port = 0; adb_exe[0] = 0;
 }
-SOCKET transport_connect(int mode, const char *endpoint, int port, char *error, int cap)
+int transport_connect_session(int mode, const char *endpoint, int port,
+                              TransportConnection *out, char *error, int cap)
 {
     SOCKET sock = INVALID_SOCKET;
+    TransportCapabilities caps;
+    if (!out) {
+        if (error && cap > 0) snprintf(error, cap, "内部错误：缺少连接结果");
+        return 0;
+    }
+    out->sock = INVALID_SOCKET;
+    memset(&out->caps, 0, sizeof(out->caps));
+    if (!caps_for_mode(mode, &caps)) {
+        if (error && cap > 0) snprintf(error, cap, "未知连接方式 %d", mode);
+        return 0;
+    }
+    out->caps = caps;
     if (mode == 2) {
         SOCKADDR_BTH addr;
         unsigned long long value = 0; int i;
         /* Exactly 12 hex digits: no channel numbers, names or IP ambiguity. */
-        if (strlen(endpoint) != 12) { snprintf(error, cap, "蓝牙地址需为12位十六进制（不含冒号）"); return sock; }
+        if (strlen(endpoint) != 12) { snprintf(error, cap, "蓝牙地址需为12位十六进制（不含冒号）"); return 0; }
         for (i=0; i<12; i++) {
             char c = endpoint[i]; int d = c>='0'&&c<='9'?c-'0':c>='a'&&c<='f'?c-'a'+10:c>='A'&&c<='F'?c-'A'+10:-1;
-            if(d<0) { snprintf(error, cap, "蓝牙地址非法"); return sock; }
+            if(d<0) { snprintf(error, cap, "蓝牙地址非法"); return 0; }
             value = (value<<4) | d;
         }
         memset(&addr, 0, sizeof(addr)); addr.addressFamily = AF_BTH; addr.btAddr = value;
         addr.serviceClassId = (GUID){0xad5c9d21,0x8a64,0x487b,{0x9c,0x74,0x6f,0x3a,0xa0,0x69,0x47,0x2e}};
         sock = socket(AF_BTH, SOCK_STREAM, BTHPROTO_RFCOMM);
-        if (sock != INVALID_SOCKET && bounded_connect(sock, (SOCKADDR*)&addr, sizeof(addr)) == 0) return sock;
+        if (sock != INVALID_SOCKET && bounded_connect(sock, (SOCKADDR*)&addr, sizeof(addr)) == 0) {
+            out->sock = sock;
+            return 1;
+        }
     } else {
         SOCKADDR_IN addr;
         char direct_remote[16], direct_local[16] = {0};
         if (mode == 1) {
-            if (!direct_open(direct_remote, direct_local, error, cap)) return INVALID_SOCKET;
+            if (!direct_open(direct_remote, direct_local, error, cap)) return 0;
             endpoint = direct_remote;
         }
         if (mode == 3) {
@@ -275,7 +325,7 @@ SOCKET transport_connect(int mode, const char *endpoint, int port, char *error, 
         memset(&addr,0,sizeof(addr)); addr.sin_family=AF_INET; addr.sin_port=htons((u_short)port);
         if(InetPtonA(AF_INET,endpoint,&addr.sin_addr)!=1) {
             struct hostent *he=gethostbyname(endpoint);
-            if(!he) { snprintf(error,cap,"地址解析失败"); return INVALID_SOCKET; }
+            if(!he) { snprintf(error,cap,"地址解析失败"); return 0; }
             memcpy(&addr.sin_addr,he->h_addr_list[0],4);
         }
         {
@@ -288,16 +338,18 @@ SOCKET transport_connect(int mode, const char *endpoint, int port, char *error, 
                     InetPtonA(AF_INET,direct_local,&source.sin_addr);
                     if (bind(sock,(SOCKADDR*)&source,sizeof(source))) {
                         snprintf(error,cap,"无法绑定无线直连接口 WSA=%d",WSAGetLastError());
-                        closesocket(sock);return INVALID_SOCKET;
+                        closesocket(sock);return 0;
                     }
                 }
                 if (sock!=INVALID_SOCKET && bounded_connect(sock,(SOCKADDR*)&addr,sizeof(addr))==0) {
-                    BOOL yes=TRUE;setsockopt(sock,IPPROTO_TCP,TCP_NODELAY,(char*)&yes,sizeof(yes));return sock;
+                    BOOL yes=TRUE;setsockopt(sock,IPPROTO_TCP,TCP_NODELAY,(char*)&yes,sizeof(yes));
+                    out->sock = sock;
+                    return 1;
                 }
                 last_error=WSAGetLastError();
                 if (sock!=INVALID_SOCKET) closesocket(sock);
                 sock=INVALID_SOCKET;
-                if (mode!=1 || cancelled || last_error!=WSAECONNREFUSED || GetTickCount()-started>=5000) break;
+                if (!caps.connect_retry_refused || cancelled || last_error!=WSAECONNREFUSED || GetTickCount()-started>=5000) break;
                 /* L2 can be ready before Android has bound its control server. */
                 Sleep(100);
             } while (!cancelled);
@@ -306,10 +358,19 @@ SOCKET transport_connect(int mode, const char *endpoint, int port, char *error, 
     }
     snprintf(error,cap,"连接失败 WSA=%d",WSAGetLastError());
     if(sock!=INVALID_SOCKET) closesocket(sock);
-    return INVALID_SOCKET;
+    return 0;
 adb_error:
     snprintf(error,cap,"ADB未就绪：检查PATH中的adb.exe、USB调试授权及设备序列号；auto要求仅一台USB设备");
-    return INVALID_SOCKET;
+    return 0;
+}
+
+/* 兼容旧调用（ADB 生命周期探针等）：只关心连接本身。 */
+SOCKET transport_connect(int mode, const char *endpoint, int port, char *error, int cap)
+{
+    TransportConnection connection;
+    if (!transport_connect_session(mode, endpoint, port, &connection, error, cap))
+        return INVALID_SOCKET;
+    return connection.sock;
 }
 
 int transport_paired_devices(TransportDevice *devices, int capacity)

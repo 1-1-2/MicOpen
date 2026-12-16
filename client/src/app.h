@@ -14,6 +14,7 @@
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <stdint.h>
+#include "transport.h"
 
 /* ------------------------------------------------------------------ 版本 */
 /* 产品名统一 MicLink（D-01：截图不得出现任何参照产品名）。
@@ -189,27 +190,37 @@ typedef struct {
     int      echo_probes;     /* 收到的探针数 */
 } EngineStats;
 
-/* 引擎线程生命周期 */
-void eng_set_transport(int mode);
-int  eng_start(const char *host, int ctrl_port, int rate_idx, int buffer_ms, int gain);
+/* 不可变启动单：启动期决定的条件一次收进这里，一次校验、一次交给引擎。
+ * 运行中可调项（增益、扩展增益、静音、监听）仍是会话内实时控制。 */
+typedef struct {
+    TransportChoice connection; /* 连接选择 + 会话能力（连接层 transport_select 生成） */
+    char     host[256];         /* 主机地址，与端口分开携带 */
+    int      port;              /* TCP 控制端口 1..65535 */
+    int      media_port;        /* UDP 媒体端口：0 = 随机 / 1..65535 = 固定 */
+    int      rate;              /* 采样率 8000 / 16000 / 48000 */
+    int      buffer_ms;         /* 环形缓冲档位 26 / 60 / 120 */
+    int      gain_db10;         /* 会话启动时的本地增益，0.1 dB（-600..+140） */
+    DevFeedMode feed;           /* 灌音方式：DEV_FEED_IOCTL / DEV_FEED_WRITE */
+} EngLaunch;
+
+/* 启动单构造（窗口程序与命令行 no-gui 共用）：按连接方式从连接层取会话能力，
+ * 填好其余启动条件。返回 1 成功；未知连接方式或主机地址过长时返回 0。 */
+int  eng_launch_init(EngLaunch *out, int transport_mode, const char *host,
+                     int port, int media_port, int rate, int buffer_ms,
+                     int gain_db10, DevFeedMode feed, char *error, int cap);
+/* 启动单校验（纯函数，不改运行状态）：返回 1 合法；0 时 error 写明原因。 */
+int  eng_launch_check(const EngLaunch *launch, char *error, int cap);
+/* 校验一次并启动会话。失败返回 0 且 error 写明原因。
+ * worker 自行结束（错误或对端关闭）时由引擎内部完成资源回收并保留最后终态；
+ * 窗口程序、命令行与测试都不需要轮询回收，失败后可直接再次启动。 */
+int  eng_start(const EngLaunch *launch, char *error, int cap);
 void eng_stop(void);
-/* 回收「worker 已自行结束」的会话资源（线程句柄 / 设备 / 解码器），
- * 但**保留** g_st.state —— 状态栏要靠它继续显示「连接错误」。
- * 为什么需要它：worker 因连接失败自己退出时不会清 g_run，若没人回收，
- * 下一次 eng_start() 会在 `if (g_run) return 0;` 处立刻失败（表现为
- * 「启动引擎失败」且无任何原因），用户必须重启程序才能重连。
- * 幂等：线程仍在跑、或已回收过，都直接返回。 */
-void eng_reap(void);
 void eng_snapshot(EngineStats *out);   /* 线程安全快照 */
 int  eng_device_available(void);       /* 不再独立开句柄：返回 devio_is_open() */
 
 /* 静音（D-06 静音行）：真实生效 —— 灌入驱动前把 PCM 零填充，
  * 电平表照常显示输入电平（静音只截输出，不变红）。 */
 void eng_set_mute(int on);
-/* 媒体（UDP）端口：0 = 由系统随机分配（默认，向后兼容）；1..65535 = 固定端口。
- * 跨网络/过防火墙时必须固定，否则手机端无从放行。必须在 eng_start 之前调用。 */
-int  eng_set_media_port(int port);
-int  eng_media_port(void);
 /* ---- 增益常量（R-31/R-47）：engine 与 UI 共用，只此一份 ----
  * 本地增益：单位 0.1 dB，低限恒 -600（-60 dB = 0.001 倍，不是静音）。
  * 上限随「扩展增益」开关在 +6.0 dB（200%）与 +14.0 dB（501%）之间切换，
@@ -237,7 +248,6 @@ int  eng_set_gain_ext(int on);
 int  eng_gain_ext(void);
 /* 异步请求监听启停；实际设备状态见 monitor_snapshot。 */
 int eng_set_monitor(int on);
-void eng_set_feed_mode(int mode);      /* DEV_FEED_IOCTL（默认）/ DEV_FEED_WRITE */
 
 /* 日志回调：引擎线程调用，UI 通过 PostMessage 转投 */
 /* kind：0 INFO / 1 ERROR / 2 OK（与 ui_log_add 的分级一致，「复制全部」同收） */

@@ -524,6 +524,13 @@ int cli_run(CliArgs *a)
     if (a->status) return do_status(a);
     if (a->install || a->uninstall) return do_driver_op(a);
 
+    if (a->transport == 4 && !(a->connect && a->no_gui)) {
+        /* 隐藏的 TCP 诊断传输只服务命令行回放测试，窗口程序绝不把它当 Wi-Fi。 */
+        cli_ensure_console(1);
+        out("--transport tcp 仅支持命令行诊断模式：请配合 --connect --no-gui 使用\n");
+        g_exit_code = CLI_EXIT_PARAM;
+        return 1;
+    }
     if (a->connect && !a->host_pos && a->transport != 3 && a->transport != 1) {
         cli_ensure_console(1);
         out("--connect 需要 --host <IP>（或位置参数给出地址）\n");
@@ -539,21 +546,37 @@ int cli_run(CliArgs *a)
         cli_ensure_console(1);
         if (a->host_pos) WideCharToMultiByte(CP_UTF8, 0, a->host_pos, -1, host, sizeof(host), NULL, NULL);
         else strcpy(host, "auto");
-        eng_set_transport(a->transport);
-        if (a->driver_pack) drv_set_external_pack(a->driver_pack);
-        drv_detect(&g_ui.drv, 1);
-        if (a->media_port > 0) {
+        {
+            /* 与窗口程序共用同一份启动单构造与校验；--feed write 也在这里生效。 */
+            EngLaunch launch;
+            char err[256] = { 0 };
             char line[128];
-            eng_set_media_port(a->media_port);
-            _snprintf(line, sizeof(line), "媒体端口固定为 UDP %d\n", a->media_port);
-            out(line);
-        } else {
-            eng_set_media_port(0);
-        }
-        if (!eng_start(host, a->port, a->rate_idx, a->buffer_ms, pct_to_db10(a->gain))) {
-            out("引擎启动失败\n");
-            g_exit_code = CLI_EXIT_CONNECT;
-            return 1;
+            if (!eng_launch_init(&launch, a->transport, host, a->port, a->media_port,
+                                 a->rate, a->buffer_ms, pct_to_db10(a->gain),
+                                 a->feed_write ? DEV_FEED_WRITE : DEV_FEED_IOCTL,
+                                 err, sizeof(err))) {
+                _snprintf(line, sizeof(line), "启动单构造失败：%s\n",
+                          err[0] ? err : "(无)");
+                line[sizeof(line) - 1] = 0;
+                out(line);
+                g_exit_code = CLI_EXIT_PARAM;
+                return 1;
+            }
+            if (a->driver_pack) drv_set_external_pack(a->driver_pack);
+            drv_detect(&g_ui.drv, 1);
+            if (a->media_port > 0) {
+                _snprintf(line, sizeof(line), "媒体端口固定为 UDP %d\n", a->media_port);
+                out(line);
+            }
+            if (!eng_start(&launch, err, sizeof(err))) {
+                char fail_line[384];
+                _snprintf(fail_line, sizeof(fail_line), "引擎启动失败：%s\n",
+                          err[0] ? err : "(无)");
+                fail_line[sizeof(fail_line) - 1] = 0;
+                out(fail_line);
+                g_exit_code = CLI_EXIT_CONNECT;
+                return 1;
+            }
         }
         for (i = 0; i < 100; i++) {
             Sleep(100);
@@ -592,7 +615,7 @@ int cli_run(CliArgs *a)
 
 void cli_apply_to_ui(const CliArgs *a)
 {
-    g_ui.transport = a->transport == 4 ? 0 : a->transport;
+    g_ui.transport = a->transport;
     if (a->host_pos) SetWindowTextW(g_ui.edit_host, a->host_pos);
     if (a->transport == 1) SetWindowTextW(g_ui.edit_host, L"");
     SendMessageW(g_ui.edit_host, EM_SETREADONLY, a->transport == 1, 0);

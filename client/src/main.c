@@ -70,7 +70,7 @@ void ui_toggle_theme(void)
 }
 
 /* ---------------------------------------------------------------- 连接 */
-static int rate_idx_of(int seg) { return seg == 0 ? 2 : seg == 1 ? 1 : 0; }
+static int rate_of(int seg) { return seg == 0 ? 48000 : seg == 1 ? 16000 : 8000; }
 static int buf_ms_of(int idx) { return idx == 0 ? 26 : idx == 1 ? 60 : 120; }
 
 /* 读输入框文本，且**不允许读到被截断的内容**（D-01）。
@@ -158,10 +158,29 @@ static int connect_session(int manual)
             MicDirectTheme theme=direct_ui_theme();
             transport_configure_direct(g_ui.hwnd,&theme);
         }
-        eng_set_transport(g_ui.transport);
-        eng_set_media_port(media);
-        g_ui.running = eng_start(hostA, cp, rate_idx_of(g_ui.seg_rate),
-                                 buf_ms_of(g_ui.buf_idx), g_ui.gain_db10);
+        {
+            /* 与命令行 no-gui 共用同一份启动单构造与校验（eng_launch_init /
+             * eng_start）；不再在启动前按顺序调用 eng_set_* 开关。 */
+            EngLaunch launch;
+            char err[256] = { 0 };
+            if (!eng_launch_init(&launch, g_ui.transport, hostA, cp, media,
+                                 rate_of(g_ui.seg_rate), buf_ms_of(g_ui.buf_idx),
+                                 g_ui.gain_db10,
+                                 g_args.feed_write ? DEV_FEED_WRITE : DEV_FEED_IOCTL,
+                                 err, sizeof(err))) {
+                ui_log_add(err[0] ? err : "启动单构造失败", 1);
+                g_dirty = 1;
+                return 0;
+            }
+            g_ui.running = eng_start(&launch, err, sizeof(err));
+            if (!g_ui.running && manual) {
+                char line[320];
+                _snprintf(line, sizeof(line), "启动引擎失败：%s",
+                          err[0] ? err : "(无)");
+                line[sizeof(line) - 1] = 0;
+                ui_log_add(line, 1);
+            }
+        }
         if (g_ui.running) {
             /* 新会话：计数 +1，历史与峰值归零（D-08/D-12） */
             g_ui.conn_count++;
@@ -170,9 +189,6 @@ static int connect_session(int manual)
             g_ui.lost_peak = 0.0f;
             g_ui.rc_next = 0;                  /* 计数在真正进入推流时才清零，见 WM_TIMER */
             if (manual) ui_log_add("正在建立会话…", 0);
-        } else if (manual) {
-            /* 自动重试不进这条：0.5 s 一次会把事件面板刷爆（状态栏有计数） */
-            ui_log_add("启动引擎失败", 1);
         }
         g_dirty = 1;
         return g_ui.running;
@@ -490,19 +506,10 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             g_dirty = 1;
         }
-        /* worker 自行结束（连接失败 / 对端断开）后回收线程与设备资源。
-         * 必须**每个节拍都试**，不能只在上面那一拍试一次：worker 是先把
-         * state 置成 ST_ERROR 再去收尾（devio_stop/关套接字），那一拍它
-         * 往往还没真正退出，eng_reap() 的 WaitForSingleObject(0) 会超时返回；
-         * 而此后 g_ui.running 已经是 0，那一拍就再也不会重来 —— g_run 永久
-         * 留在 1，下一次 eng_start() 在首行 `if (g_run) return 0;` 处立刻失败，
-         * 用户看到的是「启动引擎失败」且没有原因。
-         * eng_reap() 幂等，且线程还在跑时直接返回，所以这样反复调用是安全的。 */
-        if (!g_ui.running) eng_reap();
-
         /* R-27 自动重连：只在「非用户主动断开」后生效（rc_armed 由 toggle_connection
          * 武装/解除）；固定 0.5 s 间隔，不封顶、不退避；每次重试都走完整
-         * connect_session()（= 完整握手 + 重开驱动流 + eng_reap 已放掉旧线程）。 */
+         * connect_session()。worker 自行结束后由引擎内部回收资源并保留终态，
+         * 窗口程序不再每个节拍轮询回收；失败会话后可直接开始下一次。 */
         if (!g_ui.running && g_ui.autorec && g_ui.rc_armed) {
             DWORD now2 = GetTickCount();
             if (!g_ui.rc_next) {
@@ -773,7 +780,7 @@ static void on_forwarded(const wchar_t *cmdline)
         if (a.driver_pack) drv_set_external_pack(a.driver_pack);
         if (a.connect && !g_ui.running) {
             wchar_t port[16];
-            g_ui.transport = a.transport == 4 ? 0 : a.transport;
+            if (a.transport >= 0 && a.transport <= 3) g_ui.transport = a.transport;
             _snwprintf(port, 16, L"%d", a.port); port[15] = 0;
             SetWindowTextW(g_ui.edit_port, port);
             if ((a.transport == 3 && !a.host_pos) || a.transport == 1) SetWindowTextW(g_ui.edit_host, L"");
@@ -926,7 +933,6 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE prev, LPSTR cmd, int show)
 
     cli_apply_to_ui(&g_args);
     if (g_ui.transport == 1) show_direct_host(g_ui.edit_host);
-    if (g_args.feed_write) eng_set_feed_mode(DEV_FEED_WRITE);
 
     /* 驱动检测放在窗口创建之后：L1 会打开设备句柄（全进程只开一次），
      * 打开失败不阻塞界面，用户可点“安装驱动”。 */
