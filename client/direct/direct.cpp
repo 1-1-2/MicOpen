@@ -389,7 +389,9 @@ void connectDevice(Session& session,std::shared_ptr<Picker> const& p,DeviceInfor
     // Microsoft's sample, without starting a second pairing operation.
     trace(*p,"FromIdAsync begin");
     auto openStarted=GetTickCount64();
-    session.device=await(*p,WiFiDirectDevice::FromIdAsync(target.Id()));
+    /* 把 GroupOwnerIntent(15)/PBC 真正传给建会话的 API：无参重载会丢弃
+     * params，空口上电脑 intent 变成 0，GO 协商无法收敛。 */
+    session.device=await(*p,WiFiDirectDevice::FromIdAsync(target.Id(), params));
     trace(*p,std::string("FromIdAsync completed result=")+(session.device?"device":"null")+" elapsedMs="+std::to_string(GetTickCount64()-openStarted));
     if (!session.device) throw hresult_error(E_FAIL,L"无法建立无线直连会话");
     session.deviceEvents=session.device.ConnectionStatusChanged(auto_revoke, [](WiFiDirectDevice const& device, IInspectable const&) noexcept {
