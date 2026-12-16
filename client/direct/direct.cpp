@@ -27,6 +27,14 @@ using namespace Windows::Devices::WiFiDirect;
 namespace {
 std::atomic<MicDirectLog> stageLogger{nullptr};
 void emitStage(const char* text) noexcept { if (auto logger=stageLogger.load()) logger(text,0); }
+/* PC-as-GO (fifth transport state) product settings, validated on device:
+ *   - Do NOT pre-form an autonomous GO. Android peers initiate a classic GO
+ *     Negotiation; a pre-formed autonomous GO makes the two sides' transactions
+ *     interleave and stall (1 REQ / N RESP / "Was not expecting response").
+ *   - Auto-accept the inbound connection request without a UI gate: the gate
+ *     delay lets the phone's GO-Neg window expire. */
+constexpr bool kAutonomousGO = false;
+constexpr bool kAutoAcceptInbound = true;
 constexpr wchar_t className[] = L"MicLink.WiFiDirect.Listener.v1";
 std::optional<bool> aepFlag(DeviceInformation const& target,wchar_t const* key);
 struct PairPrompt {
@@ -106,8 +114,12 @@ LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM a, LPARAM b) {
             14,96,width-28,20,w,nullptr,nullptr,nullptr);
         p->mode=CreateWindowW(L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,
             14,118,width-28,120,w,(HMENU)102,nullptr,nullptr);
-        SendMessageW(p->mode,CB_ADDSTRING,0,(LPARAM)L"A · 显式系统配对（原流程）");
-        SendMessageW(p->mode,CB_ADDSTRING,0,(LPARAM)L"B · 直接建立会话（对照流程）");
+        SendMessageW(p->mode,CB_ADDSTRING,0,(LPARAM)L"A · 显式系统配对（默认）");
+        SendMessageW(p->mode,CB_ADDSTRING,0,(LPARAM)L"B · 直接建立会话（对照）");
+        /* Default to A (explicit system pairing). Device testing showed that
+         * skipping PairAsync (B) makes FromIdAsync return null for an unpaired
+         * device, while A succeeds from a clean state. B stays selectable as
+         * a control path. */
         SendMessageW(p->mode,CB_SETCURSEL,0,0);
         p->button = CreateWindowW(L"BUTTON",L"允许连接",WS_CHILD|WS_TABSTOP|BS_OWNERDRAW,
             width-282,216,82,30,w,(HMENU)IDOK,nullptr,nullptr);
@@ -260,14 +272,14 @@ void configurePbc(Windows::Foundation::Collections::IVector<WiFiDirectConfigurat
 void advertise(Session& session,Picker& p) {
     p.stage=L"启动本机直连广播";
     session.publisher=WiFiDirectAdvertisementPublisher();
-    session.publisher.Advertisement().IsAutonomousGroupOwnerEnabled(true);
+    session.publisher.Advertisement().IsAutonomousGroupOwnerEnabled(kAutonomousGO);
     session.publisher.Advertisement().ListenStateDiscoverability(WiFiDirectAdvertisementListenStateDiscoverability::Normal);
     configurePbc(session.publisher.Advertisement().SupportedConfigurationMethods());
     session.publisher.Advertisement().LegacySettings().IsEnabled(false);
     session.publisherEvents=session.publisher.StatusChanged(auto_revoke, [](auto const&, WiFiDirectAdvertisementPublisherStatusChangedEventArgs const& e) noexcept {
         try { emitStage(("无线直连：publisher status="+std::to_string((int)e.Status())+" error="+std::to_string((int)e.Error())).c_str()); } catch (...) {}
     });
-    trace(p,"experiment=PBC_ONLY advertising autoGO=true methods=PBC legacy=false");
+    trace(p,std::string("config=PBC_ONLY advertising autoGO=")+(kAutonomousGO?"true":"false")+" methods=PBC legacy=false gate="+(kAutoAcceptInbound?"auto":"user"));
     session.publisher.Start();ULONGLONG start=GetTickCount64();
     while (session.publisher.Status()!=WiFiDirectAdvertisementPublisherStatus::Started && GetTickCount64()-start<5000 && !cancelled(p)) {
         if (session.publisher.Status()==WiFiDirectAdvertisementPublisherStatus::Aborted)
@@ -315,6 +327,27 @@ DeviceInformation resolveDevice(Picker& p,DeviceInformation const& target) {
     return await(p,DeviceInformation::CreateFromIdAsync(target.Id(),
         {L"System.Devices.Aep.IsPaired",L"System.Devices.Aep.CanPair",L"System.Devices.Aep.IsPresent"},target.Kind()));
 }
+/* Clear stale/pending pairing state for this phone before a fresh attempt.
+ * Windows retains a half-finished DeviceAssociation transaction after the
+ * first successful connection (see Windows-universal-samples #1354: first
+ * connection OK, later FromIdAsync/PairAsync fail with Element-not-found or
+ * OperationAlreadyInProgress). UnpairAsync cancels that stale transaction.
+ * Best-effort: failures are traced, never propagated. */
+void unpairStale(Picker& p, DeviceInformation const& device) {
+    try {
+        // UnpairAsync lives on DeviceInformationPairing, NOT on Custom()
+        // (which only exposes PairAsync).
+        auto result = await(p, device.Pairing().UnpairAsync());
+        trace(p, std::string("UnpairAsync stale result=")+std::to_string((int)result.Status()));
+        emitStage("无线直连：已清理陈旧配对状态");
+    } catch (hresult_canceled const&) { throw; }
+    catch (hresult_error const& e) {
+        trace(p, std::string("UnpairAsync skipped hr=0x")+std::to_string((unsigned)e.code().value));
+    } catch (...) { trace(p,"UnpairAsync skipped (unknown)"); }
+    // Let the system release the association lock before pairing again.
+    DWORD waited = 0;
+    while (waited < 3000 && !cancelled(p)) { pump(p); Sleep(50); waited += 50; }
+}
 const wchar_t* procedureName(WiFiDirectPairingProcedure procedure) {
     return procedure==WiFiDirectPairingProcedure::GroupOwnerNegotiation?L"GroupOwnerNegotiation":L"Invitation";
 }
@@ -343,6 +376,9 @@ void connectDevice(Session& session,std::shared_ptr<Picker> const& p,DeviceInfor
         p->stage=L"系统配对";
         ULONGLONG started=GetTickCount64();
         emitStage("无线直连：系统配对开始，配置偏好=GroupOwnerNegotiation，方式=PBC；请按两端实际提示确认");
+        // 清掉上一次连接残留的配对事务（win-universal-samples #1354：首次成功后
+        // 二次配对会拿到 OperationAlreadyInProgress(15)/ElementNotFound(19)）。
+        unpairStale(*p, target);
         auto custom=target.Pairing().Custom();
         auto pairing=custom.PairingRequested(auto_revoke,[p](auto const&,DevicePairingRequestedEventArgs const& e) noexcept {
             try {
@@ -389,7 +425,9 @@ void connectDevice(Session& session,std::shared_ptr<Picker> const& p,DeviceInfor
     // Microsoft's sample, without starting a second pairing operation.
     trace(*p,"FromIdAsync begin");
     auto openStarted=GetTickCount64();
-    session.device=await(*p,WiFiDirectDevice::FromIdAsync(target.Id()));
+    /* 把 GroupOwnerIntent(15)/PBC 真正传给建会话的 API：无参重载会丢弃
+     * params，空口上电脑 intent 变成 0，GO 协商无法收敛。 */
+    session.device=await(*p,WiFiDirectDevice::FromIdAsync(target.Id(), params));
     trace(*p,std::string("FromIdAsync completed result=")+(session.device?"device":"null")+" elapsedMs="+std::to_string(GetTickCount64()-openStarted));
     if (!session.device) throw hresult_error(E_FAIL,L"无法建立无线直连会话");
     session.deviceEvents=session.device.ConnectionStatusChanged(auto_revoke, [](WiFiDirectDevice const& device, IInspectable const&) noexcept {
@@ -482,9 +520,17 @@ extern "C" __declspec(dllexport) void* __cdecl ml_direct_listen(volatile LONG* c
             auto name=target.Name();if (name.empty()) name=L"未命名手机";
             auto prompt=hstring(L"允许这台手机连接？\n")+name+L"\n请核对手机名称后选择允许。";
             SetWindowTextW(p->status,prompt.c_str());
-            ShowWindow(p->button,SW_SHOW);EnableWindow(p->button,TRUE);ShowWindow(p->reject,SW_SHOW);
-            p->deadline=GetTickCount64()+90000;
-            while (!p->decision && !cancelled(*p)) pump(*p);
+            if (kAutoAcceptInbound) {
+                /* 手机主动发起的连接：零延迟接受。人工闸门会让手机的
+                 * GO-Negotiation 窗口过期，导致配对失败（白皮书 E2/E3）。
+                 * 设备名仍在状态栏显示，用户可在系统层拒绝/断开。 */
+                emitStage("无线直连：已自动接受手机连接请求");
+                p->decision=1;
+            } else {
+                ShowWindow(p->button,SW_SHOW);EnableWindow(p->button,TRUE);ShowWindow(p->reject,SW_SHOW);
+                p->deadline=GetTickCount64()+90000;
+                while (!p->decision && !cancelled(*p)) pump(*p);
+            }
             if (cancelled(*p)) throw hresult_canceled();
             p->incoming=false;
             if (p->decision<0) {
