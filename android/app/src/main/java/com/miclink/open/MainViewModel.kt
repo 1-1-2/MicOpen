@@ -50,6 +50,10 @@ data class MainUiState(
     val directSearching: Boolean = false,
     val directPeers: List<DirectPeer> = emptyList(),
     val directConnecting: Boolean = false,
+    /** DIRECT 方向：true = 手机建组（GO，默认），false = 手机加入电脑组（旧对照路径）。 */
+    val directPhoneGo: Boolean = true,
+    /** 手机建组后展示的组名 / 口令（无组时为 null）。 */
+    val directGroup: DirectGroupCredential? = null,
     val eventLog: EventLog.Snapshot = AppLog.snapshot(),
     /** 本回推流会话开始时刻（SystemClock.elapsedRealtime；0 = 无会话，时长显示「—」）。 */
     val sessionStartElapsedMs: Long = 0L,
@@ -99,6 +103,15 @@ class MainViewModel : ViewModel() {
     private var pendingDirectRefresh = false
     fun connectDirectPeer(id: String) { pendingDirectPeer = id }
     fun refreshDirectPeers() { pendingDirectRefresh = true }
+
+    /**
+     * 直连方向切换（仅 DIRECT 且未运行时）：落盘 + 立即反映到 UI。
+     * 真正的方向选择在服务启动时经 [ConnectionMode.phoneGo] 读取，运行中不可切换。
+     */
+    fun onDirectDirectionChanged(phoneGo: Boolean) {
+        if (uiState.isRunning) return
+        uiState = uiState.copy(directPhoneGo = phoneGo, directGroup = null)
+    }
 
     fun clearEventLog(): EventLog.Snapshot = AppLog.clear().also {
         uiState = uiState.copy(eventLog = it)
@@ -172,14 +185,15 @@ class MainViewModel : ViewModel() {
     }
 
     /** Activity 创建时从 Prefs 灌入可编辑配置。 */
-    fun loadConfig(prefs: Prefs) {
+    fun loadConfig(prefs: Prefs, directPhoneGo: Boolean = true) {
         configStore = prefs
         val config = prefs.load()
         uiState = uiState.copy(
             controlPortText = config.controlPort.toString(),
             volume = config.volume,
             debugTone = config.debugTone,
-            capture = config.capture
+            capture = config.capture,
+            directPhoneGo = directPhoneGo
         )
     }
 
@@ -420,7 +434,8 @@ class MainViewModel : ViewModel() {
             // 服务断开（停止/崩溃）：清会话时长与协商采样率，不显示上一会话的残留值
             if (uiState.sessionStartElapsedMs != 0L || uiState.negotiatedSampleRate != 0 ||
                 uiState.reconcileStatus != ReconcileStatus.IDLE || uiState.directSearching ||
-                uiState.directPeers.isNotEmpty() || uiState.directConnecting
+                uiState.directPeers.isNotEmpty() || uiState.directConnecting ||
+                uiState.directGroup != null
             ) {
                 uiState = uiState.copy(
                     sessionStartElapsedMs = 0L,
@@ -428,7 +443,8 @@ class MainViewModel : ViewModel() {
                     reconcileStatus = ReconcileStatus.IDLE,
                     reconcileLossPermille = null,
                     directSearching = false,
-                    directPeers = emptyList(), directConnecting = false
+                    directPeers = emptyList(), directConnecting = false,
+                    directGroup = null
                 )
             }
             return
@@ -437,6 +453,8 @@ class MainViewModel : ViewModel() {
             directSearching = svc.directSearching(),
             directPeers = svc.directPeers(),
             directConnecting = svc.directConnecting(),
+            directPhoneGo = svc.directPhoneGo(),
+            directGroup = svc.directGoGroup(),
             packets = svc.packetsSent(),
             bytes = svc.bytesSent(),
             failures = svc.sendFailures(),

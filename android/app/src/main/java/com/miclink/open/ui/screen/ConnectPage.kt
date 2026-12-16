@@ -142,7 +142,40 @@ fun ConnectPage(
                 else "2. 准备完成后点击下方“启动”，等待 Windows 连接。")
         }
 
-        if (mode == ConnectionMode.DIRECT && state.isRunning && state.listeningAddress.isBlank()) {
+        if (mode == ConnectionMode.DIRECT) {
+            SectionCard {
+                Text("直连方向", style = MaterialTheme.typography.titleSmall)
+                DirectDirectionSelector(
+                    phoneGo = state.directPhoneGo,
+                    enabled = !state.isRunning,
+                    onSelect = { go ->
+                        ConnectionMode.savePhoneGo(context, go)
+                        // 立即反映，无需等待服务绑定：启动前方向就应可见。
+                        vm.onDirectDirectionChanged(go)
+                    }
+                )
+                HintText(
+                    if (state.directPhoneGo)
+                        "手机建组：保持 Wi-Fi 开启，点下方“启动”后手机建立直连组并显示组名与口令，电脑用 2.4GHz 无线网卡加入。"
+                    else
+                        "手机加入电脑组（旧方向，可回退对照）：电脑先建组并等待，手机点“启动”后搜索并加入电脑。"
+                )
+                val group = state.directGroup
+                if (state.directPhoneGo && state.isRunning && group != null) {
+                    Spacer(Modifier.height(8.dp))
+                    Text("在电脑加入这个组", style = MaterialTheme.typography.titleSmall)
+                    GoField(label = "组名（SSID）", value = group.networkName)
+                    GoField(label = "口令", value = group.passphrase)
+                    HintText(group.bandHint)
+                } else if (state.directPhoneGo && state.isRunning) {
+                    HintText("正在建立直连组，组名与口令就绪后显示…")
+                }
+            }
+        }
+
+        if (mode == ConnectionMode.DIRECT && !state.directPhoneGo &&
+            state.isRunning && state.listeningAddress.isBlank()
+        ) {
             SectionCard {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("选择电脑", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
@@ -662,5 +695,81 @@ private fun DirectSearchHint(text: String) {
             modifier = Modifier.weight(1f))
         Text("·".repeat(step + 1).padEnd(4), fontFamily = FontFamily.Monospace,
             color = tokens.text2)
+    }
+}
+
+/**
+ * 直连方向选择（仅 DIRECT）：手机建组（默认）对手机加入电脑组（旧对照）。
+ * 运行中禁用——方向在服务启动时锁定，运行期间不可切换。
+ */
+@Composable
+private fun DirectDirectionSelector(
+    phoneGo: Boolean,
+    enabled: Boolean,
+    onSelect: (Boolean) -> Unit
+) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        DirectionChip("手机建组", selected = phoneGo, enabled = enabled,
+            modifier = Modifier.weight(1f)) { onSelect(true) }
+        DirectionChip("手机加入电脑组", selected = !phoneGo, enabled = enabled,
+            modifier = Modifier.weight(1f)) { onSelect(false) }
+    }
+}
+
+@Composable
+private fun DirectionChip(
+    label: String,
+    selected: Boolean,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val tokens = LocalMicLinkTokens.current
+    val shape = RoundedCornerShape(8.dp)
+    Box(
+        modifier = modifier
+            .heightIn(min = 44.dp)
+            .clip(shape)
+            .background(if (selected) tokens.accentContainer else tokens.bgSunken)
+            .border(1.dp, if (selected) tokens.accent else tokens.border, shape)
+            .clickable(enabled = enabled) { onClick() }
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
+            color = when {
+                !enabled -> tokens.text2
+                selected -> tokens.accent
+                else -> tokens.text1
+            },
+            maxLines = 1
+        )
+    }
+}
+
+/** 组名 / 口令只读展示（等宽字体，便于人工抄写到电脑）。 */
+@Composable
+private fun GoField(label: String, value: String) {
+    val tokens = LocalMicLinkTokens.current
+    Row(
+        modifier = Modifier.fillMaxWidth().heightIn(min = 24.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
+            color = tokens.text2,
+            modifier = Modifier.width(96.dp)
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyMedium.copy(
+                fontSize = 14.sp,
+                fontFamily = FontFamily.Monospace
+            ),
+            color = tokens.text1
+        )
     }
 }

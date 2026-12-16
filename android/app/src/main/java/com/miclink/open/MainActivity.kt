@@ -137,7 +137,7 @@ class MainActivity : ComponentActivity() {
         // 主题默认值与预置表自洽，否则直接崩在启动阶段，而不是静默丢设置。
         Prefs.verifyDefaults()
         val prefs = Prefs(this)
-        vm.loadConfig(prefs)
+        vm.loadConfig(prefs, ConnectionMode.phoneGo(this))
         vm.loadTheme(prefs)
 
         // 通知「停止」经本 Activity 打开（singleTop）：冷启动走 onCreate 的

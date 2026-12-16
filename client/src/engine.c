@@ -720,9 +720,14 @@ static unsigned __stdcall worker(void *arg)
             GetModuleFileNameW(NULL, exe, MAX_PATH);
             exe[MAX_PATH - 1] = 0;
             WideCharToMultiByte(CP_UTF8, 0, exe, -1, exeA, sizeof(exeA), NULL, NULL);
-            elog_err("已连接但未收到音频数据。最常见原因：Windows 防火墙拦截了"
-                     "本程序的 UDP 入站。可执行下方命令放行（需管理员）。");
-            elog("netsh advfirewall firewall add rule name=\"MicLink\" dir=in "
+            elog_err("已连接但未收到音频数据。最常见原因：当前网络被 Windows 识别为"
+                     "“公用网络”，系统会自动阻止本程序的 UDP 入站（此时单纯加 Allow "
+                     "规则无效，因为自动 Block 规则优先）。");
+            elog_err("请在“设置→网络和 Internet→当前网络”把该网络改为“专用网络”；"
+                     "或以管理员执行下方命令（PowerShell）后重连：");
+            elog("Get-NetConnectionProfile | Where-Object InterfaceAlias -eq "
+                 "\"<连接网卡名>\" | Set-NetConnectionProfile -NetworkCategory Private");
+            elog("（可选）netsh advfirewall firewall add rule name=\"MicLink\" dir=in "
                  "action=allow program=\"%s\" enable=yes", exeA);
             }
         }
