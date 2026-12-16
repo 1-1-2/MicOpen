@@ -114,14 +114,13 @@ LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM a, LPARAM b) {
             14,96,width-28,20,w,nullptr,nullptr,nullptr);
         p->mode=CreateWindowW(L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,
             14,118,width-28,120,w,(HMENU)102,nullptr,nullptr);
-        SendMessageW(p->mode,CB_ADDSTRING,0,(LPARAM)L"A · 显式系统配对（备用）");
-        SendMessageW(p->mode,CB_ADDSTRING,0,(LPARAM)L"B · 直接建立会话（默认）");
-        /* Default to B (skip Custom.PairAsync, go straight to FromIdAsync):
-         * the explicit pairing transaction races the phone's GO Negotiation on
-         * this Windows/Android combination and yields
-         * OperationAlreadyInProgress(15)/ElementNotFound(19) after the first
-         * connection. A remains selectable as a fallback/control path. */
-        SendMessageW(p->mode,CB_SETCURSEL,1,0);
+        SendMessageW(p->mode,CB_ADDSTRING,0,(LPARAM)L"A · 显式系统配对（默认）");
+        SendMessageW(p->mode,CB_ADDSTRING,0,(LPARAM)L"B · 直接建立会话（对照）");
+        /* Default to A (explicit system pairing). Device testing showed that
+         * skipping PairAsync (B) makes FromIdAsync return null for an unpaired
+         * device, while A succeeds from a clean state. B stays selectable as
+         * a control path. */
+        SendMessageW(p->mode,CB_SETCURSEL,0,0);
         p->button = CreateWindowW(L"BUTTON",L"允许连接",WS_CHILD|WS_TABSTOP|BS_OWNERDRAW,
             width-282,216,82,30,w,(HMENU)IDOK,nullptr,nullptr);
         p->reject = CreateWindowW(L"BUTTON",L"拒绝",WS_CHILD|WS_TABSTOP|BS_OWNERDRAW,
