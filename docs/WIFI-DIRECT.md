@@ -1,6 +1,8 @@
-# 无线直连 · 手机选择电脑
+# 无线直连 · 手机选择电脑（电脑建组旧方向）
 
-实验分支 `feat/wifi-direct-phone-initiated`，**尚待实体设备验收，不创建 Release**。旧的手机建组实现保留在 `feat/wifi-direct`，本分支不同时提供两个方向的切换开关。
+> 状态说明：本文描述的是**旧方向**（电脑建组、手机搜索加入），对应历史分支 `feat/wifi-direct-phone-initiated`。当前开发分支为 `feat/direct-diagnostics`，本轮真机验证通过的是相反方向——**手机建组、电脑用 2.4GHz 网卡加入**（见工作区 `verification/local-direct/WIFI-PHYSICAL-VERIFY-20261216.md`）。旧方向受 Windows 系统配对问题影响仍不稳定，尚待实体验收、不创建 Release；本页操作说明仅作旧方向对照保留。两方向现状与分支路线见 [DIRECT-BRANCHES.md](development/DIRECT-BRANCHES.md) 与工作区根目录 `CURRENT-HANDOFF.md`。
+
+实验分支 `feat/wifi-direct-phone-initiated` 曾实现电脑等待／手机发起；旧的手机建组实现在 `feat/wifi-direct` 保留对照。这两个方向不同时作为当前主路径提供。
 
 ## 操作
 

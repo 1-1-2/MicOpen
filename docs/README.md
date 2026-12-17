@@ -24,6 +24,7 @@
 | 准备工具链或签名 | [构建说明](BUILD.md)：SDK / NDK、Linux 交叉编译、Windows 构建限制、R8 与分发签名。 |
 | 理解控制与媒体 | [通信接口](protocol/womic-wifi-protocol-v1.md)：Wi-Fi 控制帧与 UDP 格式；[连接适配](TRANSPORTS.md)：USB / 蓝牙流式扩展。 |
 | 理解驱动接入 | [驱动白皮书](protocol/driver-whitepaper.md)：2022 驱动基线、PCM 写入与验证限制，非官方接口承诺。 |
+| 理解两端任务、状态与交互 | [交互与行为重设计基线](development/UI-UX-INTERACTION-BASELINE.md)：接力状态、音频链读数、Android 两态界面与 Windows 常驻控制台。 |
 | 了解依赖与分发要求 | [第三方说明](../NOTICE.md) · [项目许可](../LICENSE) · [监听组合许可](../client/monitor/TEST-LICENSE.md)。 |
 
 ## 验证与 CI 现场

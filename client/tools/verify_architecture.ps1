@@ -40,10 +40,20 @@ Write-Host "repo:      $repo"
 if (-not (Test-Path (Join-Path $client 'src\engine.c'))) { Fail "unexpected repository layout: $repo" 2 }
 
 if (-not $Zig) {
-    $Zig = Join-Path $workspace '.toolcache\zig\ziglang\zig.exe'
-    if (-not (Test-Path $Zig)) {
-        $found = Get-ChildItem (Join-Path $workspace '.toolcache') -Filter zig.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($found) { $Zig = $found.FullName }
+    $parent = Split-Path -Parent $workspace
+    $zigCandidates = @(
+        (Join-Path $workspace '.toolcache\zig\ziglang\zig.exe'),
+        (Join-Path $parent   '.toolcache\zig\ziglang\zig.exe')
+    )
+    foreach ($c in $zigCandidates) {
+        if (Test-Path $c) { $Zig = $c; break }
+    }
+    if (-not $Zig) {
+        foreach ($base in @((Join-Path $workspace '.toolcache'), (Join-Path $parent '.toolcache'))) {
+            if (-not (Test-Path $base)) { continue }
+            $found = Get-ChildItem $base -Filter zig.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { $Zig = $found.FullName; break }
+        }
     }
 }
 if (-not (Test-Path $Zig)) { Fail "portable zig not found (expected $Zig; pass -Zig <path>)" 2 }
@@ -58,6 +68,7 @@ function Find-Python {
     }
     $candidates += @(
         (Join-Path $workspace '.toolcache\python\python.exe'),
+        (Join-Path (Split-Path -Parent $workspace) '.toolcache\python\python.exe'),
         (Join-Path $env:USERPROFILE '.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe')
     )
     $localPython = Join-Path $env:LOCALAPPDATA 'Programs\Python'
@@ -67,8 +78,10 @@ function Find-Python {
     foreach ($root in @('C:\Python313', 'C:\Python312', 'C:\Python311', 'C:\Python310')) {
         $candidates += Join-Path $root 'python.exe'
     }
-    if (Test-Path (Join-Path $workspace '.toolcache')) {
-        $candidates += Get-ChildItem (Join-Path $workspace '.toolcache') -Filter 'python.exe' -Recurse -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
+    foreach ($base in @((Join-Path $workspace '.toolcache'), (Join-Path (Split-Path -Parent $workspace) '.toolcache'))) {
+        if (Test-Path $base) {
+            $candidates += Get-ChildItem $base -Filter 'python.exe' -Recurse -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
+        }
     }
     foreach ($c in $candidates) {
         if ($c -and (Test-Path -LiteralPath $c)) { return $c }

@@ -1,8 +1,7 @@
 # 架构深化 Spec：传输交接、Android 连接选择、Direct 会话与音频引擎会话
 
-> 状态：本地 spec 草稿（尚未发布到 issue tracker）。日期：2026-12-16。分支：`feat/direct-diagnostics`。
-> 范围：架构审查报告中四个 `Strong` 候选，均已由作者确认按推荐方案处理；执行前等待作者确认本文。
-> 术语沿用仓库现有文档；仓库当前没有 `GLOSSARY.md` 或 ADR。
+> 状态：**已实现**（四项改动已按本文落地并提交：`9319700` / `667249c` / `2cea3b5` / `03f84b6`，HEAD `03f84b6`，未 push）；spec 提交为 `02a8f2e`。日期：2026-12-16。分支：`feat/direct-diagnostics`。
+> 术语沿用仓库现有文档；仓库当前没有 `GLOSSARY.md` 或 ADR。本文范围声明（含"真机验证本轮不执行"）保持不变；后续的独立真机验证证据见 `verification/local-direct/WIFI-PHYSICAL-VERIFY-20261216.md`，当前状态见工作区根目录 `CURRENT-HANDOFF.md`。
 
 ## Problem Statement
 
@@ -125,7 +124,7 @@
 
 ### 测试范围与先例
 
-- **Android**：沿用当前纯 JVM 单元测试方式（不引入仪器测试或 Robolectric）。先例：现有的连接方式解析测试、直连状态机测试、IP 就绪测试与组归属测试；当前单测总数为 111。
+- **Android**：沿用当前纯 JVM 单元测试方式（不引入仪器测试或 Robolectric）。先例：现有的连接方式解析测试、直连状态机测试、IP 就绪测试与组归属测试；spec 写就时单测总数为 111，架构深化实施后为 119（`testDebugUnitTest`，0 fail / 0 error / 0 skip）。
 - **Android Direct 新测试**：手机建组成功路径（组形成 → 等地址 → 仅一次交付）；既有组拒绝；建组失败；角色不符；手机加入路径成功；关闭只拆本会话创建的组；迟到/重复回调不能交付；等地址超时；口令迟到（先到时等待，后到再发布）；口令一直不到（有限等待后明确提示）；关闭后迟到回调不生效；日志不含口令。
 - **Windows**：沿用便携 zig 构建 `womic.exe`，运行现有流式回放测试（media、slowheader、legacy、oversize、closed 五种场景）和媒体端口端到端检查；新增能力对应关系与启动单校验的最小原生测试。所有现有原生/进程级测试必须继续通过。
 - **验证边界**：真机与射频验证本轮不执行；Android 单测用便携 JDK/SDK 重跑；Windows 不声称完成新的四种模式实机复测。验证结果只写进本地验证记录，不改写既有真机结论。

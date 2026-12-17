@@ -1,5 +1,11 @@
 # 无线直连 · 本地 join 路径交付说明与实体复测入口
 
+> **状态更新（2026-12-17）**：本文是 join 路径集成轮次（止于 2026-12-16，`verification_round=2`）的历史交付快照，下文"尚未验收 / PARTIAL / ENV_BLOCKED / 111 tests / HEAD 5c96694"均为**当时的真实边界**，请按历史记录阅读，勿当作当前状态。此后本轮架构深化（HEAD `03f84b6`）与新产物真机验证已完成：
+> - 该轮标记"尚未验收"的**手机 GO + 电脑 WPA2 join 真机链路已 PASS**：产品 APK（SHA256 `c0100d0d…`）+ MicOpen 业务协议（TCP 8125 / UDP 5004）+ 虚拟麦克风灌音端到端通过；见 `verification/local-direct/WIFI-PHYSICAL-VERIFY-20261216.md`。
+> - 该轮“WinRT ABI 回归 ENV_BLOCKED”已拆分补测：对现有云编译 DLL 的 ABI 边界测试 `test_adapter.py` **PASS**；仅"本机用 VS2022 重编 DLL"仍不可行，而本轮不需重编。详见同一证据文档「WinRT ABI 回归」小节。
+> - 仍成立且未变：join **未接入产品 CLI/UI 与正式构建脚本**；"电脑建组、手机加入"旧方向真机未稳定通过；作者确认前不创建新 Release。
+> - 当前权威交接源见工作区根目录 `CURRENT-HANDOFF.md`。
+
 本文是本轮集成收尾的交付边界说明：汇总三端实现、评审与本地验证结果，写明已验证范围、**尚未验收**的部分、分支与提交边界，以及下一步实体复测入口。契约与判据见 [DIRECT-LOCAL-PATH.md](DIRECT-LOCAL-PATH.md)。
 
 本轮全程本地流转：**不 push、不走 GitHub Actions / SSH / Tailscale / Lab / 任何云端 CI，不新建 Release，不触碰凭据与 OAuth**。`source/AGENTS.md` 的约定继续有效：作者实机确认前不创建 Release，CI 或本地脚本通过都不代替实机复测。

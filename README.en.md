@@ -20,7 +20,7 @@ This is an independently maintained client project, unaffiliated with WO Mic. No
 
 📶 **Wi-Fi (router / phone hotspot)** · 📡 **Wi-Fi Direct** · 🔵 **Bluetooth** · 🔌 **USB**
 
-> The development version merges Wi-Fi and hotspot into one option and adds real **Wi-Fi Direct**. Physical-device acceptance is pending; no new release will be published before user confirmation. Downloads below still point to stable v0.1.2.
+> The development version merges Wi-Fi and hotspot into one option and adds real **Wi-Fi Direct**. All four connection modes have passed end-to-end on physical devices; the verified Direct path is **phone creates the group, PC joins with a 2.4 GHz adapter**. That "PC joins" path currently has a diagnostic entry only and is not wired into the release UI; the opposite direction (PC creates the group, phone joins) is still unstable due to a system pairing bug. Downloads below still point to stable v0.1.2.
 
 ![Stable Windows client showing input levels, gain and audio settings](site/assets/windows-client-dark.png)
 
@@ -29,11 +29,11 @@ This is an independently maintained client project, unaffiliated with WO Mic. No
 | Connection | How it works |
 |---|---|
 | 📶 Wi-Fi | Join the same local network, or connect Windows to the phone's hotspot, then enter the phone's IP address. |
-| 📡 Wi-Fi Direct · pending device test | In this experimental branch, Windows waits; Android discovers and selects the PC, then Windows approves the phone. No IP entry or hotspot required. |
+| 📡 Wi-Fi Direct | Default: the phone creates a group and the PC joins with a 2.4 GHz adapter (verified on device, currently via a diagnostic entry); alternatively switch on the phone to the legacy direction "PC creates a group, phone searches and joins", which is still unstable due to a system pairing bug. No IP entry or hotspot needed. |
 | 🔵 Bluetooth | Pair in system settings, then select the paired phone in the Windows client. |
 | 🔌 USB | Connect a data cable, enable USB debugging and authorize the PC. External ADB is required. |
 
-**Other methods: start Android, then connect on Windows. Direct experiment: Windows waits, then Android discovers and selects the PC.** Stop the phone's service before changing methods. Wi-Fi covers routers and phone hotspots; Wi-Fi Direct creates a separate P2P group.
+**Other methods: start Android, then connect on Windows. Wi-Fi Direct defaults to phone-creates-group, PC joins (verified on device).** Stop the phone's service before changing methods. Wi-Fi covers routers and phone hotspots; Wi-Fi Direct creates a separate P2P group. See the [local verification record](../verification/local-direct/WIFI-PHYSICAL-VERIFY-20261216.md) (workspace-level, not included in source releases) for this round's device evidence.
 
 ### 🎚️ Your input, your settings
 

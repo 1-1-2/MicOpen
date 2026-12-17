@@ -4,8 +4,8 @@
 
 ## 开发中 · 尚未发布
 
-- 合并 Wi-Fi 与手机热点入口；新增 Wi-Fi Direct 无线直连，电脑搜索手机后配对，无需填写 IP。
-- 等待用户实机验收，**确认前不创建新 Release 或版本标签**。开发与测试范围见 [Wi-Fi Direct](WIFI-DIRECT.md)。
+- 合并 Wi-Fi 与手机热点入口；新增 Wi-Fi Direct 无线直连。已验证的产品路径是**手机建组、电脑用 2.4GHz 网卡加入**（无需填 IP）；另一方向"电脑建组、手机搜索后配对"受系统配对问题影响仍不稳定。该"电脑加入"目前只有诊断入口，尚未接入正式界面。
+- 四种连接方式（Wi-Fi / USB / 蓝牙 / 无线直连）均已在本机真机端到端验证通过，证据见 `verification/local-direct/WIFI-PHYSICAL-VERIFY-20261216.md`（在工作区根目录，不随源码发布）。**作者确认前不创建新 Release 或版本标签**。开发与测试范围见 [Wi-Fi Direct](WIFI-DIRECT.md)。
 
 后续 GitHub Release Notes 保持简短：概述用户可感知的改动、必要依赖和已知问题；构建、CI 与协议细节链接到对应文档，不在发布说明中重复展开。
 

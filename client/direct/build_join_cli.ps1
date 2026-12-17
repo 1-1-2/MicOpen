@@ -7,6 +7,7 @@ New-Item -ItemType Directory -Force $out | Out-Null
 $zig = $env:ZIG
 if (-not $zig) {
     $candidates = @(
+        (Join-Path $root '..\..\..\.toolcache\zig\ziglang\zig.exe'),
         (Join-Path $root '..\..\.toolcache\zig\ziglang\zig.exe'),
         (Join-Path $PSScriptRoot '..\.toolcache\zig\ziglang\zig.exe')
     )

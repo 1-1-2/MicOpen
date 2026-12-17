@@ -61,10 +61,10 @@ bash client/monitor/build.sh
 
 ### Windows 便携工具链（无 WSL、无 Visual Studio）
 
-不安装 WSL2 和 Visual Studio 时，可在 Windows 原生环境使用便携 zig 交叉编译主程序。以下命令为本工作区实际使用的路径（`<工作区>` 指包含 `source/` 的目录，本机为 `<workspace>`）；工具链在仓库目录外，不随源码提交：
+不安装 WSL2 和 Visual Studio 时，可在 Windows 原生环境使用便携 zig 交叉编译主程序。以下命令为本机实际使用的路径：工具链在仓库目录外、位于工作区（含 `source/` 的目录，本机 `<workspace>`）的**上一级** `<tool-root>\.toolcache\`，不随源码提交。文中用 `<工具根>` 指代该目录。
 
 ```powershell
-$zig = '<工作区>\.toolcache\zig\ziglang\zig.exe'
+$zig = '<工具根>\zig\ziglang\zig.exe'
 Set-Location '<工作区>\source\client'
 $s = @('src/main.c','src/transport.c','src/engine.c','src/monitor_ui.c','src/devio.c',
        'src/opusdec.c','src/drvpkg.c','src/drvinst.c','src/singleinst.c','src/cli.c',
@@ -78,21 +78,21 @@ $s = @('src/main.c','src/transport.c','src/engine.c','src/monitor_ui.c','src/dev
   -ladvapi32 -lcomctl32 -luuid
 ```
 
-前置条件：`deps/opus/` 已有可用的 Opus 静态库，`build/monitor.o` 与 `build/app_res.o` 已生成（监听模块与资源包，步骤同上面的交叉编译）。zig 0.17.1 便携版位于 `.toolcache\zig\ziglang\`；本命令只构建 `womic.exe`，不产出 `miclink-direct.dll`（后者仍需 Visual Studio C++/WinRT，见下节）。
+前置条件：`deps/opus/` 已有可用的 Opus 静态库，`build/monitor.o` 与 `build/app_res.o` 已生成（监听模块与资源包，步骤同上面的交叉编译）。zig 0.17.1 便携版位于 `<工具根>\zig\ziglang\`；本命令只构建 `womic.exe`，不产出 `miclink-direct.dll`（后者仍需 Visual Studio C++/WinRT，见下节）。
 
 ### Android 本地工具链（便携 JDK/SDK）
 
-仓库目录外的 `.toolcache\android\` 存放便携 JDK 17.0.9 与 Android SDK（含 `platforms;android-37.0`、`build-tools;36.0.0`、`cmake;3.22.1`、`ndk;28.2.13676358`、`platform-tools`）。不修改 `local.properties`，通过环境变量指定：
+仓库目录外的 `<工具根>\android\` 存放便携 JDK 17.0.9 与 Android SDK（含 `platforms;android-37.0`、`build-tools;36.0.0`、`cmake;3.22.1`、`ndk;28.2.13676358`、`platform-tools`）。不修改 `local.properties`，通过环境变量指定：
 
 ```powershell
-$env:JAVA_HOME = '<工作区>\.toolcache\android\jdk-17.0.9'
-$env:ANDROID_HOME = '<工作区>\.toolcache\android\sdk'
+$env:JAVA_HOME = '<工具根>\android\jdk-17.0.9'
+$env:ANDROID_HOME = '<工具根>\android\sdk'
 $env:ANDROID_SDK_ROOT = $env:ANDROID_HOME
 Set-Location '<工作区>\source\android'
 .\gradlew.bat :app:testDebugUnitTest --console=plain
 ```
 
-Gradle wrapper 使用 9.3.1（首次需联网下载或复用 `~/.gradle` 缓存）；`.toolcache\android\gradle-8.9` 与旧 `gradle_home` 缓存仅供旧参考工程使用，本项目不依赖。
+Gradle wrapper 使用 9.3.1（首次需联网下载或复用 `~/.gradle` 缓存）；`<工具根>\android\gradle-8.9` 与旧 `gradle_home` 缓存仅供旧参考工程使用，本项目不依赖。
 
 ### Opus
 

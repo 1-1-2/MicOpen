@@ -5,7 +5,7 @@
 | 层次 | 可以验证 | 不能据此证明 |
 |---|---|---|
 | Windows 原生窗口 / 配对状态模拟 | 允许、拒绝、取消、超时、PIN 窗口、日志回调；状态 19 只有满足既定新查询条件才继续，拒绝和取消不能越过 | 实体手机能否完成 WPS / GO 协商 |
-| 双 Android AVD，Emulator 36.5+ | 官方文档支持模拟器之间 Wi-Fi Direct，可进一步试验发现、连接回调、组角色、取址、断开重连和手机 UI | 华为 Android 10 ROM 与 Windows 驱动的互通；当前尚未跑过这个双 AVD 实验 |
+| 双 Android AVD，Emulator 36.5+ | 官方文档支持模拟器之间 Wi-Fi Direct，可进一步试验发现、连接回调、组角色、取址、断开重连和手机 UI | 华为 Android 10 ROM 与 Windows 驱动的互通；本文写就时尚未跑过该实验，后续已在 Android 15/17 双 AVD 完成 P2P / TCP / UDP / 重连验证，详见 [DIRECT-DIAGNOSTICS.md](DIRECT-DIAGNOSTICS.md)（模拟器结果不代表真机） |
 | 当前云端 Windows + Android Lab | Win32/WinRT 与应用运行、已有 TCP/UDP/Opus 协议、日志与界面；实际无线能力取决于只读探测结果 | 没有原生 802.11 适配器时的真实 Windows Wi-Fi Direct 配对 |
 | 有真实设备的远程 Lab | Windows 无线网卡和同地 Android 的发现、配对、DHCP、音频，USB ADB 与远程桌面用于控制和采日志 | 其他手机 ROM / 网卡组合均可用 |
 
