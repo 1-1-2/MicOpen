@@ -21,11 +21,13 @@ INIT_ONCE once = INIT_ONCE_STATIC_INIT;
 CRITICAL_SECTION cs;
 HANDLE wake, thread;
 std::atomic<bool> quit{false}, want{false};
+std::atomic<bool> initFailed{false};
 std::atomic<int> vol{70}, fx{0}, choice{0}, delayMs{100}, generation{0}, clearEpoch{0};
 std::atomic<unsigned> resetSeq[2]{};
 int16_t queue[Q];
 int readAt = 0, used = 0;
 wchar_t requested[MON_DEVICE_ID] = {};
+wchar_t requestedName[MON_DEVICE_NAME] = {};
 MonitorStatus state = {};
 bool ready = false;
 BOOL CALLBACK initialize(PINIT_ONCE, void *, void **) {
@@ -37,6 +39,12 @@ BOOL CALLBACK initialize(PINIT_ONCE, void *, void **) {
 void message(const wchar_t *s) {
     EnterCriticalSection(&cs);
     lstrcpynW(state.message, s, 256);
+    LeaveCriticalSection(&cs);
+}
+void set_issue(int issue, const wchar_t *s) {
+    EnterCriticalSection(&cs);
+    state.issue = issue;
+    lstrcpynW(state.message, s ? s : L"", 256);
     LeaveCriticalSection(&cs);
 }
 struct Plugin {
@@ -83,6 +91,7 @@ struct Output {
     IAudioClient *client = nullptr;
     IAudioRenderClient *render = nullptr;
     UINT32 size = 0;
+    int stage = 0; /* 失败阶段：1 端点不存在；2 初始化/打开失败 */
     wchar_t id[MON_DEVICE_ID] = {}, name[MON_DEVICE_NAME] = {};
     void close() {
         if (client)
@@ -101,10 +110,13 @@ struct Output {
         close();
     }
     HRESULT open(IMMDeviceEnumerator *enumerator, const wchar_t *selected) {
+        stage = 0;
         HRESULT hr = selected[0] ? enumerator->GetDevice(selected, &device)
                                  : enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
-        if (FAILED(hr))
+        if (FAILED(hr)) {
+            stage = selected[0] || hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) ? 1 : 2;
             return hr;
+        }
         LPWSTR did = nullptr;
         if (SUCCEEDED(device->GetId(&did))) {
             lstrcpynW(id, did, MON_DEVICE_ID);
@@ -120,22 +132,32 @@ struct Output {
             store->Release();
         }
         hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void **)&client);
-        if (FAILED(hr))
+        if (FAILED(hr)) {
+            stage = 2;
             return hr;
+        }
         WAVEFORMATEX format = {WAVE_FORMAT_PCM, 1, 48000, 96000, 2, 16, 0};
         hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
                                 AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
                                     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
                                 600000, 0, &format, nullptr);
-        if (FAILED(hr))
+        if (FAILED(hr)) {
+            stage = 2;
             return hr;
+        }
         hr = client->GetBufferSize(&size);
-        if (FAILED(hr))
+        if (FAILED(hr)) {
+            stage = 2;
             return hr;
+        }
         hr = client->GetService(__uuidof(IAudioRenderClient), (void **)&render);
-        if (FAILED(hr))
+        if (FAILED(hr)) {
+            stage = 2;
             return hr;
-        return client->Start();
+        }
+        hr = client->Start();
+        if (FAILED(hr)) stage = 2;
+        return hr;
     }
 };
 int16_t clip(float x) {
@@ -149,7 +171,7 @@ DWORD WINAPI worker(void *) {
                      : CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                         __uuidof(IMMDeviceEnumerator), (void **)&enumerator);
     if (FAILED(hr)) {
-        message(L"无法初始化系统播放设备枚举");
+        set_issue(MON_ISSUE_INIT_FAILED, L"无法初始化系统播放设备枚举");
         return 1;
     }
     Plugin plugins[2];
@@ -172,6 +194,14 @@ DWORD WINAPI worker(void *) {
         histAt = 0;
         for (auto &p : plugins)
             p.reset();
+    };
+    auto outage = [&](int issue, const wchar_t *msg) {
+        EnterCriticalSection(&cs);
+        state.issue = issue;
+        state.active = 0;
+        state.device[0] = 0;
+        lstrcpynW(state.message, msg ? msg : L"", 256);
+        LeaveCriticalSection(&cs);
     };
     while (!quit.load()) {
         WaitForSingleObject(wake, 5);
@@ -196,7 +226,7 @@ DWORD WINAPI worker(void *) {
                 if (output)
                     output->close();
                 output = nullptr;
-                message(L"系统默认输出不可用，监听已暂停");
+                outage(MON_ISSUE_NO_DEVICE, L"系统默认输出不可用，监听已暂停");
             }
         }
         // DSP learning resets never stop the output device or discard its queue.
@@ -219,6 +249,9 @@ DWORD WINAPI worker(void *) {
             EnterCriticalSection(&cs);
             used = readAt = 0;
             state.active = 0;
+            state.issue = MON_ISSUE_NONE;
+            state.device[0] = 0;
+            state.message[0] = 0;
             LeaveCriticalSection(&cs);
             seen = -1;
             continue;
@@ -238,9 +271,13 @@ DWORD WINAPI worker(void *) {
                 EnterCriticalSection(&cs);
                 used = readAt = 0;
                 lstrcpynW(state.device, output->name, MON_DEVICE_NAME);
+                state.issue = MON_ISSUE_NONE;
                 LeaveCriticalSection(&cs);
                 message(L"监听就绪；设备切换已生效");
             } else {
+                int issue = next->stage == 1
+                                ? (selected[0] ? MON_ISSUE_DEVICE_MISSING : MON_ISSUE_NO_DEVICE)
+                                : MON_ISSUE_INIT_FAILED;
                 next->close();
                 if (output)
                     output->close();
@@ -248,7 +285,7 @@ DWORD WINAPI worker(void *) {
                 wchar_t msg[256];
                 swprintf(msg, 256, L"输出不可用 (0x%08lX)，监听暂停并重试；不会回退到其他扬声器",
                          (unsigned long)hr);
-                message(msg);
+                outage(issue, msg);
             }
         }
         if (ep != epoch) {
@@ -272,7 +309,7 @@ DWORD WINAPI worker(void *) {
             if (output)
                 output->close();
             output = nullptr;
-            message(L"播放设备已断开，监听暂停并重试");
+            outage(MON_ISSUE_DEVICE_LOST, L"播放设备已断开，监听暂停并重试");
             continue;
         }
         if (padding + B > output->size || padding > 1440)
@@ -303,7 +340,7 @@ DWORD WINAPI worker(void *) {
             if (output)
                 output->close();
             output = nullptr;
-            message(L"播放缓冲不可用，监听暂停并重试");
+            outage(MON_ISSUE_DEVICE_LOST, L"播放缓冲不可用，监听暂停并重试");
             continue;
         }
         auto dst = reinterpret_cast<int16_t *>(bytes);
@@ -327,7 +364,7 @@ DWORD WINAPI worker(void *) {
             if (output)
                 output->close();
             output = nullptr;
-            message(L"提交播放数据失败，监听暂停并重试");
+            outage(MON_ISSUE_DEVICE_LOST, L"提交播放数据失败，监听暂停并重试");
         }
         EnterCriticalSection(&cs);
         state.filters = available[0] ? plugins[0].api->status(plugins[0].ctx) : 0;
@@ -344,11 +381,15 @@ DWORD WINAPI worker(void *) {
 } // namespace
 extern "C" {
 int monitor_init(void) {
-    if (!InitOnceExecuteOnce(&once, initialize, nullptr, nullptr))
+    if (!InitOnceExecuteOnce(&once, initialize, nullptr, nullptr)) {
+        initFailed = true;
         return 0;
+    }
     if (!thread) {
         quit = false;
+        initFailed = false;
         thread = CreateThread(nullptr, 0, worker, nullptr, 0, nullptr);
+        if (!thread) initFailed = true;
     }
     return thread != nullptr;
 }
@@ -405,10 +446,14 @@ void monitor_flush(void) {
         SetEvent(wake);
 }
 void monitor_device(const wchar_t *id) {
+    monitor_device_select(id, L"");
+}
+void monitor_device_select(const wchar_t *id, const wchar_t *name) {
     if (!monitor_init())
         return;
     EnterCriticalSection(&cs);
     lstrcpynW(requested, id ? id : L"", MON_DEVICE_ID);
+    lstrcpynW(requestedName, (id && id[0] && name) ? name : L"", MON_DEVICE_NAME);
     LeaveCriticalSection(&cs);
     ++generation;
     SetEvent(wake);
@@ -433,16 +478,20 @@ void monitor_reset(void) {
 }
 void monitor_snapshot(MonitorStatus *out) {
     memset(out, 0, sizeof(*out));
-    if (!ready)
-        return;
-    EnterCriticalSection(&cs);
-    *out = state;
-    LeaveCriticalSection(&cs);
+    if (ready) {
+        EnterCriticalSection(&cs);
+        *out = state;
+        lstrcpynW(out->selected_id, requested, MON_DEVICE_ID);
+        lstrcpynW(out->selected_name, requestedName, MON_DEVICE_NAME);
+        LeaveCriticalSection(&cs);
+    }
     out->wanted = want;
     out->volume = vol;
     out->suppression = fx;
     out->module = choice;
     out->delay_ms = delayMs;
+    if (initFailed.load())
+        out->issue = MON_ISSUE_INIT_FAILED;
 }
 int monitor_devices(MonitorDevice *out, int cap) {
     HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);

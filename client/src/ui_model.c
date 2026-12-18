@@ -1010,3 +1010,154 @@ void ui_output_view(const UiStateInput *in, UiOutputView *out)
         wcscpy(out->note, L"已经收到声音，但还没有写入虚拟麦克风；先检查驱动状态。");
     }
 }
+
+static int clamp_int(int v, int lo, int hi)
+{
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+/* 监听处理效果的真实口径：
+ *  - 只有监听正在播放（active）且模块可用，才可能写「正在处理」；
+ *  - 正在切换到另一个模块时写「正在切换」，不说已生效；
+ *  - 模块缺失/初始化失败时明确写「当前原声」，不把选项冒充已生效。 */
+static void monitor_effect_text(const MonitorStatus *mon, wchar_t *out, int cap)
+{
+    int delay = clamp_int(mon->delay_ms, 10, 400);
+    int selected = mon->suppression ? (mon->module == 1 ? 2 : 1) : 0;
+    if (!out || cap <= 0) return;
+
+    if (selected == 0) {
+        wcsncpy(out, L"原声（未加处理）", cap - 1);
+        out[cap - 1] = 0;
+        return;
+    }
+    if (selected == 1) {
+        if (!mon->ring_available)
+            swprintf(out, cap, L"Ring Out 不可用，当前原声");
+        else if (!mon->wanted)
+            swprintf(out, cap, L"Ring Out · 打开监听后生效");
+        else if (!mon->active)
+            swprintf(out, cap, L"Ring Out · 等待监听开始");
+        else if (mon->switching)
+            swprintf(out, cap, L"正在切换到 Ring Out…");
+        else
+            swprintf(out, cap, L"Ring Out 正在处理 · 陷波 %d 个", mon->filters);
+        return;
+    }
+    if (!mon->aec_available)
+        swprintf(out, cap, L"SpeexDSP AEC（实验）不可用，当前原声");
+    else if (!mon->wanted)
+        swprintf(out, cap, L"SpeexDSP AEC（实验）· 打开监听后生效 · 延迟 %d ms", delay);
+    else if (!mon->active)
+        swprintf(out, cap, L"SpeexDSP AEC（实验）· 等待监听开始 · 延迟 %d ms", delay);
+    else if (mon->switching)
+        swprintf(out, cap, L"正在切换到 SpeexDSP AEC（实验）…");
+    else
+        swprintf(out, cap, L"SpeexDSP AEC（实验）正在处理 · 延迟 %d ms", delay);
+}
+
+static void monitor_device_text(const MonitorStatus *mon, wchar_t *out, int cap)
+{
+    const wchar_t *name;
+    if (!out || cap <= 0) return;
+    if (mon->issue == MON_ISSUE_NO_DEVICE) {
+        wcsncpy(out, L"未发现播放设备", cap - 1);
+        out[cap - 1] = 0;
+        return;
+    }
+    if (!mon->selected_id[0]) {
+        if (mon->active && mon->device[0])
+            swprintf(out, cap, L"跟随系统默认 · %ls", mon->device);
+        else
+            swprintf(out, cap, L"跟随系统默认");
+        return;
+    }
+    if (mon->selected_name[0])
+        name = mon->selected_name;
+    else if (mon->active && mon->device[0])
+        name = mon->device;
+    else
+        name = L"所选输出设备";
+    if (mon->issue == MON_ISSUE_DEVICE_MISSING)
+        swprintf(out, cap, L"%ls（不可用）", name);
+    else
+        swprintf(out, cap, L"%ls", name);
+}
+
+void ui_monitor_view(const UiStateInput *in, const MonitorStatus *mon, UiMonitorView *out)
+{
+    MonitorStatus zero;
+    int mute_blocked;
+    int on, active;
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!mon) {
+        memset(&zero, 0, sizeof(zero));
+        zero.volume = 70;
+        zero.delay_ms = 100;
+        mon = &zero;
+    }
+
+    on = mon->wanted != 0;
+    active = on && mon->active != 0;
+    mute_blocked = in && in->mute && in->running && in->engine_state == ST_STREAMING;
+
+    out->on = on;
+    out->active = active;
+    out->muted = mute_blocked;
+    out->issue = mon->issue;
+    swprintf(out->volume, 32, L"%d%%", clamp_int(mon->volume, 0, 100));
+    monitor_device_text(mon, out->device, 360);
+    monitor_effect_text(mon, out->effect, 256);
+    if (mute_blocked)
+        wcscpy(out->mute_note, L"本地静音也会拦住本机监听；取消本地静音后才会再听到声音。");
+
+    if (mon->issue != MON_ISSUE_NONE) {
+        /* 输出不可用优先于「开着/关着」：给出可读原因和下一步。 */
+        out->state = UI_MON_UNAVAILABLE;
+        out->warning = 1;
+        wcscpy(out->badge, on ? L"开 · 无输出" : L"不可用");
+        switch (mon->issue) {
+        case MON_ISSUE_NO_DEVICE:
+            wcscpy(out->note, L"没有可用的播放设备。接上耳机或扬声器；监听保持开启时会自动重试。");
+            break;
+        case MON_ISSUE_DEVICE_MISSING:
+            wcscpy(out->note, L"所选输出设备当前不可用，不会改用其他扬声器。重新接上它，或在「输出设备」里改选。");
+            break;
+        case MON_ISSUE_DEVICE_LOST:
+            wcscpy(out->note, L"播放设备断开了，监听已暂停。检查耳机或扬声器连接；保持监听开启会自动重试当前设备。");
+            break;
+        case MON_ISSUE_INIT_FAILED:
+            wcscpy(out->note, L"监听初始化失败，暂时打不开输出设备。重新打开 MicLink；仍失败时检查 Windows 音频服务。");
+            break;
+        default:
+            wcscpy(out->note, L"监听暂时没有输出。重新打开监听；仍失败时检查系统音频设备。");
+            break;
+        }
+        return;
+    }
+
+    if (!on) {
+        out->state = UI_MON_OFF;
+        wcscpy(out->badge, L"关");
+        wcscpy(out->note, L"独立旁路，默认关闭；启动时不会自动开启。");
+        return;
+    }
+    if (!active) {
+        out->state = UI_MON_OPENING;
+        wcscpy(out->badge, L"开 · 启动中");
+        wcscpy(out->note, L"正在打开输出设备；就绪后才会播放。");
+        return;
+    }
+    if (mute_blocked) {
+        out->state = UI_MON_MUTED;
+        out->warning = 1;
+        wcscpy(out->badge, L"开 · 静音拦截");
+    } else {
+        out->state = UI_MON_PLAYING;
+        wcscpy(out->badge, L"开");
+    }
+    wcscpy(out->note, L"只处理你听到的监听副本，不写回虚拟麦克风，也不代表虚拟麦克风输出成功。");
+}

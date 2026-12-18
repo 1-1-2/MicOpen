@@ -517,6 +517,32 @@ static int badge_width(const wchar_t *text)
     return ui_measure_text(text, ui_font(12, FW_SEMIBOLD, 0)) + sd(25);
 }
 
+/* 04 的小开关：关 = 纸轨 + 左圆点，开 = 苔绿轨 + 右圆点；悬停/焦点有额外轮廓。 */
+static void draw_toggle04(HDC dc, RECT r, int on, int hovered)
+{
+    int h = r.bottom - r.top;
+    int rad = h / 2;
+    int knob = h - sd(6);
+    COLORREF bg = on ? (hovered ? ui_mix(g_th.moss, g_th.ink, 12) : g_th.moss)
+                     : (hovered ? g_th.paper_low : g_th.paper_low);
+    COLORREF bd = on ? g_th.moss : (hovered ? g_th.ink_2 : g_th.line_2);
+    RECT k;
+    ui_fill_round(dc, r, rad, bg, 255);
+    ui_stroke_round(dc, r, rad, bd, 255, 1);
+    k.top = r.top + sd(3);
+    k.bottom = k.top + knob;
+    if (on) {
+        k.right = r.right - sd(3);
+        k.left = k.right - knob;
+    } else {
+        k.left = r.left + sd(3);
+        k.right = k.left + knob;
+    }
+    ui_fill_round(dc, k, knob / 2, on ? RGB(0xFF, 0xF8, 0xEF) : g_th.paper_hi, 255);
+    ui_stroke_round(dc, k, knob / 2, on ? g_th.moss : g_th.line_2, 255, 1);
+    if (hovered) draw_focus(dc, r);
+}
+
 enum { BTN04_PRIMARY = 0, BTN04_SECONDARY, BTN04_GHOST };
 
 static void draw_button04(HDC dc, RECT r, const wchar_t *label, int style,
@@ -1376,11 +1402,13 @@ void ui_draw_output(HDC dc)
     int dy;
     UiStateInput st;
     UiOutputView ov;
+    UiMonitorView mv;
     HFONT body = ui_font(14, FW_NORMAL, 0);
     DrvStatus *d = &g_ui.drv;
 
     ui_state_input(&st);
     ui_output_view(&st, &ov);
+    ui_monitor_view(&st, &g_ui.mon, &mv);
     dy = draw_panel_head(dc, col, L"03", L"输出与监听", L"驱动先就绪，才有输出");
 
     /* 虚拟麦克风驱动 */
@@ -1454,27 +1482,72 @@ void ui_draw_output(HDC dc)
     ui_fill_round(dc, (RECT){ in_l, dy, in_r, dy + 1 }, 0, g_th.line, 255);
     dy += sd(10);
 
-    /* 本机监听：独立旁路，入口在现有监听实验室 */
+    /* 本机监听：独立旁路（默认关闭），开关/快速音量/设备都在主栏；
+     * Ring Out / SpeexDSP AEC / 延迟 / 重置在监听实验室。 */
     {
-        const wchar_t *mdesc = g_ui.monitor
-            ? L"已开启：这是本机旁路，不写回虚拟麦克风，也不代表输出成功。"
-            : L"默认关闭，是独立的本机旁路；启动时不会自动开启。";
-        int h;
-        ui_text(dc, (RECT){ in_l, dy, in_l + sd(100), dy + sd(24) }, L"本机监听", body, g_th.ink_2,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        draw_badge(dc, in_r, dy + sd(1), g_ui.monitor ? L"开" : L"关",
-                   g_ui.monitor ? g_th.moss : g_th.ink_2,
-                   g_ui.monitor ? g_th.moss_bg : g_th.paper_low, NULL);
-        dy += sd(24);
-        h = ui_text_wrap_h(mdesc, inner, 14, FW_NORMAL, 0);
-        ui_text(dc, (RECT){ in_l, dy, in_r, dy + h }, mdesc, body, g_th.ink_2,
-                DT_LEFT | DT_TOP | DT_WORDBREAK);
-        dy += h + sd(4);
-        if (g_ui.mute && g_ui.running && g_ui.st.state == ST_STREAMING) {
-            ui_text(dc, (RECT){ in_l, dy, in_r, dy + sd(20) }, L"本地静音也会拦住本机监听。",
-                    body, g_th.clay_ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            dy += sd(20);
+        COLORREF bfg = g_th.ink_2, bbg = g_th.paper_low;
+        int h, eh;
+        wchar_t fxline[320];
+        switch (mv.state) {
+        case UI_MON_PLAYING: bfg = g_th.moss; bbg = g_th.moss_bg; break;
+        case UI_MON_MUTED: bfg = g_th.clay_ink; bbg = g_th.clay_bg; break;
+        case UI_MON_OPENING: bfg = g_th.amber; bbg = g_th.amber_bg; break;
+        case UI_MON_UNAVAILABLE: bfg = g_th.bad; bbg = g_th.bad_bg; break;
+        default: break;
         }
+        ui_text(dc, (RECT){ in_l, dy, in_l + sd(100), dy + sd(28) }, L"本机监听", body,
+                g_th.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        draw_badge(dc, g_lo.sw_monitor.left - sd(8), dy + sd(2), mv.badge, bfg, bbg, NULL);
+        draw_toggle04(dc, g_lo.sw_monitor, mv.on, g_ui.hover == ID_MON_SW);
+        dy += sd(28) + sd(2);
+
+        /* 监听音量（独立于本地增益；关闭时也可先调） */
+        ui_text(dc, (RECT){ in_l, dy, in_l + sd(120), dy + sd(22) }, L"监听音量", body,
+                g_th.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        ui_text(dc, (RECT){ in_l, dy, in_r, dy + sd(22) }, mv.volume,
+                ui_font(14, FW_NORMAL, 1), g_th.ink, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        dy += sd(22);
+        {
+            RECT sr = g_lo.slider_mon;
+            int pct = g_ui.mon.volume;
+            int cx;
+            RECT track, fillr, thumb;
+            if (pct < 0) pct = 0;
+            if (pct > 100) pct = 100;
+            cx = sr.left + (sr.right - sr.left) * pct / 100;
+            track = (RECT){ sr.left, sr.top + sd(6), sr.right, sr.top + sd(12) };
+            fillr = (RECT){ sr.left, track.top, cx, track.bottom };
+            thumb = (RECT){ cx - sd(8), sr.top + sd(1), cx + sd(8), sr.top + sd(17) };
+            ui_fill_round(dc, track, sd(3), g_th.paper_low, 255);
+            if (fillr.right > fillr.left) ui_fill_round(dc, fillr, sd(3), g_th.moss, 255);
+            ui_fill_round(dc, thumb, sd(8), g_th.paper_hi, 255);
+            ui_stroke_round(dc, thumb, sd(8), g_th.ink_2, 255, 1);
+            if (g_ui.drag_monvol) draw_focus(dc, thumb);
+        }
+        dy += sd(18) + sd(6);
+
+        /* 输出设备：组合框是真实子控件（place_edits 摆放），这里只画标签。 */
+        ui_text(dc, (RECT){ in_l, dy, g_lo.cb_mon_device.left - sd(8), dy + sd(24) },
+                L"输出设备", body, g_th.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        dy += sd(24) + sd(4);
+
+        h = ui_text_wrap_h(mv.note, inner, 14, FW_NORMAL, 0);
+        ui_text(dc, (RECT){ in_l, dy, in_r, dy + h }, mv.note, body,
+                mv.state == UI_MON_UNAVAILABLE ? g_th.bad
+                : (mv.warning ? g_th.clay_ink : g_th.ink_2),
+                DT_LEFT | DT_TOP | DT_WORDBREAK);
+        dy += h + sd(2);
+        if (mv.mute_note[0]) {
+            int mh = ui_text_wrap_h(mv.mute_note, inner, 14, FW_NORMAL, 0);
+            ui_text(dc, (RECT){ in_l, dy, in_r, dy + mh }, mv.mute_note, body, g_th.clay_ink,
+                    DT_LEFT | DT_TOP | DT_WORDBREAK);
+            dy += mh + sd(2);
+        }
+        swprintf(fxline, 320, L"处理：%ls", mv.effect);
+        eh = ui_text_wrap_h(fxline, inner, 12, FW_NORMAL, 0);
+        ui_text(dc, (RECT){ in_l, dy, in_r, dy + eh }, fxline, ui_font(12, FW_NORMAL, 0),
+                g_th.ink_3, DT_LEFT | DT_TOP | DT_WORDBREAK);
+        dy += eh + sd(6);
         draw_button04(dc, g_lo.btn_monitor, L"打开监听实验室", BTN04_SECONDARY, 1,
                       g_ui.hover == ID_MONITOR, 14);
     }

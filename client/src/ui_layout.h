@@ -44,6 +44,7 @@ typedef struct {
     RECT out_driver_alt;
     RECT btn_uninstall, btn_help;
     RECT btn_monitor;
+    RECT sw_monitor, slider_mon, cb_mon_device;
 
     /* 底部与滚动 */
     RECT footer, btn_diag;

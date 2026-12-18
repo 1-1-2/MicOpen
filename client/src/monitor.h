@@ -11,11 +11,21 @@ extern "C" {
 typedef struct {
     wchar_t id[MON_DEVICE_ID], name[MON_DEVICE_NAME];
 } MonitorDevice;
+/* 监听输出问题分类（可读原因与下一步由 ui_model 派生，不把 HRESULT 当主文案）。 */
+typedef enum {
+    MON_ISSUE_NONE = 0,
+    MON_ISSUE_NO_DEVICE,       /* 系统没有可用的播放设备 */
+    MON_ISSUE_DEVICE_MISSING,  /* 指定的输出设备不存在/失效；不换其他设备 */
+    MON_ISSUE_DEVICE_LOST,     /* 播放中的端点/缓冲失效，监听暂停并重试 */
+    MON_ISSUE_INIT_FAILED      /* 枚举/初始化/打开播放失败 */
+} MonitorIssue;
 typedef struct {
     int wanted, active, volume, suppression, module, delay_ms;
     int ring_available, aec_available, filters, switching;
+    int issue;                      /* MonitorIssue */
     unsigned dropped_frames;
     wchar_t device[MON_DEVICE_NAME], message[256];
+    wchar_t selected_id[MON_DEVICE_ID], selected_name[MON_DEVICE_NAME];
 } MonitorStatus;
 int monitor_init(void);
 void monitor_shutdown(void);
@@ -23,6 +33,7 @@ int monitor_enable(int on);
 void monitor_feed(const int16_t *pcm, int samples);
 void monitor_flush(void);
 void monitor_device(const wchar_t *id); /* empty: follow default eConsole endpoint */
+void monitor_device_select(const wchar_t *id, const wchar_t *name); /* id 空 = 跟随默认 */
 int monitor_devices(MonitorDevice *out, int cap);
 void monitor_volume(int percent);
 void monitor_effect(int enabled, int module); /* 0 Ring Out; 1 SpeexDSP AEC */

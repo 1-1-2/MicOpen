@@ -46,6 +46,17 @@ static UiWifiForm valid_form(void)
     return f;
 }
 
+static MonitorStatus base_monitor(void)
+{
+    MonitorStatus m;
+    memset(&m, 0, sizeof(m));
+    m.volume = 70;
+    m.delay_ms = 100;
+    m.ring_available = 1;
+    m.aec_available = 1;
+    return m;
+}
+
 static void validate(UiWifiForm f, UiWifiValidation *v)
 {
     ui_wifi_validate(&f, v);
@@ -1089,6 +1100,210 @@ static void test_output(void)
           "driver writing: output is 没有输出 until the driver is ready");
 }
 
+/* ---------------------------------------------------------------- 本机监听 / 监听实验室 */
+static void test_monitor(void)
+{
+    UiStateInput in = base_input();
+    MonitorStatus m = base_monitor();
+    UiMonitorView v;
+
+    ui_monitor_view(&in, &m, &v);
+    check(v.state == UI_MON_OFF && !v.on && !v.active && !v.muted,
+          "monitor default: off and not playing");
+    check(wcscmp(v.badge, L"关") == 0, "monitor default: badge is 关");
+    check(has(v.note, L"默认关闭") && has(v.note, L"不会自动开启"),
+          "monitor default: note says off by default and never auto-starts");
+    check(wcscmp(v.volume, L"70%") == 0, "monitor default: volume shows 70%");
+    check(has(v.device, L"跟随系统默认"), "monitor default: device follows system default");
+    check(has(v.effect, L"原声") && !has(v.effect, L"正在处理"),
+          "monitor default: effect is untreated original");
+    check(v.mute_note[0] == 0 && !v.warning, "monitor default: no warning note");
+
+    /* 监听开启并播放：只说明监听副本，不宣称虚拟麦克风成功。 */
+    in = base_input();
+    m = base_monitor();
+    m.wanted = 1;
+    m.active = 1;
+    wcscpy(m.device, L"扬声器 (Realtek)");
+    ui_monitor_view(&in, &m, &v);
+    check(v.state == UI_MON_PLAYING && v.on && v.active && !v.muted,
+          "monitor playing: wanted + active = PLAYING");
+    check(wcscmp(v.badge, L"开") == 0, "monitor playing: badge is 开");
+    check(has(v.device, L"跟随系统默认") && has(v.device, L"扬声器 (Realtek)"),
+          "monitor playing: device names default and active endpoint");
+    check(has(v.note, L"虚拟麦克风") && has(v.note, L"副本") && has(v.note, L"不代表"),
+          "monitor playing: states it is a monitor copy and not the virtual mic");
+    check(!has(v.note, L"已成功") && !has(v.note, L"正在写入"),
+          "monitor playing: never claims virtual microphone success");
+
+    /* 本地静音会拦住监听：即使监听当开，也要单独给出警告。 */
+    in.mute = 1;
+    in.running = 1;
+    in.engine_state = ST_STREAMING;
+    ui_monitor_view(&in, &m, &v);
+    check(v.state == UI_MON_MUTED && v.muted && v.warning,
+          "monitor muted: local mute changes state to MUTED with warning");
+    check(has(v.badge, L"开") && has(v.badge, L"静音"),
+          "monitor muted: badge says on but blocked by mute");
+    check(has(v.mute_note, L"本地静音") && has(v.mute_note, L"拦住本机监听")
+          && has(v.mute_note, L"取消本地静音"),
+          "monitor muted: clearly says local mute blocks monitor and how to recover");
+
+    /* 监听关闭时，本地静音仍要说明监听也会被拦住。 */
+    in = base_input();
+    in.mute = 1;
+    in.running = 1;
+    in.engine_state = ST_STREAMING;
+    m = base_monitor();
+    ui_monitor_view(&in, &m, &v);
+    check(v.state == UI_MON_OFF && wcscmp(v.badge, L"关") == 0,
+          "monitor off with local mute: still shown off");
+    check(has(v.mute_note, L"拦住本机监听"),
+          "monitor off with local mute: still warns that mute blocks monitor");
+
+    /* 已请求开启、但还没有可用输出：启动中。 */
+    in = base_input();
+    m = base_monitor();
+    m.wanted = 1;
+    ui_monitor_view(&in, &m, &v);
+    check(v.state == UI_MON_OPENING && has(v.badge, L"启动中"),
+          "monitor opening: wanted but not active yet = OPENING");
+    check(has(v.note, L"正在打开"), "monitor opening: note says opening output device");
+    check(!has(v.note, L"正在播放"), "monitor opening: does not claim playing");
+
+    /* 未接输出设备。 */
+    m = base_monitor();
+    m.wanted = 1;
+    m.issue = MON_ISSUE_NO_DEVICE;
+    ui_monitor_view(&in, &m, &v);
+    check(v.state == UI_MON_UNAVAILABLE && v.warning,
+          "monitor no device: UNAVAILABLE with warning");
+    check(has(v.badge, L"开") && has(v.badge, L"无输出"),
+          "monitor no device: badge admits no output");
+    check(has(v.note, L"没有可用的播放设备") && has(v.note, L"耳机或扬声器")
+          && has(v.note, L"自动重试"),
+          "monitor no device: readable reason and next step");
+    check(has(v.device, L"未发现播放设备"), "monitor no device: device line says no playback device");
+    check(!has(v.effect, L"正在处理"), "monitor no device: effect not claimed active");
+
+    /* 所选设备失效：明确不偷偷换到其他扬声器。 */
+    m = base_monitor();
+    m.wanted = 1;
+    m.issue = MON_ISSUE_DEVICE_MISSING;
+    wcscpy(m.selected_id, L"{absent-endpoint}");
+    wcscpy(m.selected_name, L"耳机 (USB)");
+    ui_monitor_view(&in, &m, &v);
+    check(v.state == UI_MON_UNAVAILABLE && has(v.device, L"耳机 (USB)")
+          && has(v.device, L"不可用"),
+          "monitor endpoint missing: names unavailable selected device");
+    check(has(v.note, L"不会改用其他扬声器") && has(v.note, L"改选")
+          && has(v.note, L"重新接上"),
+          "monitor endpoint missing: explains no fallback and next steps");
+
+    /* 播放中设备断开。 */
+    m = base_monitor();
+    m.wanted = 1;
+    m.issue = MON_ISSUE_DEVICE_LOST;
+    wcscpy(m.selected_id, L"{usb-headset}");
+    wcscpy(m.selected_name, L"耳机 (USB)");
+    ui_monitor_view(&in, &m, &v);
+    check(v.state == UI_MON_UNAVAILABLE && has(v.note, L"断开")
+          && has(v.note, L"检查") && has(v.note, L"重试"),
+          "monitor device lost: readable reason and retry next step");
+    check(!v.active, "monitor device lost: not shown active");
+
+    /* 初始化失败。 */
+    m = base_monitor();
+    m.wanted = 1;
+    m.issue = MON_ISSUE_INIT_FAILED;
+    ui_monitor_view(&in, &m, &v);
+    check(v.state == UI_MON_UNAVAILABLE && has(v.note, L"初始化失败")
+          && has(v.note, L"重新打开") && has(v.note, L"Windows 音频服务"),
+          "monitor init failed: explains failure and what to try next");
+
+    /* 处理效果状态：选项不等于生效。 */
+    in = base_input();
+    m = base_monitor();
+    m.suppression = 1;
+    m.module = 0;
+    m.wanted = 0;
+    ui_monitor_view(&in, &m, &v);
+    check(has(v.effect, L"Ring Out") && has(v.effect, L"打开监听后生效")
+          && !has(v.effect, L"正在处理"),
+          "Ring Out selected while monitor off: shown as selected, not effective");
+
+    m.wanted = 1;
+    m.active = 0;
+    ui_monitor_view(&in, &m, &v);
+    check(has(v.effect, L"Ring Out") && has(v.effect, L"等待监听开始")
+          && !has(v.effect, L"正在处理"),
+          "Ring Out selected before playback: waiting, not effective");
+
+    m.active = 1;
+    m.switching = 1;
+    m.filters = 4;
+    ui_monitor_view(&in, &m, &v);
+    check(has(v.effect, L"正在切换") && !has(v.effect, L"正在处理"),
+          "Ring Out switching: never pretends the effect already applies");
+
+    m.switching = 0;
+    m.filters = 3;
+    ui_monitor_view(&in, &m, &v);
+    check(has(v.effect, L"Ring Out") && has(v.effect, L"正在处理")
+          && has(v.effect, L"陷波 3"),
+          "Ring Out active: reports effective processing and learned notches");
+
+    m.ring_available = 0;
+    ui_monitor_view(&in, &m, &v);
+    check(has(v.effect, L"不可用") && has(v.effect, L"原声")
+          && !has(v.effect, L"正在处理"),
+          "Ring Out unavailable: says unavailable and actual output is original");
+
+    /* SpeexDSP AEC：实验边界、可用性与延迟。 */
+    m = base_monitor();
+    m.suppression = 1;
+    m.module = 1;
+    m.wanted = 1;
+    m.active = 1;
+    m.delay_ms = 170;
+    ui_monitor_view(&in, &m, &v);
+    check(has(v.effect, L"SpeexDSP AEC") && has(v.effect, L"实验")
+          && has(v.effect, L"正在处理") && has(v.effect, L"170 ms"),
+          "AEC active: labels experiment, effective processing and delay");
+
+    m.wanted = 0;
+    ui_monitor_view(&in, &m, &v);
+    check(has(v.effect, L"SpeexDSP AEC") && has(v.effect, L"打开监听后生效")
+          && !has(v.effect, L"正在处理"),
+          "AEC selected while monitor off: not claimed effective");
+
+    m.wanted = 1;
+    m.active = 1;
+    m.aec_available = 0;
+    ui_monitor_view(&in, &m, &v);
+    check(has(v.effect, L"不可用") && has(v.effect, L"原声")
+          && !has(v.effect, L"正在处理"),
+          "AEC unavailable: says unavailable and actual output is original");
+
+    /* suppression off overrides selected module. */
+    m = base_monitor();
+    m.module = 1;
+    m.wanted = 1;
+    m.active = 1;
+    ui_monitor_view(&in, &m, &v);
+    check(has(v.effect, L"原声") && !has(v.effect, L"SpeexDSP"),
+          "processing disabled: effect is original even with a module remembered");
+
+    /* 监听音量独立显示并夹在 0..100。 */
+    m = base_monitor();
+    m.volume = 150;
+    ui_monitor_view(&in, &m, &v);
+    check(wcscmp(v.volume, L"100%") == 0, "monitor volume: out-of-range high clamps to 100%");
+    m.volume = -20;
+    ui_monitor_view(&in, &m, &v);
+    check(wcscmp(v.volume, L"0%") == 0, "monitor volume: out-of-range low clamps to 0%");
+}
+
 int main(void)
 {
     printf("== ui_model: main state / relay ==\n");
@@ -1111,6 +1326,8 @@ int main(void)
     test_channel();
     printf("\n== ui_model: output state ==\n");
     test_output();
+    printf("\n== ui_model: local monitor / monitor lab ==\n");
+    test_monitor();
     printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

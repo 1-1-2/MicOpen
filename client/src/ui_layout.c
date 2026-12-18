@@ -41,6 +41,7 @@ static void empty_rects(void)
     SetRectEmpty(&g_lo.out_driver_act); SetRectEmpty(&g_lo.out_driver_alt);
     SetRectEmpty(&g_lo.btn_uninstall); SetRectEmpty(&g_lo.btn_help);
     SetRectEmpty(&g_lo.btn_monitor);
+    SetRectEmpty(&g_lo.sw_monitor); SetRectEmpty(&g_lo.slider_mon); SetRectEmpty(&g_lo.cb_mon_device);
     SetRectEmpty(&g_lo.scroll_h_track); SetRectEmpty(&g_lo.scroll_v_track);
     SetRectEmpty(&g_lo.diag_panel); SetRectEmpty(&g_lo.diag_close);
     SetRectEmpty(&g_lo.diag_pause); SetRectEmpty(&g_lo.diag_copy); SetRectEmpty(&g_lo.diag_clear);
@@ -62,6 +63,7 @@ static void layout_once(void)
     UiChannelView cv;
     UiOutputView ov;
     UiPrimaryView pv;
+    UiMonitorView mv;
 
     empty_rects();
     if (console_bottom < console_top) console_bottom = console_top;
@@ -106,6 +108,7 @@ static void layout_once(void)
     ui_channel_view(&st, ui_meter_phone_db(), ui_meter_signal_db(), ui_meter_peak_db(), &cv);
     ui_output_view(&st, &ov);
     ui_primary_view(&st, &wifi, &dv, &pv);
+    ui_monitor_view(&st, &g_ui.mon, &mv);
 
     /* ---------------- 01 接入 ---------------- */
     {
@@ -273,9 +276,6 @@ static void layout_once(void)
         int ox0 = pad_x + left_w + gap + mid_w + gap - sx, ox1 = ox0 + right_w;
         int in_l = ox0 + cpad, in_r = ox1 - cpad, inner = in_r - in_l;
         int dy = console_top + sd(12);
-        const wchar_t *mdesc = g_ui.monitor
-            ? L"已开启：这是本机旁路，不写回虚拟麦克风，也不代表输出成功。"
-            : L"默认关闭，是独立的本机旁路；启动时不会自动开启。";
         const wchar_t *alt = ui_driver_alt_label(g_ui.drv.state);
         int link_x = in_l;
         int helpw;
@@ -303,9 +303,22 @@ static void layout_once(void)
         dy += sd(24);                          /* 输出状态 + 徽标 */
         dy += ui_text_wrap_h(ov.note, inner, 14, FW_NORMAL, 0) + sd(10) + sd(10);
 
-        dy += sd(24);                          /* 本机监听 + 状态 */
-        dy += ui_text_wrap_h(mdesc, inner, 14, FW_NORMAL, 0) + sd(4);
-        if (g_ui.mute && g_ui.running && g_ui.st.state == ST_STREAMING) dy += sd(20);
+        /* 本机监听：开关、快速音量、输出设备、说明、处理摘要、实验室入口 */
+        g_lo.sw_monitor = R4(in_r - sd(44), dy + sd(2), in_r, dy + sd(26));
+        dy += sd(28) + sd(2);
+        dy += sd(22);                          /* 监听音量 + 百分比 */
+        g_lo.slider_mon = R4(in_l, dy, in_r, dy + sd(18));
+        dy += sd(18) + sd(6);
+        g_lo.cb_mon_device = R4(in_l + sd(68), dy, in_r, dy + sd(24));
+        dy += sd(24) + sd(4);
+        dy += ui_text_wrap_h(mv.note, inner, 14, FW_NORMAL, 0) + sd(2);
+        if (mv.mute_note[0])
+            dy += ui_text_wrap_h(mv.mute_note, inner, 14, FW_NORMAL, 0) + sd(2);
+        {
+            wchar_t fxline[320];
+            swprintf(fxline, 320, L"处理：%ls", mv.effect);
+            dy += ui_text_wrap_h(fxline, inner, 12, FW_NORMAL, 0) + sd(6);
+        }
         g_lo.btn_monitor = R4(in_l, dy, in_r, dy + sd(34));
         dy += sd(34) + sd(12);
         if (dy > doc_bottom) doc_bottom = dy;
@@ -379,6 +392,7 @@ int ui_hit_test(int x, int y)
     if (!IsRectEmpty(&g_lo.out_driver_alt) && PtInRect(&g_lo.out_driver_alt, p))
         return ID_DRVRECHECK;
     if (PtInRect(&g_lo.btn_monitor, p)) return ID_MONITOR;
+    if (!IsRectEmpty(&g_lo.sw_monitor) && PtInRect(&g_lo.sw_monitor, p)) return ID_MON_SW;
     if (PtInRect(&g_lo.btn_help, p)) return ID_HELP;
     if (ui_driver_can_uninstall(g_ui.drv.state) && PtInRect(&g_lo.btn_uninstall, p))
         return ID_UNINSTALL;
@@ -414,6 +428,11 @@ int ui_hit_test(int x, int y)
         RECT s = g_lo.slider;
         InflateRect(&s, 0, sd(5));
         if (PtInRect(&s, p)) return ID_SLIDER;
+    }
+    if (!IsRectEmpty(&g_lo.slider_mon)) {
+        RECT s = g_lo.slider_mon;
+        InflateRect(&s, 0, sd(5));
+        if (PtInRect(&s, p)) return ID_MON_VOL;
     }
     if (!IsRectEmpty(&g_lo.scroll_h_track)) {
         RECT s = g_lo.scroll_h_track;

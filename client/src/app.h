@@ -374,6 +374,7 @@ typedef struct { char text[LOG_LEN]; wchar_t ts[16]; int kind; } LogLine;
 typedef struct {
     HWND  hwnd;
     HWND  edit_host, edit_port, edit_media;
+    HWND  cb_mon_device;       /* 监听输出设备下拉（主栏快捷控制） */
     HWND  edit_ssid, edit_pass;
     HBRUSH br_card;
     HBRUSH br_sunken;           /* 输入框底色刷（= paper_hi，随主题重建） */
@@ -382,7 +383,7 @@ typedef struct {
     int   scroll_x, scroll_y;  /* 控制台横向 / 纵向滚动偏移（设备像素） */
     int   content_w, content_h;/* 虚拟内容尺寸（布局后得出） */
     int   hover, pressed;
-    int   drag_slider, drag_log, drag_scroll_h, drag_scroll_v;
+    int   drag_slider, drag_log, drag_scroll_h, drag_scroll_v, drag_monvol;
     int   monitor;             /* 监听期望态（镜像 monitor_snapshot.wanted） */
     int   seg_rate;            /* 0 48k 1 16k 2 8k */
     int   buf_idx;             /* 0 26ms 1 60ms 2 120ms */
@@ -423,7 +424,7 @@ enum {
     ID_CONN,
     ID_TRANS0, ID_TRANS1, ID_TRANS2, ID_TRANS3,
     ID_ADV,
-    ID_MUTE, ID_MONITOR, ID_GAINEXT,
+    ID_MUTE, ID_MONITOR, ID_MON_SW, ID_MON_VOL, ID_GAINEXT,
     ID_SLIDER,
     ID_DRVACT, ID_DRVRECHECK, ID_UNINSTALL, ID_HELP,
     ID_RATE0, ID_RATE1, ID_RATE2,

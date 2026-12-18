@@ -20,6 +20,8 @@ u.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
 u.PostMessageW.restype = w.BOOL
 u.IsWindowVisible.argtypes = [w.HWND]
 u.IsWindowVisible.restype = w.BOOL
+u.IsWindowEnabled.argtypes = [w.HWND]
+u.IsWindowEnabled.restype = w.BOOL
 u.GetWindowRect.argtypes = [w.HWND, c.POINTER(w.RECT)]
 u.GetWindowRect.restype = w.BOOL
 u.WindowFromPoint.argtypes = [w.POINT]
@@ -121,36 +123,78 @@ try:
     time.sleep(.8)
     capture_window(panel, 'gui-monitor.png')
     assert u.SendMessageW(u.GetDlgItem(panel, 702), 0x146, 0, 0) >= 1, 'default device option'
-    assert u.SendMessageW(u.GetDlgItem(panel, 703), 0x146, 0, 0) == 2, 'two processing modules'
     assert u.SendMessageW(u.GetDlgItem(panel, 706), 0x146, 0, 0) == 40, 'delay options'
-    # A reset click must hit its own control and never change the delay.
-    u.SetForegroundWindow(panel)
+    volume = u.GetDlgItem(panel, 709)
+    assert u.SendMessageW(volume, 0x401, 0, 0) == 0 and u.SendMessageW(volume, 0x402, 0, 0) == 100, \
+        'monitor volume range is 0..100'
+    vol_label = u.GetDlgItem(panel, 710)
+    label_buf = c.create_unicode_buffer(64)
+    u.GetWindowTextW(vol_label, label_buf, len(label_buf))
+    assert label_buf.value == '70%', ('default monitor volume', label_buf.value)
+    off_radio, ring_radio, aec_radio = (u.GetDlgItem(panel, cid) for cid in (703, 704, 705))
     reset = u.GetDlgItem(panel, 707)
-    r = w.RECT()
-    assert u.GetWindowRect(reset, c.byref(r))
-    point = w.POINT((r.left + r.right) // 2, (r.top + r.bottom) // 2)
-    assert u.WindowFromPoint(point) == reset, 'reset button obscured by another control'
     delay = u.GetDlgItem(panel, 706)
+    assert u.SendMessageW(off_radio, 0xF0, 0, 0) == 1, '原声 selected by default'
+    assert not u.IsWindowEnabled(delay), 'delay is only editable with AEC selected'
+    assert not u.IsWindowEnabled(reset), 'reset is disabled without an available processing module'
+    # Opening clears the clipped region so the dropped list is fully usable.
+    dev = u.GetDlgItem(panel, 702)
+    u.SendMessageW(dev, 0x14F, 1, 0)  # CB_SHOWDROPDOWN TRUE
+    time.sleep(.2)
+    assert u.SendMessageW(dev, 0x157, 0, 0) == 1, 'device dropdown did not open'
+    u.SendMessageW(dev, 0x14F, 0, 0)
+    time.sleep(.2)
+    assert u.SendMessageW(dev, 0x157, 0, 0) == 0, 'device dropdown did not close'
+    # Volume trackbar shares the monitor worker state and updates the label.
+    u.SendMessageW(volume, 0x405, 1, 35)  # TBM_SETPOS
+    u.SendMessageW(panel, 0x114, 0, volume)  # WM_HSCROLL from the trackbar
+    time.sleep(.1)
+    u.GetWindowTextW(vol_label, label_buf, len(label_buf))
+    assert label_buf.value == '35%', ('monitor volume label', label_buf.value)
+    # A processing option that is unavailable stays disabled; an available one
+    # becomes effective and only AEC enables its delay control.
+    ring_ok = bool(u.IsWindowEnabled(ring_radio))
+    aec_ok = bool(u.IsWindowEnabled(aec_radio))
+    if ring_ok:
+        u.SendMessageW(ring_radio, 0xF5, 0, 0); time.sleep(.25)
+        assert u.SendMessageW(ring_radio, 0xF0, 0, 0) == 1 \
+            and u.SendMessageW(off_radio, 0xF0, 0, 0) == 0, 'Ring Out selection failed'
+        assert u.IsWindowEnabled(reset), 'reset must work for an available module'
+        assert not u.IsWindowEnabled(delay), 'delay only belongs to AEC'
+    if aec_ok:
+        u.SendMessageW(aec_radio, 0xF5, 0, 0); time.sleep(.25)
+        assert u.SendMessageW(aec_radio, 0xF0, 0, 0) == 1, 'AEC selection failed'
+        assert u.IsWindowEnabled(delay), 'delay must be editable while AEC is selected'
+    # Closed comboboxes are clipped to their visible row: with an available module
+    # selected (reset enabled) the reset button must be the window under its centre.
+    if ring_ok or aec_ok:
+        u.SetForegroundWindow(panel)
+        r = w.RECT()
+        assert u.GetWindowRect(reset, c.byref(r))
+        point = w.POINT((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+        assert u.WindowFromPoint(point) == reset, 'reset button obscured by another control'
+    # A reset click must hit its own control and never change the delay.
     u.SendMessageW(delay, 0x14E, 16, 0)  # CB_SETCURSEL: 170 ms
     u.SendMessageW(panel, 0x111, 706 | (1 << 16), delay)  # CBN_SELCHANGE
     before = u.SendMessageW(delay, 0x147, 0, 0)  # CB_GETCURSEL
-    assert before == 16, 'AEC delay selection failed'
-    for _ in range(3):
-        u.SendMessageW(reset, 0xF5, 0, 0)
-        assert u.SendMessageW(delay, 0x147, 0, 0) == before, 'reset changed AEC delay'
-    # Native notification path, same as user selecting a combobox entry.
-    for index in [1, 0, 1, 0]:
-        combo = u.GetDlgItem(panel, 703)
-        u.SendMessageW(combo, 0x14E, index, 0)
-        u.SendMessageW(panel, 0x111, 703 | (1 << 16), combo)
-    for cid in [701, 704, 704, 701, 707, 708]:
+    assert before == 16, 'delay selection failed'
+    if ring_ok or aec_ok:
+        for _ in range(3):
+            u.SendMessageW(reset, 0xF5, 0, 0)
+            assert u.SendMessageW(delay, 0x147, 0, 0) == before, 'reset changed delay'
+    # Enable, reset and refresh controls stay callable and never crash the GUI.
+    for cid in [701, 701, 707, 708]:
         u.SendMessageW(u.GetDlgItem(panel, cid), 0xF5, 0, 0)  # BM_CLICK
+        time.sleep(.05)
     time.sleep(.5)
     assert p.poll() is None, 'GUI crashed after control changes'
     u.SendMessageW(panel, 0x10, 0, 0)
     assert not u.IsWindowVisible(panel), 'close must hide panel'
     main = u.FindWindowW('WomicLinkWnd', None)
     assert main, 'main window missing'
+    main_dev = u.GetDlgItem(main, 110)
+    assert main_dev and u.SendMessageW(main_dev, 0x146, 0, 0) >= 1, \
+        'main-column monitor device selector missing'
     # Switch theme while an edit has content and a selection. The window geometry
     # below uses the CI runner's normal 96-DPI desktop.
     field = u.GetDlgItem(main, 100)
@@ -311,7 +355,7 @@ try:
     capture_window(help_window, 'gui-help.png')
     assert u.GetWindowLongW(help_window, -16) & 0x00C00000 == 0, 'native title bar still enabled'
     u.SendMessageW(help_window, 0x10, 0, 0)
-    print('PASS monitor reset hit target, delay stability, choices, controls and frameless help')
+    print('PASS monitor switch, volume, device, module, delay/reset, clipping and frameless help')
 finally:
     main = u.FindWindowW('WomicLinkWnd', None)
     if main:

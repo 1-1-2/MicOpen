@@ -178,6 +178,30 @@ typedef struct {
     wchar_t note[160];
 } UiOutputView;
 
+/* 本机监听旁路（与虚拟麦克风输出分开）：显示派生，不保存事实。 */
+typedef enum {
+    UI_MON_OFF = 0,
+    UI_MON_OPENING,
+    UI_MON_PLAYING,
+    UI_MON_MUTED,          /* 监听输出设备已开，但本地静音截断了监听副本 */
+    UI_MON_UNAVAILABLE     /* 没有输出、设备失效或初始化失败 */
+} UiMonitorState;
+
+typedef struct {
+    UiMonitorState state;
+    int on;                         /* 用户期望开启（monitor.wanted） */
+    int active;                     /* 播放设备已就绪（monitor.active） */
+    int muted;                      /* 本地静音正在拦住监听 */
+    int warning;                    /* 需要强调（被静音或不可用） */
+    int issue;                      /* MonitorIssue，供实验室内显示 */
+    wchar_t badge[64];              /* 关 / 开 / 开 · 静音拦截 / 开 · 无输出 … */
+    wchar_t note[384];              /* 当前说明或失败原因 + 下一步 */
+    wchar_t mute_note[160];         /* 本地静音拦住监听时的单独提示 */
+    wchar_t device[360];            /* 输出设备行（不含「输出设备」标签） */
+    wchar_t volume[32];             /* 监听音量百分比 */
+    wchar_t effect[256];            /* 处理模块的选择 / 可用性 / 实际效果状态 */
+} UiMonitorView;
+
 void ui_wifi_validate(const UiWifiForm *form, UiWifiValidation *out);
 void ui_direct_validate(const UiDirectForm *form, const UiDirectAdapter *adapters,
                         int count, int selected, UiDirectValidation *out);
@@ -195,6 +219,7 @@ void ui_primary_view(const UiStateInput *in, const UiWifiValidation *wifi,
 void ui_channel_view(const UiStateInput *in, float phone_db, float signal_db,
                      float peak_db, UiChannelView *out);
 void ui_output_view(const UiStateInput *in, UiOutputView *out);
+void ui_monitor_view(const UiStateInput *in, const MonitorStatus *mon, UiMonitorView *out);
 void ui_phone_vol_text(int vol, wchar_t *out, int cap);
 
 const wchar_t *ui_method_label(int transport);

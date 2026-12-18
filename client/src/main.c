@@ -31,6 +31,10 @@
 Ui g_ui;
 static int g_dirty;
 static CliArgs g_args;
+#define MON_MAX_DEVICES 64
+static MonitorDevice g_mon_devices[MON_MAX_DEVICES];
+static int g_mon_device_count;
+static wchar_t g_mon_last_selected[MON_DEVICE_ID];
 static UiDirectAdapter g_direct_adapters[16];
 static int g_direct_count;
 
@@ -240,6 +244,48 @@ static void show_edit(HWND h, int show, RECT box)
     }
 }
 
+/* 主栏的监听输出设备是原生下拉框：跟随窗口滚动/被抽屉遮挡时隐藏或移动。 */
+static void monitor_combo_clip_closed(void)
+{
+    HWND h = g_ui.cb_mon_device;
+    RECT box = g_lo.cb_mon_device, rc;
+    HRGN rgn;
+    if (!h || IsRectEmpty(&box) || SendMessageW(h, CB_GETDROPPEDSTATE, 0, 0)) return;
+    GetClientRect(h, &rc);
+    rgn = CreateRectRgn(0, 0, rc.right, box.bottom - box.top);
+    if (rgn) SetWindowRgn(h, rgn, TRUE);
+}
+
+static void place_mon_combo(void)
+{
+    HWND h = g_ui.cb_mon_device;
+    RECT box = g_lo.cb_mon_device;
+    int show;
+    if (!h) return;
+    if (SendMessageW(h, CB_GETDROPPEDSTATE, 0, 0)) return;
+    show = rect_onscreen(box) &&
+           !(g_ui.diag_open && !IsRectEmpty(&g_lo.diag_panel) && rect_overlap(box, g_lo.diag_panel));
+    if (show) {
+        POINT origin = { box.left, box.top };
+        MONITORINFO mi;
+        int dw = sd(320);
+        ClientToScreen(g_ui.hwnd, &origin);
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(MonitorFromPoint(origin, MONITOR_DEFAULTTONEAREST), &mi)) {
+            int avail = mi.rcWork.right - origin.x - sd(8);
+            if (avail < sd(120)) avail = sd(120);
+            if (dw > avail) dw = avail;
+        }
+        if (dw < box.right - box.left) dw = box.right - box.left;
+        SendMessageW(h, CB_SETDROPPEDWIDTH, dw, 0);
+        MoveWindow(h, box.left, box.top, box.right - box.left, sd(220), TRUE);
+        monitor_combo_clip_closed();
+        if (!IsWindowVisible(h)) ShowWindow(h, SW_SHOW);
+    } else if (IsWindowVisible(h)) {
+        ShowWindow(h, SW_HIDE);
+    }
+}
+
 static void place_edits(void)
 {
     int base = !g_ui.running && g_ui.transport == TRANSPORT_MODE_WIFI;
@@ -255,6 +301,86 @@ static void place_edits(void)
               !(dg && rect_overlap(g_lo.ed_ssid, g_lo.diag_panel)), g_lo.ed_ssid);
     show_edit(g_ui.edit_pass, base_direct && rect_onscreen(g_lo.ed_pass) &&
               !(dg && rect_overlap(g_lo.ed_pass, g_lo.diag_panel)), g_lo.ed_pass);
+    place_mon_combo();
+}
+
+/* ---------------------------------------------------- 主栏监听输出设备下拉 */
+/* 只缓存当前枚举结果用于下拉显示；真正的选择与工作设备由 monitor_snapshot 报告。 */
+static void monitor_combo_build(void)
+{
+    MonitorStatus s;
+    HWND cb = g_ui.cb_mon_device;
+    int i, selected = 0;
+    if (!cb) return;
+    monitor_snapshot(&s);
+    SendMessageW(cb, CB_RESETCONTENT, 0, 0);
+    SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)L"跟随系统默认");
+    for (i = 0; i < g_mon_device_count; i++) {
+        SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)g_mon_devices[i].name);
+        if (s.selected_id[0] && !wcscmp(s.selected_id, g_mon_devices[i].id))
+            selected = i + 1;
+    }
+    if (s.selected_id[0] && !selected) {
+        SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)L"已选设备当前不可用（保留选择）");
+        selected = g_mon_device_count + 1;
+    }
+    SendMessageW(cb, CB_SETCURSEL, selected, 0);
+}
+
+static void monitor_combo_sync(void)
+{
+    MonitorStatus s;
+    HWND cb = g_ui.cb_mon_device;
+    int i, selected = 0, cur;
+    if (!cb) return;
+    monitor_snapshot(&s);
+    if (s.selected_id[0]) {
+        int found = 0;
+        for (i = 0; i < g_mon_device_count; i++)
+            if (!wcscmp(s.selected_id, g_mon_devices[i].id)) {
+                selected = i + 1;
+                found = 1;
+                break;
+            }
+        if (!found) selected = g_mon_device_count + 1; /* 追加的「不可用（保留选择）」行 */
+    }
+    cur = (int)SendMessageW(cb, CB_GETCURSEL, 0, 0);
+    if (cur != selected) SendMessageW(cb, CB_SETCURSEL, selected, 0);
+}
+
+/* 重新枚举系统播放端点；列表不变时不重建下拉，避免打断正在使用的控件。 */
+static void monitor_combo_refresh(int force)
+{
+    MonitorDevice list[MON_MAX_DEVICES];
+    MonitorStatus s;
+    HWND cb = g_ui.cb_mon_device;
+    int n, i, changed;
+    if (!cb) return;
+    if (!force && SendMessageW(cb, CB_GETDROPPEDSTATE, 0, 0)) return;
+    n = monitor_devices(list, MON_MAX_DEVICES);
+    if (n < 0) n = 0;
+    if (n > MON_MAX_DEVICES) n = MON_MAX_DEVICES;
+    changed = (n != g_mon_device_count);
+    if (!changed) {
+        for (i = 0; i < n; i++) {
+            if (wcscmp(list[i].id, g_mon_devices[i].id) ||
+                wcscmp(list[i].name, g_mon_devices[i].name)) {
+                changed = 1;
+                break;
+            }
+        }
+    }
+    if (changed) {
+        memcpy(g_mon_devices, list, (size_t)n * sizeof(MonitorDevice));
+        g_mon_device_count = n;
+    }
+    monitor_snapshot(&s);
+    if (changed || force || wcscmp(g_mon_last_selected, s.selected_id)) {
+        lstrcpynW(g_mon_last_selected, s.selected_id, MON_DEVICE_ID);
+        monitor_combo_build();
+    } else {
+        monitor_combo_sync();
+    }
 }
 
 static void focus_field(UiWifiField field)
@@ -594,6 +720,33 @@ static void slider_apply(int x)
     g_dirty = 1;
 }
 
+/* 监听音量：独立于本地增益的旁路音量，0..100，直接交给 monitor worker。 */
+static void monitor_slider_apply(int x)
+{
+    RECT s = g_lo.slider_mon;
+    int w = s.right - s.left;
+    int pct;
+    if (w <= 0) return;
+    pct = (x - s.left) * 100 / w;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    monitor_volume(pct);
+    g_ui.mon.volume = pct;
+    g_dirty = 1;
+}
+
+/* 只在显示/布局相关字段变化时重绘，不把原始 message 或丢弃计数当状态。 */
+static int monitor_status_same(const MonitorStatus *a, const MonitorStatus *b)
+{
+    return a->wanted == b->wanted && a->active == b->active && a->volume == b->volume &&
+           a->suppression == b->suppression && a->module == b->module &&
+           a->delay_ms == b->delay_ms && a->ring_available == b->ring_available &&
+           a->aec_available == b->aec_available && a->filters == b->filters &&
+           a->switching == b->switching && a->issue == b->issue &&
+           !wcscmp(a->device, b->device) && !wcscmp(a->selected_id, b->selected_id) &&
+           !wcscmp(a->selected_name, b->selected_name);
+}
+
 static int scroll_h_thumb(void)
 {
     RECT t = g_lo.scroll_h_track;
@@ -754,6 +907,24 @@ void ui_on_click(int id, int x, int y)
         break;
     case ID_HELP: ui_show_help(GetModuleHandleW(NULL), g_ui.hwnd); return;
     case ID_MONITOR: monitor_show(g_ui.hwnd); return;
+    case ID_MON_SW: {
+        int next = g_ui.monitor ? 0 : 1;
+        if (!monitor_enable(next)) {
+            ui_log_add("本机监听无法启动：监听初始化失败", 1);
+        } else {
+            ui_log_add(next ? "本机监听已开启（独立旁路，不代表虚拟麦克风输出成功）"
+                            : "本机监听已关闭", 0);
+        }
+        monitor_snapshot(&g_ui.mon);
+        g_ui.monitor = g_ui.mon.wanted;
+        monitor_combo_sync();
+        break;
+    }
+    case ID_MON_VOL:
+        g_ui.drag_monvol = 1;
+        SetCapture(g_ui.hwnd);
+        monitor_slider_apply(x);
+        break;
     case ID_DIAG:
         g_ui.diag_open = !g_ui.diag_open;
         if (g_ui.diag_open) ui_log_scroll(0);
@@ -796,6 +967,7 @@ void ui_on_release(void)
     g_ui.drag_log = 0;
     g_ui.drag_scroll_h = 0;
     g_ui.drag_scroll_v = 0;
+    g_ui.drag_monvol = 0;
     if (GetCapture() == g_ui.hwnd) ReleaseCapture();
     g_dirty = 1;
 }
@@ -903,6 +1075,15 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             SendMessageW(g_ui.edit_pass, EM_SETLIMITTEXT, 63, 0);
         }
         monitor_init();
+        monitor_snapshot(&g_ui.mon);
+        g_ui.monitor = g_ui.mon.wanted;
+        g_ui.cb_mon_device = CreateWindowExW(0, L"COMBOBOX", L"",
+            WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+            0, 0, 10, 10, hwnd, (HMENU)110, GetModuleHandleW(NULL), NULL);
+        if (g_ui.cb_mon_device) {
+            SendMessageW(g_ui.cb_mon_device, WM_SETFONT, (WPARAM)ui_font(14, FW_NORMAL, 0), TRUE);
+            monitor_combo_refresh(1);
+        }
         if (GetEnvironmentVariableW(L"MICLINK_SHOW_MONITOR", NULL, 0) > 0)
             PostMessageW(hwnd, WM_APP + 4, 0, 0);
         eng_set_logger(eng_log_cb);
@@ -919,6 +1100,28 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_PAINT: paint(hwnd); return 0;
     case WM_COMMAND: {
         int id = LOWORD(wp), code = HIWORD(wp);
+        if (id == 110 && code == CBN_DROPDOWN) {
+            SetWindowRgn(g_ui.cb_mon_device, NULL, TRUE);
+            return 0;
+        }
+        if (id == 110 && code == CBN_CLOSEUP) {
+            monitor_combo_clip_closed();
+            return 0;
+        }
+        if (id == 110 && code == CBN_SELCHANGE) {
+            int sel = (int)SendMessageW(g_ui.cb_mon_device, CB_GETCURSEL, 0, 0);
+            if (sel == 0) {
+                monitor_device_select(L"", L"");
+            } else if (sel >= 1 && sel <= g_mon_device_count) {
+                monitor_device_select(g_mon_devices[sel - 1].id, g_mon_devices[sel - 1].name);
+            } else {
+                monitor_combo_sync();          /* 不可用行：保留原选择 */
+            }
+            monitor_snapshot(&g_ui.mon);
+            g_dirty = 1;
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
         if (code == EN_CHANGE && (id == 100 || id == 101 || id == 102 ||
                                   id == 103 || id == 104)) {
             form_sync_from_controls();
@@ -937,13 +1140,19 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         EngineStats st;
         MonitorStatus mon;
         int was = g_ui.running;
+        int mon_changed;
         unsigned long sig;
         eng_snapshot(&st);
         monitor_snapshot(&mon);
-        g_ui.mon = mon;
-        if (g_ui.monitor != mon.wanted) {
+        mon_changed = !monitor_status_same(&g_ui.mon, &mon);
+        if (mon_changed) {
+            int sel_changed = wcscmp(g_ui.mon.selected_id, mon.selected_id) != 0 ||
+                              wcscmp(g_mon_last_selected, mon.selected_id) != 0;
+            g_ui.mon = mon;
             g_ui.monitor = mon.wanted;
             g_dirty = 1;
+            if (sel_changed) monitor_combo_refresh(0);
+            else monitor_combo_sync();
         }
         g_ui.st = st;
         if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
@@ -983,7 +1192,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         sig = layout_signature();
         {
             static unsigned long last_sig;
-            if (sig != last_sig) {
+            if (sig != last_sig || mon_changed) {
                 last_sig = sig;
                 ui_layout_compute();
                 place_edits();
@@ -997,6 +1206,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             g_dirty = 1;
         }
         g_ui.tick++;
+        if (g_ui.tick % 250 == 0) monitor_combo_refresh(0);
         if (g_ui.tick % 125 == 0) {
             DrvJobStatus js;
             int job_active = drvbridge_job_snapshot(&js)
@@ -1026,7 +1236,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
         }
         if (g_ui.running || was || ui_meter_state() != 0 || g_ui.drag_slider ||
-            g_ui.drag_scroll_h || g_ui.drag_scroll_v) {
+            g_ui.drag_scroll_h || g_ui.drag_scroll_v || g_ui.drag_monvol) {
             InvalidateRect(hwnd, NULL, FALSE);
         } else if (g_dirty) {
             g_dirty = 0;
@@ -1108,13 +1318,17 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             slider_apply(x);
             InvalidateRect(hwnd, NULL, FALSE);
         }
+        if (g_ui.drag_monvol) {
+            monitor_slider_apply(x);
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
         if (g_ui.drag_log) {
             ui_log_scroll_to(y);
             InvalidateRect(hwnd, NULL, FALSE);
         }
         if (g_ui.drag_scroll_h) scroll_h_to(x);
         if (g_ui.drag_scroll_v) scroll_v_to(y);
-        SetCursor(LoadCursorW(NULL, (LPCWSTR)((h == ID_SLIDER || h == ID_SCROLL_H) ? IDC_SIZEWE :
+        SetCursor(LoadCursorW(NULL, (LPCWSTR)((h == ID_SLIDER || h == ID_MON_VOL || h == ID_SCROLL_H) ? IDC_SIZEWE :
                               h == ID_SCROLL_V ? IDC_SIZENS :
                               (h != ID_NONE) ? IDC_HAND : IDC_ARROW)));
         return 0;
@@ -1137,8 +1351,12 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         InvalidateRect(hwnd, NULL, FALSE);
         return 0;
     case WM_CAPTURECHANGED:
-        g_ui.drag_log = g_ui.drag_slider = g_ui.drag_scroll_h = g_ui.drag_scroll_v = 0;
+        g_ui.drag_log = g_ui.drag_slider = g_ui.drag_scroll_h = g_ui.drag_scroll_v =
+            g_ui.drag_monvol = 0;
         return 0;
+    case WM_DEVICECHANGE:
+        monitor_combo_refresh(1);
+        return TRUE;
     case WM_CTLCOLORSTATIC:
     case WM_CTLCOLOREDIT: {
         HDC dc = (HDC)wp;
