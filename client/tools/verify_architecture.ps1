@@ -6,6 +6,8 @@
 #   2. rebuild client/build/womic.exe with the portable zig toolchain;
 #   3. compile and run tools/test_architecture.c (hardware independent, plus loopback
 #      checks for engine thread cleanup, failure restart, and stop during handshake);
+#   3b. compile and run tools/test_ui_model.c (04 main-state / Wi-Fi validation /
+#       channel reading / output-state display projection);
 #   4. run tools/test_stream_transport.py (media/slowheader/legacy/oversize/closed);
 #   5. run verify/media_port_check.py --no-wine.
 #
@@ -99,6 +101,7 @@ Write-Host "python:    $Python"
 
 $exePath = Join-Path $client 'build\womic.exe'
 $testExePath = Join-Path $client 'build\test_architecture.exe'
+$uiTestExePath = Join-Path $client 'build\test_ui_model.exe'
 
 function Invoke-Native([string]$Label, [string]$Exe, [string[]]$Arguments) {
     Write-Host ''
@@ -116,7 +119,7 @@ function Invoke-Native([string]$Label, [string]$Exe, [string[]]$Arguments) {
 $sources = @(
     'src/main.c', 'src/transport.c', 'src/engine.c', 'src/monitor_ui.c', 'src/devio.c',
     'src/opusdec.c', 'src/drvpkg.c', 'src/drvinst.c', 'src/singleinst.c', 'src/cli.c',
-    'src/theme.c', 'src/ui_draw.c', 'src/ui_switch.c', 'src/ui_layout.c',
+    'src/theme.c', 'src/ui_model.c', 'src/ui_draw.c', 'src/ui_switch.c', 'src/ui_layout.c',
     'src/ui_voicemeter.c', 'src/ui_help.c', 'src/drvbridge.c',
     'src/join.c', 'src/join_session.c'
 )
@@ -141,6 +144,12 @@ $testCompileArgs = @(
     '-lws2_32', '-lbthprops', '-lwinmm', '-lwlanapi', '-liphlpapi', '-lole32', '-loleaut32'
 )
 
+$uiTestCompileArgs = @(
+    'cc', '-Os', '-std=c99', '-Wall', '-Wno-unused-function', '-Wno-macro-redefined',
+    '-o', 'build\test_ui_model.exe',
+    'tools\test_ui_model.c', 'src\ui_model.c'
+)
+
 foreach ($need in @('build\monitor.o', 'build\app_res.o', 'deps\opus\lib\libopus.a')) {
     if (-not (Test-Path (Join-Path $client $need))) {
         Fail "prerequisite missing: $need (see docs/BUILD.md: portable Windows toolchain)" 2
@@ -152,6 +161,8 @@ try {
     Invoke-Native 'rebuild womic.exe (portable zig)' $Zig $buildArgs
     Invoke-Native 'compile test_architecture.exe' $Zig $testCompileArgs
     Invoke-Native 'run test_architecture.exe' $testExePath @()
+    Invoke-Native 'compile test_ui_model.exe' $Zig $uiTestCompileArgs
+    Invoke-Native 'run test_ui_model.exe' $uiTestExePath @()
     Invoke-Native 'window mode rejects --transport tcp (diagnostic is command-line only)' $Python @(
         '-c',
         "import subprocess,sys;p=subprocess.run([sys.argv[1],'--transport','tcp'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=20);text=p.stdout.decode('utf-8','replace');print('rc=%d'%p.returncode);print(text.strip());sys.exit(0 if p.returncode==1 and '--connect --no-gui' in text else 1)",

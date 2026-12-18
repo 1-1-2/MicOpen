@@ -107,6 +107,7 @@ APP_SRC=(
     src/singleinst.c
     src/cli.c
     src/theme.c
+    src/ui_model.c
     src/ui_draw.c
     src/ui_switch.c
     src/ui_layout.c

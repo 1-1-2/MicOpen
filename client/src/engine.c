@@ -159,12 +159,12 @@ static void upsample_int(const int16_t *in, int n, int16_t *out, int factor)
 /* 本地增益（R-31）：按 dB 算倍率 pow(10, dB/20)，-60 dB = 0.001 倍（不是 0）。
  * 旧实现存百分比并在 pos→gain 里做 `v<=1 → 0`，-38 dB 就掉成静音，
  * 而且 -60…-36 dB 整段被压进 0.1%…1.6% 的窄区间，半条轨道不可用。 */
-static void apply_gain(int16_t *p, int n)
+static void apply_gain_db(int16_t *p, int n, int gain_db10)
 {
-    double m = pow(10.0, (double)g_gain_db10 / 200.0);
+    double m = pow(10.0, (double)gain_db10 / 200.0);
     int i;
     if (n <= 0) return;
-    if (g_gain_db10 == 0) return;              /* 0.0 dB = 原样，省一次乘 */
+    if (gain_db10 == 0) return;                /* 0.0 dB = 原样，省一次乘 */
     for (i = 0; i < n; i++) {
         int v = (int)((double)p[i] * m + (m >= 0 ? 0.5 : -0.5));
         if (v > 32767) v = 32767;
@@ -204,6 +204,40 @@ static void apply_vol(int16_t *p, int n, int vol)
         if (v > 32767) v = 32767;                     /* 饱和，不回绕 */
         if (v < -32768) v = -32768;
         p[i] = (int16_t)v;
+    }
+}
+
+/* 单帧 PCM 的 04 通道后处理（公开接缝，test_architecture 用确定性 PCM 验证）：
+ *   来自手机（phone_rms）在本地增益之前测；信号电平（signal_rms）在本地增益之后、
+ *   本地静音之前测；本地静音只清零输出样本，不改写两个读数。 */
+static float pcm_rms(const int16_t *p, int n)
+{
+    double acc = 0.0;
+    int i;
+    if (!p || n <= 0) return 0.0f;
+    for (i = 0; i < n; i++) {
+        double v = (double)p[i] / 32768.0;
+        acc += v * v;
+    }
+    return (float)sqrt(acc / (double)n);
+}
+
+void eng_frame_process(int16_t *pcm, int samples, int vol, int gain_db10,
+                       int mute, EngFrameMeter *out)
+{
+    float phone = 0.0f, signal = 0.0f;
+    if (vol < 0) vol = 0;
+    if (vol > 9) vol = 9;
+    if (pcm && samples > 0) {
+        apply_vol(pcm, samples, vol);
+        phone = pcm_rms(pcm, samples);
+        apply_gain_db(pcm, samples, gain_db10);
+        signal = pcm_rms(pcm, samples);
+        if (mute) memset(pcm, 0, (size_t)samples * sizeof(int16_t));
+    }
+    if (out) {
+        out->phone_rms = phone;
+        out->signal_rms = signal;
     }
 }
 
@@ -389,7 +423,7 @@ static int do_handshake(int rate_idx, const TransportCapabilities *caps)
 static void on_udp_frame(const unsigned char *buf, int n)
 {
     float rms, db;
-    int i, samples = 0, factor;
+    int samples = 0, factor;
 
     if (n < 11 || buf[0] != 0x04 || buf[1] != 0x00) return;
     int plen = (buf[2] << 8) | buf[3];
@@ -464,7 +498,10 @@ static void on_udp_frame(const unsigned char *buf, int n)
         float act = paylen / 400.0f; if (act > 1) act = 1;
         EnterCriticalSection(&g_cs);
         g_st.level += (act - g_st.level) * 0.2f;
+        g_st.level_phone += (act - g_st.level_phone) * 0.2f;
         if (act > g_st.peak) g_st.peak = act;
+        g_st.db = (act > 1e-6f) ? 20.0f * (float)log10((double)act) : -96.0f;
+        g_st.db_phone = g_st.db;
         if (act < 0.01f) g_st.silent_frames++; else g_st.silent_frames = 0;
         LeaveCriticalSection(&g_cs);
         return;
@@ -479,30 +516,33 @@ static void on_udp_frame(const unsigned char *buf, int n)
     if (factor < 1) factor = 1;
     upsample_int(g_decbuf, samples, g_feedbuf, factor);
     samples *= factor;                       /* 正好 960（20 ms @48k） */
-    apply_vol(g_feedbuf, samples, vol);      /* 先协议 vol（含饱和钳制） */
-    apply_gain(g_feedbuf, samples);          /* 再本地增益（dB→倍率），顺序固定 */
-
-    /* D-06 静音：灌入驱动前把 PCM 零填充。电平表照常显示输入电平
-     * （上面的 rms/level 统计在静音之前就算完了），静音只截输出。 */
-    if (g_mute) memset(g_feedbuf, 0, (size_t)samples * sizeof(int16_t));
-
-    /* R-39：监听与灌驱动用**同一份**样本（静音时这里已经被零填充，
-     * 所以监听也跟着静音，符合"静音时监听也静音"） */
-    monitor_feed(g_feedbuf, samples);
-
+    /* 后处理与计量走同一个纯函数接缝（eng_frame_process）：
+     *   来自手机 = 协议推流音量之后、本地增益之前；
+     *   信号电平 = 本地增益之后、本地静音之前；
+     *   本地静音只清零送往驱动/监听的输出样本，两个读数照常更新。 */
     {
-        double acc = 0;
-        for (i = 0; i < samples; i++) { double v = g_feedbuf[i] / 32768.0; acc += v * v; }
-        rms = (float)sqrt(acc / (samples ? samples : 1));
+        EngFrameMeter meter;
+        int gain_now = (int)g_gain_db10;
+        int mute_now = g_mute ? 1 : 0;
+        eng_frame_process(g_feedbuf, samples, vol, gain_now, mute_now, &meter);
+        rms = meter.signal_rms;
         db = (rms > 1e-6f) ? 20.0f * (float)log10((double)rms) : -96.0f;
-    }
 
-    EnterCriticalSection(&g_cs);
-    g_st.level += (rms - g_st.level) * 0.35f;     /* attack 快 */
-    if (rms > g_st.peak) g_st.peak = rms;
-    g_st.db = db;
-    if (rms < 0.004f) g_st.silent_frames++; else g_st.silent_frames = 0;
-    LeaveCriticalSection(&g_cs);
+        /* R-39：监听与灌驱动用**同一份**样本（静音时这里已经被零填充，
+         * 所以监听也跟着静音，符合"静音时监听也静音"） */
+        monitor_feed(g_feedbuf, samples);
+
+        EnterCriticalSection(&g_cs);
+        g_st.level_phone += (meter.phone_rms - g_st.level_phone) * 0.35f;
+        g_st.db_phone = (meter.phone_rms > 1e-6f)
+                        ? 20.0f * (float)log10((double)meter.phone_rms) : -96.0f;
+        g_st.level += (rms - g_st.level) * 0.35f;     /* attack 快 */
+        if (rms > g_st.peak) g_st.peak = rms;
+        g_st.db = db;
+        /* 「无信号」按来自手机判定：本地增益再低也不能把手机有声说成没声。 */
+        if (meter.phone_rms < 0.004f) g_st.silent_frames++; else g_st.silent_frames = 0;
+        LeaveCriticalSection(&g_cs);
+    }
 
     if (devio_is_open()) {
         int w = devio_write(g_feedbuf, samples * 2);
@@ -1036,6 +1076,8 @@ int eng_start(const EngLaunch *launch, char *error, int cap)
     memset(&g_st, 0, sizeof(g_st));
     g_launch = *launch;                 /* 不可变启动单副本：worker 只读 */
     g_st.vol = -1;                       /* -1 = 还没收到包，UI 显示「—」 */
+    g_st.db = -96.0f;
+    g_st.db_phone = -96.0f;
     g_st.state = ST_CONNECTING;
     g_st.rate = launch->rate;
     g_st.rate_out = DEV_RATE;
@@ -1100,8 +1142,10 @@ void eng_stop(void)
     EnterCriticalSection(&g_cs);
     g_st.state = ST_IDLE;
     g_st.level = 0;
+    g_st.level_phone = 0;
     g_st.peak = 0;
     g_st.db = -96.0f;
+    g_st.db_phone = -96.0f;
     g_st.silent_frames = 0;
     LeaveCriticalSection(&g_cs);
 }

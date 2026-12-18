@@ -19,6 +19,7 @@
 #include <ws2tcpip.h>
 #include <stdio.h>
 #include <string.h>
+#include <math.h>
 #include <wchar.h>
 
 static int g_failures;
@@ -553,6 +554,79 @@ static void test_engine_thread_lifecycle(void)
     }
     if (listener != INVALID_SOCKET) closesocket(listener);
     WSACleanup();
+}
+
+/* ------------------------------- 04 通道口径：来自手机 / 信号电平 / 本地静音 */
+static void fill_pcm(int16_t *pcm, int n, int16_t value)
+{
+    int i;
+    for (i = 0; i < n; i++) pcm[i] = value;
+}
+
+static void test_frame_meter_contract(void)
+{
+    int16_t pcm[480];
+    EngFrameMeter m;
+
+    printf("\n== architecture: 04 channel frame meter contract ==\n");
+
+    /* 原样输入：来自手机与主表在 0 dB 本地增益下一致。 */
+    fill_pcm(pcm, 480, 16384);              /* 0.5 满量程 */
+    memset(&m, 0, sizeof(m));
+    eng_frame_process(pcm, 480, 5, 0, 0, &m);
+    check(fabs((double)m.phone_rms - 0.5) < 0.005,
+          "01 frame: 来自手机 is measured before local gain");
+    check(fabs((double)m.signal_rms - 0.5) < 0.005,
+          "02 frame: signal level equals 来自手机 at 0 dB gain");
+    check(pcm[0] == 16384 && pcm[479] == 16384,
+          "03 frame: 0 dB gain leaves output samples untouched");
+
+    /* 本地增益只抬高主表，不改变来自手机。+6.0 dB ≈ ×1.995。 */
+    fill_pcm(pcm, 480, 16384);
+    memset(&m, 0, sizeof(m));
+    eng_frame_process(pcm, 480, 5, 60, 0, &m);
+    check(fabs((double)m.phone_rms - 0.5) < 0.005,
+          "04 frame: +6 dB local gain does not raise 来自手机");
+    check(fabs((double)m.signal_rms - 0.5 * pow(10.0, 6.0 / 20.0)) < 0.01,
+          "05 frame: +6 dB local gain raises signal level by 6 dB");
+    check(pcm[0] > 32000 && pcm[0] < 33000,
+          "06 frame: +6 dB gain is applied to output samples");
+
+    /* 本地静音只截断输出：两个读数都保持不变，输出样本清零。 */
+    fill_pcm(pcm, 480, 16384);
+    memset(&m, 0, sizeof(m));
+    eng_frame_process(pcm, 480, 5, 60, 1, &m);
+    check(fabs((double)m.phone_rms - 0.5) < 0.005,
+          "07 mute: 来自手机 reading survives local mute");
+    check(fabs((double)m.signal_rms - 0.5 * pow(10.0, 6.0 / 20.0)) < 0.01,
+          "08 mute: signal level remains the pre-mute reading");
+    {
+        int i, all_zero = 1;
+        for (i = 0; i < 480; i++) if (pcm[i] != 0) { all_zero = 0; break; }
+        check(all_zero, "09 mute: output samples are all zero");
+    }
+    check(fabs((double)m.signal_rms - (double)m.phone_rms * pow(10.0, 6.0 / 20.0)) < 0.01,
+          "10 mute: signal and phone readings keep their gain relationship");
+
+    /* 协议推流音量 0 档 = 手机不送出声音：两个读数都归零（与本地静音不同）。 */
+    fill_pcm(pcm, 480, 16384);
+    memset(&m, 0, sizeof(m));
+    eng_frame_process(pcm, 480, 0, 60, 0, &m);
+    check(m.phone_rms < 0.0001f && m.signal_rms < 0.0001f,
+          "11 phone vol 0: phone sends nothing, so both readings are zero");
+    check(pcm[0] == 0 && pcm[479] == 0, "12 phone vol 0: output is silent");
+
+    /* 协议推流音量 4 档 = 算术右移一位（−6 dB）。 */
+    fill_pcm(pcm, 480, 16384);
+    memset(&m, 0, sizeof(m));
+    eng_frame_process(pcm, 480, 4, 0, 0, &m);
+    check(fabs((double)m.phone_rms - 0.25) < 0.005 && pcm[0] == 8192,
+          "13 phone vol 4: −6 dB is reflected in 来自手机 and output");
+
+    /* 可选输出指针为 NULL 时也不能读空指针。 */
+    fill_pcm(pcm, 480, 16384);
+    eng_frame_process(pcm, 480, 5, 0, 0, NULL);
+    check(pcm[0] == 16384, "14 frame process accepts a NULL meter output");
 }
 
 static int udp_bind_specific(const char *ip, int port)
@@ -1252,6 +1326,7 @@ int main(void)
     printf("\n== architecture: engine launch sheet ==\n");
     test_launch_sheet();
     test_engine_thread_lifecycle();
+    test_frame_meter_contract();
     test_direct_join_local_binding();
     test_join_session_lifecycle();
     test_join_session_failure_and_cancel();

@@ -189,7 +189,8 @@ try:
         if label == 'dark': assert backgrounds[1] != (255,255,255), 'dark field became white'
         u.SendMessageW(field, 0x00CF, 0, 0)
     print('PASS main address read-only/editable surface matches in both themes')
-    # Exercise the actual log panel with enough real UI events to overflow it.
+    # Exercise the 04 bottom session-bar 排查 drawer with real UI events.
+    # Geometry below is for the 96-DPI CI desktop at 1060x900.
     # No network connection or test-only messages are injected into the process.
     u.SetWindowPos.argtypes = [w.HWND, w.HWND, c.c_int, c.c_int, c.c_int, c.c_int, w.UINT]
     assert u.SetWindowPos(main, None, 0, 0, 1060, 900, 0x0016)  # NOMOVE|NOZORDER|NOACTIVATE
@@ -197,20 +198,25 @@ try:
         position = (y << 16) | x
         u.SendMessageW(main, 0x201, 1, position)
         u.SendMessageW(main, 0x202, 0, position)
-    click(700, 590)  # Expand event header; other panels remain collapsed.
-    for _ in range(30): click(333, 354)  # Idle auto-reconnect toggle creates real log entries.
+    # Switching between Wi-Fi and the not-yet-wired 无线直连 tab is a real UI
+    # action that records an event; alternating keeps every click effective.
+    for _ in range(30):
+        click(147, 216)  # 无线直连
+        click(74, 216)   # Wi-Fi
+    time.sleep(.2)
+    click(1012, 883)  # 排查 (footer session bar)
     time.sleep(.2)
     first = capture_window(main, 'gui-logs-live.png')
     main_rect = w.RECT(); assert u.GetWindowRect(main, c.byref(main_rect))
-    wheel_point = ((main_rect.top + 700) << 16) | ((main_rect.left + 700) & 0xffff)
+    wheel_point = ((main_rect.top + 544) << 16) | ((main_rect.left + 700) & 0xffff)
     u.SendMessageW(main, 0x020A, ((-120 & 0xffff) << 16), wheel_point)
     time.sleep(.2)
     scrolled = capture_window(main, 'gui-logs-scrolled.png')
     def region(bitmap, left, top, right, bottom):
         width, _, pixels = bitmap
         return b''.join(pixels[(y * width + left) * 4:(y * width + right) * 4] for y in range(top, bottom))
-    assert region(first, 405, 650, 1024, 840) != region(scrolled, 405, 650, 1024, 840), 'log wheel did not reveal older rows'
-    assert region(first, 390, 566, 1038, 614) == region(scrolled, 390, 566, 1038, 614), 'log wheel moved entire right column'
+    assert region(first, 420, 250, 1020, 840) != region(scrolled, 420, 250, 1020, 840), 'log wheel did not reveal older rows'
+    assert region(first, 404, 158, 1044, 240) == region(scrolled, 404, 158, 1044, 240), 'log wheel moved drawer header'
     # Clipboard must follow the paused snapshot, even after the live ring wraps.
     u.OpenClipboard.argtypes = [w.HWND]; u.OpenClipboard.restype = w.BOOL
     u.GetClipboardData.argtypes = [w.UINT]; u.GetClipboardData.restype = w.HANDLE
@@ -230,24 +236,29 @@ try:
             try: return c.wstring_at(pointer)
             finally: kernel.GlobalUnlock(handle)
         finally: u.CloseClipboard()
-    click(902, 630)  # Pause.
-    click(986, 630)  # Copy all visible snapshot (including rows outside viewport).
+    click(544, 218)  # 暂停更新
+    click(636, 218)  # 复制全部 (frozen snapshot, including rows outside viewport).
     frozen = clipboard()
     assert len(frozen.splitlines()) >= 30
-    for _ in range(220): click(333, 354)
-    click(986, 630)
+    for _ in range(220):
+        click(636, 218)  # each copy records a real event while the display stays paused
+    click(636, 218)
     assert clipboard() == frozen, 'paused log changed when live ring wrapped'
     capture_window(main, 'gui-logs-paused.png')
-    click(818, 630)  # Clear while paused must also clear the frozen display.
+    click(456, 218)  # 清空 while paused must also clear the frozen display.
     # The disabled empty copy button leaves the previous clipboard untouched.
-    click(986, 630)
+    click(636, 218)
     assert clipboard() == frozen, 'disabled empty copy replaced clipboard'
     capture_window(main, 'gui-logs-cleared.png')
-    click(333, 354)  # Continue recording while display is paused and empty.
-    click(902, 630)  # Resume; only post-clear events may remain.
-    click(986, 630)
+    click(1007, 178)  # Close drawer to use the method tabs again.
+    click(147, 216)   # Switch to 无线直连: records one event while paused display is empty.
+    click(1012, 883)  # Reopen 排查.
+    click(544, 218)   # 继续更新.
+    click(636, 218)   # 复制全部: only post-clear events may remain.
     resumed = clipboard()
-    assert len(resumed.splitlines()) == 1 and '自动重连' in resumed, ('clear/resume lost events or restored old logs', resumed)
+    assert len(resumed.splitlines()) == 1 and '已切换连接方式' in resumed, ('clear/resume lost events or restored old logs', resumed)
+    click(1007, 178)  # Close drawer; leave the UI back on Wi-Fi.
+    click(74, 216)
     assert p.poll() is None
     print('PASS log independent wheel scrolling, pause across ring wrap, copy snapshot, clear and continued recording')
     u.PostMessageW(main, 0x8003, 0, 0)  # WM_APP + 3

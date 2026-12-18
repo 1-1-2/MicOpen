@@ -17,6 +17,7 @@
 #include "../src/ui_draw.h"
 #include "../src/theme.h"
 #include "../src/ui_layout.h"
+#include "../src/ui_model.h"
 
 Ui g_ui;
 
@@ -30,6 +31,25 @@ const wchar_t *ui_step_label(int i) { (void)i; return L""; }
 const wchar_t *ui_lbl_uninstall(void) { return L""; }
 const wchar_t *ui_lbl_help(void) { return L""; }
 void ui_meter_draw(HDC dc, RECT r) { (void)dc; (void)r; }
+
+/* 04 主窗口的业务绘制仍在 ui_draw.c 里；探针只调到开关与主题原语。
+ * 下面这些是链接期符号占位，探针路径不会执行到，不复制任何业务逻辑。 */
+void ui_state_input(UiStateInput *o) { if (o) memset(o, 0, sizeof(*o)); }
+void ui_current_wifi_validation(UiWifiValidation *o) { if (o) memset(o, 0, sizeof(*o)); }
+void ui_relay_view(const UiStateInput *i, UiRelayView *o) { (void)i; if (o) memset(o, 0, sizeof(*o)); }
+void ui_primary_view(const UiStateInput *i, const UiWifiValidation *v, UiPrimaryView *o)
+{ (void)i; (void)v; if (o) memset(o, 0, sizeof(*o)); }
+void ui_channel_view(const UiStateInput *i, float a, float b, float c, UiChannelView *o)
+{ (void)i; (void)a; (void)b; (void)c; if (o) memset(o, 0, sizeof(*o)); }
+void ui_output_view(const UiStateInput *i, UiOutputView *o) { (void)i; if (o) memset(o, 0, sizeof(*o)); }
+const wchar_t *ui_method_label(int t) { (void)t; return L""; }
+void ui_phone_vol_text(int vol, wchar_t *out, int cap) { (void)vol; if (out && cap > 0) out[0] = 0; }
+const wchar_t *ui_driver_badge(int s) { (void)s; return L""; }
+const wchar_t *ui_driver_description(int s) { (void)s; return L""; }
+const wchar_t *ui_driver_action_label(int s) { (void)s; return L""; }
+float ui_meter_phone_db(void) { return -96.0f; }
+float ui_meter_signal_db(void) { return -96.0f; }
+float ui_meter_peak_db(void) { return -96.0f; }
 
 int main(void)
 {
@@ -65,14 +85,15 @@ int main(void)
         BitBlt(pm, 0, 0, 400, 300, mem, 0, 0, SRCCOPY);
 
         /* 沿中线找滑块：滑块是轨道上最亮的一段。
-         * 阈值取 70：关闭态滑块 = text_mute(0x6E=110) 已超过，
-         * 轨道底（sunken 0x10 / card_hi 0x26）远低于它。 */
+         * 04 夜墨色板下关闭态滑块 = ink_3 #7E897F（平均亮度约 130），
+         * 轨道底 paper-low #121713（约 18）；阈值 80 仍能避开抗锯齿边缘，
+         * 只取滑块核心像素，圆心随 pos 连续移动。 */
         {
             int lo = -1, hi = -1;
             for (x = r.left; x < r.right; x++) {
                 COLORREF c = GetPixel(pm, x, (r.top + r.bottom) / 2);
                 int lum = (GetRValue(c) + GetGValue(c) + GetBValue(c)) / 3;
-                if (lum >= 70) { if (lo < 0) lo = x; hi = x; }
+                if (lum >= 80) { if (lo < 0) lo = x; hi = x; }
             }
             if (lo >= 0) cx = (lo + hi) / 2;
         }

@@ -15,6 +15,7 @@
 #include <windows.h>
 #include <stdint.h>
 #include "transport.h"
+#include "monitor.h"
 
 /* ------------------------------------------------------------------ 版本 */
 /* 产品名统一 MicLink（D-01：截图不得出现任何参照产品名）。
@@ -30,15 +31,39 @@
 #define DRV_SOURCE_URL  "https://www.wolicheng.com/womic/"
 
 /* ------------------------------------------------------------------ 主题 */
-/* 令牌全部出自《产品设计手册》§4.1–§4.3 与《定稿规范》§0（定稿图即验收）：
- *   text-1/2/3、bg-app/card/sunken、border、accent/ok/warn/err
- *   on_accent  = accent 上的文字（深色近黑 / 浅色白）
- *   ok_12/acc_12/err_12 = 徽标底 = 语义色 12% 混合 bg-card（C-11 派生，禁止手调）
- *   pill       = pill 底 = accent 8% 混合 bg-card（D-08/D-09 派生）
- * 旧字段名保留兼容映射：text=text-1、text_dim=text-2、text_mute=text-3、
- *   stroke=border、bg=bg-app、card=bg-card、sunken=bg-sunken。
- */
+/* 04「安静助手」令牌：暖纸 / 墨线 / 柿子色 / 苔绿色，夜墨为另一张纸。
+ * 新界面代码用 04 语义字段；旧字段名保留为同值兼容映射（monitor_ui /
+ * ui_help / ui_switch 等仍在用）：bg=paper、card=paper_hi、sunken=paper_low、
+ * stroke=line、text=ink、text_dim=ink_2、text_mute=ink_3、accent=clay、
+ * ok=moss、warn=amber、err=bad。 */
 typedef struct {
+    /* 04 semantics */
+    COLORREF paper;       /* 暖纸 / 夜墨底 */
+    COLORREF paper_hi;    /* 输入框、浮层、锁定摘要底 */
+    COLORREF paper_low;   /* 轨道、按下、弱底 */
+    COLORREF ink;         /* 主文字 */
+    COLORREF ink_2;       /* 次文字 */
+    COLORREF ink_3;       /* 弱文字 / 刻度 */
+    COLORREF line;        /* 细线 */
+    COLORREF line_2;      /* 较强边线（输入框、分段条） */
+    COLORREF well;        /* 通道栏淡底 */
+    COLORREF clay;        /* 柿子色主操作 */
+    COLORREF clay_ink;    /* 暖纸上的柿子深字 */
+    COLORREF clay_bg;     /* 柿子浅底 */
+    COLORREF moss;        /* 苔绿（就绪/健康） */
+    COLORREF moss_bg;
+    COLORREF amber;       /* 琥珀提醒 */
+    COLORREF amber_bg;
+    COLORREF bad;         /* 错误 */
+    COLORREF bad_bg;
+    COLORREF focus;       /* 焦点框 */
+    COLORREF bar_bg;      /* 深色标题条 */
+    COLORREF bar_fg;
+    COLORREF bar_muted;
+    COLORREF bar_line;
+    COLORREF title_fg;
+    COLORREF title_dim;
+    /* legacy aliases */
     COLORREF bg;          /* bg-app 窗口底色 */
     COLORREF bg2;         /* 渐变次色（定稿为纯色，= bg） */
     COLORREF card;        /* bg-card 卡片 */
@@ -170,6 +195,12 @@ typedef struct {
     float    level;           /* 0..1 平滑电平 */
     float    peak;            /* 0..1 峰值保持 */
     float    db;              /* dBFS */
+    /* 04 Windows 通道主表的口径（engine.c 的 eng_frame_process 产出）：
+     *   level_phone/db_phone = 来自手机：协议推流音量之后、本地增益之前；
+     *   level/peak/db        = 信号电平：本地增益之后、本地静音之前。
+     * 本地静音只清零送往驱动/监听的输出样本，不改写这两组读数。 */
+    float    level_phone;
+    float    db_phone;
     int      kbps;            /* 瞬时码率 */
     /* 注意口径：这是 UDP 帧**到达间隔**的 EMA，是网络抖动（jitter），
      * 不是端到端延迟（编码+网络+解码+驱动缓冲都算上才是延迟）。
@@ -260,6 +291,20 @@ int eng_set_monitor(int on);
 typedef void (*LogFn)(const char *line, int kind);
 void eng_set_logger(LogFn fn);
 
+/* 单帧已解码 PCM 的后处理（公开的纯函数接缝，便于硬件无关测试）：
+ *   1) 应用协议推流音量 vol（0..9，5 = 原样）；
+ *   2) 在本地增益之前测出「来自手机」RMS → out->phone_rms；
+ *   3) 应用本地增益 gain_db10（0.1 dB，饱和钳制）；
+ *   4) 测出主表「信号电平」RMS（本地增益之后、本地静音之前）→ out->signal_rms；
+ *   5) mute != 0 时只把输出样本清零；signal_rms/phone_rms 保持不变。
+ * pcm 原地作为送往驱动/监听的样本。out 允许为 NULL。 */
+typedef struct {
+    float phone_rms;
+    float signal_rms;
+} EngFrameMeter;
+void  eng_frame_process(int16_t *pcm, int samples, int vol, int gain_db10,
+                        int mute, EngFrameMeter *out);
+
 /* 单实例回调：第二个实例的命令行被转发过来 */
 typedef void (*SingleInstCb)(const wchar_t *cmdline);
 typedef void (*SingleInstActivate)(void);
@@ -317,7 +362,6 @@ void cli_set_defaults(CliArgs *a);
 /* ------------------------------------------------------------- 界面 */
 #define LOG_LINES 200
 #define LOG_LEN   640
-#define HIST_BARS 48          /* 最近 10 秒电平历史柱数（约 208ms/柱，D-08） */
 
 typedef struct { char text[LOG_LEN]; wchar_t ts[16]; int kind; } LogLine;
 
@@ -325,42 +369,34 @@ typedef struct {
     HWND  hwnd;
     HWND  edit_host, edit_port, edit_media;
     HBRUSH br_card;
-    HBRUSH br_sunken;           /* 输入框底色刷（= bg-sunken，随主题重建） */
+    HBRUSH br_sunken;           /* 输入框底色刷（= paper_hi，随主题重建） */
     UINT  dpi;
-    int   w, h;                /* 客户区逻辑尺寸 */
-    int   scroll;              /* 纵向滚动偏移 */
-    int   content_h;           /* 内容总高（布局后得出） */
+    int   w, h;                /* 客户区设备像素尺寸 */
+    int   scroll_x, scroll_y;  /* 控制台横向 / 纵向滚动偏移（设备像素） */
+    int   content_w, content_h;/* 虚拟内容尺寸（布局后得出） */
     int   hover, pressed;
-    int   drag_slider;
-    int   drag_log;
-    int   monitor;             /* R-39 监听开关（与静音同形态） */
-    int   autorec;             /* R-27 自动重连开关（默认关） */
-    int   rc_count;            /* 本次断线后已重试次数（成功后归零） */
-    int   rc_armed;            /* 1 = 上次会话非用户主动断开，可以自动重连 */
-    DWORD rc_next;             /* 下一次重试的时刻（GetTickCount） */
-    int   hover_fade;          /* D-10：hover 描边过渡 0..1000（T1 120ms） */
-    int   hover_fade_id;       /* 正在过渡的命中 id */
+    int   drag_slider, drag_log, drag_scroll_h, drag_scroll_v;
+    int   monitor;             /* 监听期望态（镜像 monitor_snapshot.wanted） */
     int   seg_rate;            /* 0 48k 1 16k 2 8k */
     int   buf_idx;             /* 0 26ms 1 60ms 2 120ms */
     int   gain_db10;           /* 本地增益，0.1 dB（低限 -600；上限随 gain_ext 切换） */
-    int   gain_ext;            /* R-47 扩展增益范围：1 = 上限 +14 dB（501%，炸麦档） */
+    int   gain_ext;            /* 扩展增益范围：1 = 上限 +14 dB（501%） */
     int   dark;
     int   running;
     int   transport;           /* 0 Wi-Fi (LAN/hotspot) /1 Wi-Fi Direct /2 RFCOMM /3 USB ADB */
-    int   mute;                /* 静音开关（D-06，eng_set_mute 真实生效） */
-    int   exp_audio, exp_stats, exp_log;      /* 折叠面板展开标志（D-11 默认收起） */
-    float hist[HIST_BARS];     /* 最近 10 秒电平历史（0=旧 … hist_count-1=新） */
-    int   hist_count;
-    DWORD hist_last;           /* 上次历史采样时刻 */
-    DWORD disc_at;             /* 断开时刻（>10s 清空历史，D-08） */
-    int   stat_half;           /* 500ms 节拍计数（D-14） */
-    int   conn_count;          /* 会话建立次数（重连次数 = conn_count-1，D-12） */
-    int   kbps_peak, jit_peak; /* 码率/抖动峰值（D-12 当前/峰值小字） */
-    float lost_peak;           /* 丢包峰值（%） */
+    int   mute;                /* 本地静音（eng_set_mute 真实生效） */
+    int   advanced_open;       /* Wi-Fi「更多连接设置」展开 */
+    int   error;               /* 1 = 最近一次连接失败，尚未被修改/重试清除 */
+    int   diag_open;           /* 底部「排查」抽屉打开 */
+    wchar_t form_host[256];    /* Wi-Fi 表单值（EDIT 控件的同源快照） */
+    wchar_t form_port[32];
+    wchar_t form_media[32];
+    int   stat_half;           /* 500ms 节拍计数 */
     LogLine logs[LOG_LINES];
     int   log_head, log_count;
     EngineStats st;            /* 每帧快照（电平/环形/横条用） */
     EngineStats st_disp;       /* 500ms 快照（状态栏与面板摘要用，D-14） */
+    MonitorStatus mon;         /* 监听期望/实际状态镜像 */
     DrvStatus drv;
     int   tick;
 } Ui;
@@ -371,18 +407,17 @@ extern Ui g_ui;
 enum {
     ID_NONE = 0,
     ID_MIN, ID_MAX, ID_CLOSE,
-    ID_THEME_LIGHT, ID_THEME_DARK,
+    ID_THEME,
     ID_CONN,
     ID_TRANS0, ID_TRANS1, ID_TRANS2, ID_TRANS3,
-    ID_MUTE,
-    ID_MONITOR, ID_AUTOREC, ID_GAINEXT,
+    ID_ADV,
+    ID_MUTE, ID_MONITOR, ID_GAINEXT,
     ID_SLIDER,
-    ID_INSTALL, ID_OPENSET, ID_UNINSTALL, ID_HELP,
-    ID_EXP_AUDIO, ID_EXP_STATS, ID_EXP_LOG,
+    ID_DRVACT, ID_UNINSTALL, ID_HELP,
     ID_RATE0, ID_RATE1, ID_RATE2,
     ID_BUF0, ID_BUF1, ID_BUF2,
-    ID_COPYLOG,
-    ID_CLEARLOG, ID_PAUSELOG, ID_LOG_SCROLL,
+    ID_DIAG, ID_DIAG_CLOSE, ID_COPYLOG, ID_CLEARLOG, ID_PAUSELOG, ID_LOG_SCROLL,
+    ID_SCROLL_H, ID_SCROLL_V,
     ID_MAX_
 };
 
