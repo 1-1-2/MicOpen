@@ -108,6 +108,8 @@ class MainActivity : ComponentActivity() {
                 vm.pollStats(it)
                 // 音量 / 发送静音一改即推给服务，不等 500ms 轮询；onStop 清空。
                 vm.immediateVolumeSink = { value -> service?.updateVolume(value) }
+                // 运行中切换调试音立即送达，避免等待轮询期间仍按旧来源采集。
+                vm.immediateDebugToneSink = { value -> service?.updateDebugTone(value) }
                 it.setStatusListener(statusListener)
             }
         }
@@ -240,6 +242,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         vm.immediateVolumeSink = null
+        vm.immediateDebugToneSink = null
         service?.setStatusListener(null)
         if (bound) {
             try {

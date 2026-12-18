@@ -2,6 +2,7 @@ package com.miclink.open
 
 import androidx.annotation.StringRes
 import com.miclink.open.R
+import java.util.Locale
 
 /**
  * AudioSourceIds -- 音源模式 id。
@@ -131,6 +132,26 @@ data class AudioDeviceOption(
     val label: String,
     val type: Int
 )
+
+/**
+ * 现有三种系统效果（不新增算法/效果）。
+ *
+ * 取值由服务侧 `SystemAudioEffects` 真实读取到的启用状态回报；
+ * 只选择过、系统没确认时不能算已生效。
+ */
+enum class CaptureEffect {
+    NOISE_SUPPRESSOR,
+    ECHO_CANCELER,
+    GAIN_CONTROL
+}
+
+/** 采样率 -> 「48 kHz」样式：整千显示整数，否则保留一位小数（如 44100 → 44.1 kHz）。 */
+fun formatSampleRateKhz(rateHz: Int): String =
+    if (rateHz % 1000 == 0) {
+        "${rateHz / 1000} kHz"
+    } else {
+        String.format(Locale.US, "%.1f kHz", rateHz / 1000.0)
+    }
 
 /**
  * 输入设备类型 -> 中文名。

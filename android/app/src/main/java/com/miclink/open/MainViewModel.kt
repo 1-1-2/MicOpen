@@ -1,18 +1,28 @@
 package com.miclink.open
 
+import android.os.Handler
+import android.os.Looper
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewModelScope
 import com.miclink.open.theme.AppPalette
 import com.miclink.open.theme.ThemeMode
 import com.miclink.open.theme.ThemeState
 import com.miclink.open.ui.navigation.HomeFocus
 import com.miclink.open.ui.navigation.HomeTab
 import com.miclink.open.ui.navigation.backTargetFrom
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
+
+/** 采集设置调整瞬态的计时接缝：应用在主线程 1.5 秒后回调；纯 JVM 测试可手动推进。 */
+fun interface CaptureAdjustScheduler {
+    fun schedule(delayMs: Long, onElapsed: () -> Unit)
+}
+
+private object MainThreadCaptureAdjustScheduler : CaptureAdjustScheduler {
+    override fun schedule(delayMs: Long, onElapsed: () -> Unit) {
+        Handler(Looper.getMainLooper()).postDelayed(onElapsed, delayMs)
+    }
+}
 
 /**
  * 主界面状态：配置 + 服务状态 + 会话统计。
@@ -43,6 +53,10 @@ data class MainUiState(
     val muted: Boolean = false,
     // 采集选项（音源 / 麦克风 / 系统效果）：与端口不同，录音中也可改，即时生效
     val capture: CaptureSettings = CaptureSettings(),
+    /** 最近一次选择输入设备时知道的展示名（拔出后仍能说清用户选的是哪一个）。 */
+    val selectedMicDeviceLabel: String? = null,
+    /** 本次会话服务真实确认已启用的系统效果（不是用户选择）。 */
+    val confirmedEffects: Set<CaptureEffect> = emptySet(),
     // 当前实际生效的输入设备（AudioRecord.getRoutedDevice；未录音为 null）
     val routedDeviceLabel: String? = null,
     // 服务状态
@@ -168,7 +182,9 @@ fun MainUiState.transmitInput(nowElapsedMs: Long): TransmitInput = TransmitInput
  * 通过 [onServiceState] / [onLevel] / [pollStats] 把状态推进来。
  * 用 Compose [mutableStateOf] 而非 StateFlow：单屏应用无需引入协程依赖。
  */
-class MainViewModel : ViewModel() {
+class MainViewModel(
+    private val adjustScheduler: CaptureAdjustScheduler = MainThreadCaptureAdjustScheduler
+) : ViewModel() {
     private var pendingDirectPeer: String? = null
     private var pendingDirectRefresh = false
     private var pendingDirectReread = false
@@ -278,11 +294,17 @@ class MainViewModel : ViewModel() {
     /** 有待推送给运行中服务的协议音量（主页点轨 / 静音开关变更后置位）。 */
     private var volumePushPending = false
 
+    /** 调试音在运行中改变（服务需要重建或释放采集链路，改变音频来源）。 */
+    private var debugTonePushPending = false
+
     /**
      * Activity 在服务绑定期间注入的即时控制通道：音量 / 发送静音一改就推给服务，
      * 不等 500ms 轮询；Activity 在 onStop 清空，不长期持有服务引用。
      */
     var immediateVolumeSink: ((Int) -> Unit)? = null
+
+    /** Activity 注入的即时调试音通道：运行中切换调试音不等 500ms 轮询。 */
+    var immediateDebugToneSink: ((Boolean) -> Unit)? = null
 
     /** 通知栏「停止」冷启动时先于服务绑定到达：拿到真实服务状态后再弹同一个确认框。 */
     private var stopConfirmAfterBind = false
@@ -309,6 +331,8 @@ class MainViewModel : ViewModel() {
             volume = config.volume,
             debugTone = config.debugTone,
             capture = config.capture,
+            selectedMicDeviceLabel = null,
+            confirmedEffects = emptySet(),
             selection = selection,
             rememberedMode = selection?.mode
         )
@@ -399,9 +423,19 @@ class MainViewModel : ViewModel() {
     fun effectiveVolume(): Int = AudioScale.effectiveVolume(uiState.volume, uiState.muted)
 
     fun onDebugToneChanged(value: Boolean) {
-        // 采集会话中调试音不能切换（服务启动时已固定输入来源）；准备态才可改。
-        if (uiState.isRunning) return
+        if (value == uiState.debugTone) return
+        // 调整中 / 停止中不叠加新的修改；准备态、等待中与推流中都可改（推流中会真实重建）。
+        if (uiState.adjustingCapture || uiState.stopping) return
+        val liveStreaming = uiState.state == MicCaptureService.STATE_STREAMING && !uiState.stopping
         uiState = uiState.copy(debugTone = value)
+        debugTonePushPending = uiState.isRunning
+        if (debugTonePushPending) {
+            immediateDebugToneSink?.let {
+                it(value)
+                debugTonePushPending = false
+            }
+        }
+        if (liveStreaming) beginCaptureAdjustment()
     }
 
     // ------------------------------------------------------------------
@@ -414,8 +448,25 @@ class MainViewModel : ViewModel() {
     }
 
     /** 输入设备变更（[CaptureSettings.MIC_DEVICE_AUTO] = 跟随系统）。 */
-    fun onMicDeviceChanged(id: Int) {
-        updateCapture(uiState.capture.copy(micDeviceId = id))
+    fun onMicDeviceChanged(id: Int, label: String? = null) {
+        val next = uiState.capture.copy(micDeviceId = id)
+        if (next == uiState.capture) {
+            if (id != CaptureSettings.MIC_DEVICE_AUTO && label != null &&
+                !uiState.adjustingCapture && !uiState.stopping
+            ) {
+                uiState = uiState.copy(selectedMicDeviceLabel = label)
+            }
+            return
+        }
+        if (uiState.adjustingCapture || uiState.stopping) return
+        val nextLabel = when {
+            id == CaptureSettings.MIC_DEVICE_AUTO -> null
+            label != null -> label
+            uiState.capture.micDeviceId == id -> uiState.selectedMicDeviceLabel
+            else -> null
+        }
+        updateCapture(next)
+        uiState = uiState.copy(selectedMicDeviceLabel = nextLabel)
     }
 
     /** 系统降噪（NoiseSuppressor）开关。 */
@@ -441,13 +492,16 @@ class MainViewModel : ViewModel() {
         if (capture == uiState.capture) {
             return
         }
+        // 正在调整或正在停止：不叠加新的采集变更，避免无限延长/打断收尾。
+        if (uiState.adjustingCapture || uiState.stopping) return
         val liveStreaming = uiState.state == MicCaptureService.STATE_STREAMING && !uiState.stopping
         uiState = uiState.copy(capture = capture)
         configStore?.saveCaptureSettings(capture)
         capturePushPending = true
         // 运行中改采集类设置：服务会重建 AudioRecord；真实进入约 1.5 秒
-        //「正在调整采集…」，期间表归零、不再写「正在发送」（提醒文案与抽屉在后续票）。
-        if (liveStreaming) beginCaptureAdjustment()
+        //「正在调整采集…」，期间表归零、不再写「正在发送」（提醒与抽屉见 CaptureSheet）。
+        // 调试音不打开 AudioRecord，改这些选择不会打断任何声音，也不假装正在调整。
+        if (liveStreaming && !uiState.debugTone) beginCaptureAdjustment()
     }
 
     /** 采集设置调整瞬态：约 1.5 秒后自动回到调整前的发送状态。 */
@@ -456,12 +510,12 @@ class MainViewModel : ViewModel() {
         val token = captureAdjustToken
         uiState = uiState.copy(
             adjustingCapture = true,
+            confirmedEffects = emptySet(),
             routedDeviceLabel = null,
             rmsDb = LevelMeter.SILENCE_DB,
             peakDb = LevelMeter.SILENCE_DB
         )
-        viewModelScope.launch {
-            delay(CAPTURE_ADJUST_MS)
+        adjustScheduler.schedule(CAPTURE_ADJUST_MS) {
             if (token == captureAdjustToken && uiState.adjustingCapture) {
                 uiState = uiState.copy(adjustingCapture = false)
             }
@@ -473,10 +527,15 @@ class MainViewModel : ViewModel() {
      * 服务未绑定/未启动时跳过：选项已落盘，下次 START 经 Intent 带入。
      */
     fun pushCaptureSettings(service: MicCaptureService?) {
-        if (!capturePushPending) return
         val svc = service ?: return
-        svc.updateCaptureSettings(uiState.capture)
-        capturePushPending = false
+        if (capturePushPending) {
+            svc.updateCaptureSettings(uiState.capture)
+            capturePushPending = false
+        }
+        if (debugTonePushPending) {
+            svc.updateDebugTone(uiState.debugTone)
+            debugTonePushPending = false
+        }
     }
 
     /**
@@ -567,6 +626,7 @@ class MainViewModel : ViewModel() {
             stopping = false,
             revalidating = false,
             adjustingCapture = false,
+            confirmedEffects = emptySet(),
             stopConfirmPending = false,
             serviceError = null,
             muted = false,
@@ -591,6 +651,7 @@ class MainViewModel : ViewModel() {
                 else -> uiState.message
             }
         )
+        debugTonePushPending = false
     }
 
     /**
@@ -607,6 +668,7 @@ class MainViewModel : ViewModel() {
             stopping = false,
             revalidating = false,
             adjustingCapture = false,
+            confirmedEffects = emptySet(),
             serviceError = null,
             error = null,
             stopConfirmPending = false,
@@ -628,6 +690,7 @@ class MainViewModel : ViewModel() {
             bytes = 0L,
             failures = 0
         )
+        debugTonePushPending = false
     }
 
     /** 前台服务启动调用抛错：撤回乐观的启动中状态，不留下假会话。 */
@@ -640,10 +703,12 @@ class MainViewModel : ViewModel() {
             stopping = false,
             revalidating = false,
             adjustingCapture = false,
+            confirmedEffects = emptySet(),
             rmsDb = LevelMeter.SILENCE_DB,
             peakDb = LevelMeter.SILENCE_DB,
             sessionStartElapsedMs = 0L
         )
+        debugTonePushPending = false
     }
 
     /**
@@ -720,6 +785,7 @@ class MainViewModel : ViewModel() {
             bytes = svc.bytesSent(),
             failures = svc.sendFailures(),
             routedDeviceLabel = svc.routedDeviceLabel(),
+            confirmedEffects = svc.confirmedEffects(),
             // 采样率是 PC 客户端握手时协商的（R-18：采集设置页只读行显示真实值）
             negotiatedSampleRate = svc.negotiatedSampleRateHz(),
             // R-38a：对账回执状态与真实丢包（服务侧旁路通道算出来的）
@@ -769,6 +835,7 @@ class MainViewModel : ViewModel() {
             stopping = true,
             revalidating = false,
             adjustingCapture = false,
+            confirmedEffects = emptySet(),
             rmsDb = LevelMeter.SILENCE_DB,
             peakDb = LevelMeter.SILENCE_DB
         )
@@ -792,6 +859,7 @@ class MainViewModel : ViewModel() {
             stopping = false,
             revalidating = false,
             adjustingCapture = false,
+            confirmedEffects = emptySet(),
             stopConfirmPending = false,
             serviceError = null,
             error = null,
@@ -812,6 +880,7 @@ class MainViewModel : ViewModel() {
             bytes = 0L,
             failures = 0
         )
+        debugTonePushPending = false
     }
 
     /** 服务回报的状态落地（只从已通过代次校验的回调调用）。 */
@@ -847,6 +916,7 @@ class MainViewModel : ViewModel() {
             stopping = uiState.stopping,
             stopConfirmPending = if (Transmit.isLiveState(state)) uiState.stopConfirmPending else false,
             adjustingCapture = if (streaming) uiState.adjustingCapture else false,
+            confirmedEffects = if (streaming) uiState.confirmedEffects else emptySet(),
             rmsDb = if (streaming) uiState.rmsDb else LevelMeter.SILENCE_DB,
             peakDb = if (streaming) uiState.peakDb else LevelMeter.SILENCE_DB,
             sessionStartElapsedMs = if (streaming) uiState.sessionStartElapsedMs else 0L,
@@ -891,6 +961,7 @@ class MainViewModel : ViewModel() {
             stopping = false,
             revalidating = false,
             adjustingCapture = false,
+            confirmedEffects = emptySet(),
             stopConfirmPending = false,
             serviceError = null,
             muted = false,
@@ -911,6 +982,7 @@ class MainViewModel : ViewModel() {
             failures = 0,
             message = "已停止采集"
         )
+        debugTonePushPending = false
     }
 
     /** 没有可用服务时清掉会话遥测 / 电平残留（不动已由权威快照决定的状态）。 */

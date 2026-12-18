@@ -192,7 +192,7 @@ fun SourcePage(
                         label = device.label,
                         icon = deviceIcon(device.type),
                         selected = state.capture.micDeviceId == device.id,
-                        onClick = { vm.onMicDeviceChanged(device.id) },
+                        onClick = { vm.onMicDeviceChanged(device.id, device.label) },
                         enabled = usable
                     )
                 }

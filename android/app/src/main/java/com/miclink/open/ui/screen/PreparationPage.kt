@@ -28,6 +28,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Bluetooth
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Lock
@@ -86,6 +87,7 @@ fun PreparationPage(
     onStartClicked: () -> Unit,
     onReauthorizePermissions: () -> Unit,
     onRefreshEnvironment: () -> Unit,
+    onOpenCaptureSettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -205,7 +207,7 @@ fun PreparationPage(
             )
             Column {
                 screen.summary.forEach { row ->
-                    SummaryRow(row)
+                    SummaryRow(row = row, onClick = onOpenCaptureSettings)
                     HorizontalDivider(color = tokens.border)
                 }
             }
@@ -505,11 +507,12 @@ private fun PermissionNoticeCard(
 }
 
 @Composable
-private fun SummaryRow(row: PreparationSummaryRow) {
+private fun SummaryRow(row: PreparationSummaryRow, onClick: () -> Unit) {
     val tokens = LocalMicLinkTokens.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .clickable(role = Role.Button, onClick = onClick)
             .padding(vertical = 9.dp),
         verticalAlignment = Alignment.Top
     ) {
@@ -546,6 +549,12 @@ private fun SummaryRow(row: PreparationSummaryRow) {
                 )
             }
         }
+        Icon(
+            imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+            contentDescription = null,
+            tint = tokens.text3,
+            modifier = Modifier.padding(top = 3.dp)
+        )
     }
 }
 

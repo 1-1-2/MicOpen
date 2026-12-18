@@ -180,7 +180,7 @@ object Transmit {
         }
         val wifi = wifiHandoff(input, phase)
         val direct = directHandoff(input, phase)
-        val timerText = if (
+        val elapsedText = if (
             (phase == TransmitPhase.SENDING || phase == TransmitPhase.ADJUSTING) &&
             input.sessionStartElapsedMs > 0L
         ) {
@@ -188,6 +188,7 @@ object Transmit {
         } else {
             null
         }
+        val timerText = elapsedText?.let { if (debugTone) "调试音 · $it" else it }
 
         return TransmitScreen(
             phase = phase,
@@ -210,7 +211,7 @@ object Transmit {
             primaryLabel = primaryLabel(phase),
             primaryEnabled = primaryEnabled(phase),
             primaryStops = phase != TransmitPhase.ERROR && phase != TransmitPhase.CHECKING,
-            dockNote = dockNote(phase, mode, debugTone),
+            dockNote = dockNote(phase, mode, debugTone, elapsedText),
             errorFact = errorFact,
             showReturnToPrepare = phase == TransmitPhase.ERROR,
             wifiAddress = wifi?.first,
@@ -537,16 +538,26 @@ object Transmit {
     private fun primaryEnabled(phase: TransmitPhase): Boolean =
         phase != TransmitPhase.STOPPING && phase != TransmitPhase.CHECKING
 
-    private fun dockNote(phase: TransmitPhase, mode: ConnectionMode?, debugTone: Boolean): String? {
+    private fun dockNote(
+        phase: TransmitPhase,
+        mode: ConnectionMode?,
+        debugTone: Boolean,
+        elapsedText: String?
+    ): String? {
         val method = buildString {
             append(mode?.title ?: "当前方式")
             if (debugTone) append(" · 调试音")
         }
+        val debugNote = if (debugTone) " · 不打开麦克风、不经过系统效果" else ""
         return when (phase) {
             TransmitPhase.STOPPING -> "正在结束采集和等待。"
             TransmitPhase.ERROR -> "处理后重新开始；也可以回到准备。"
             TransmitPhase.CHECKING -> "正在核对采集服务，请稍候。"
-            else -> "本次会话 · $method"
+            else -> if (elapsedText != null) {
+                "已运行 $elapsedText · $method$debugNote"
+            } else {
+                "本次会话 · $method$debugNote"
+            }
         }
     }
 

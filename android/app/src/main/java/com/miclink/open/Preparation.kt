@@ -410,12 +410,12 @@ object Preparation {
             PreparationSummaryRow(
                 key = "声音来自",
                 value = "$source · $device",
-                detail = "可在「音源」与「高级」页调整"
+                detail = "点这里打开「采集设置」调整"
             ),
             PreparationSummaryRow(
                 key = "系统处理",
                 value = if (effects.isEmpty()) "全部关闭" else effects.joinToString(" · "),
-                detail = "效果是否生效取决于系统"
+                detail = "效果是否生效取决于系统 · 点这里调整"
             )
         )
     }

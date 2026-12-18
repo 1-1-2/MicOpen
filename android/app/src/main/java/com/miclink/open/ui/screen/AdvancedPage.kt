@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import com.miclink.open.AudioDeviceManager
 import com.miclink.open.MainViewModel
 import com.miclink.open.R
+import com.miclink.open.formatSampleRateKhz
 import com.miclink.open.theme.ThemeMode
 import com.miclink.open.ui.component.CardDivider
 import com.miclink.open.ui.component.HintText
@@ -43,7 +44,6 @@ import com.miclink.open.ui.component.ReadOnlyValueRow
 import com.miclink.open.ui.component.SectionCard
 import com.miclink.open.ui.navigation.HomeFocus
 import com.miclink.open.ui.theme.WomicTheme
-import java.util.Locale
 
 /**
  * AdvancedPage -- 三段导航的「高级」页（R-12）。
@@ -183,7 +183,7 @@ fun AdvancedPage(
                 value = if (state.negotiatedSampleRate > 0) {
                     stringResource(
                         R.string.capture_sample_rate_negotiated,
-                        formatRateKHz(state.negotiatedSampleRate)
+                        formatSampleRateKhz(state.negotiatedSampleRate)
                     )
                 } else {
                     stringResource(R.string.capture_sample_rate_value)
@@ -251,14 +251,6 @@ private fun EffectSwitchRow(
         )
     }
 }
-
-/** 采样率 -> 「48 kHz」样式：整千显示整数，否则保留一位小数（如 44100 → 44.1 kHz）。 */
-internal fun formatRateKHz(rateHz: Int): String =
-    if (rateHz % 1000 == 0) {
-        "${rateHz / 1000} kHz"
-    } else {
-        String.format(Locale.US, "%.1f kHz", rateHz / 1000.0)
-    }
 
 @Preview(showBackground = true)
 @Composable

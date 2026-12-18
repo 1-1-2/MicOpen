@@ -74,8 +74,8 @@ import kotlin.math.roundToInt
  * 04「安静助手」发射态：接力句 + 四站进度 + 两条同尺电平 + 推流音量 / 发送静音 + 唯一主操作。
  *
  * 所有文字、读数、禁用与「轮到谁」都来自 [Transmit.screen] 的展示派生；本文件只绘制。
- * Wi-Fi 地址交接与无线直连组名 / 口令交接卡在这里呈现；采集设置抽屉、辅助抽屉与
- * 排查日志由后续纵向票接入，本屏不预埋假入口。
+ * Wi-Fi 地址交接与无线直连组名 / 口令交接卡在这里呈现；采集设置抽屉已接入，
+ * 辅助抽屉与排查日志由后续纵向票接入，本屏不预埋假入口。
  */
 @Composable
 fun TransmitPage(
@@ -84,6 +84,7 @@ fun TransmitPage(
     scrollState: ScrollState,
     onStartClicked: () -> Unit,
     onStopRequested: () -> Unit,
+    onOpenCaptureSettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val tokens = LocalMicLinkTokens.current
@@ -113,6 +114,10 @@ fun TransmitPage(
                     label = "回到准备，不重新开始",
                     onClick = { vm.returnToPreparation() }
                 )
+                QuietButton(
+                    label = "采集设置",
+                    onClick = onOpenCaptureSettings
+                )
             } else {
                 RelayNextRow(screen)
                 if (screen.showMainBody) {
@@ -138,6 +143,11 @@ fun TransmitPage(
                         mute = screen.mute,
                         onVolumeChanged = { vm.onVolumeChanged(it) },
                         onMuteChanged = { vm.onMuteChanged(it) }
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    QuietButton(
+                        label = "采集设置",
+                        onClick = onOpenCaptureSettings
                     )
                 }
             }

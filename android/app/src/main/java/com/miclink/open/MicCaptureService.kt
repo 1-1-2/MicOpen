@@ -545,6 +545,12 @@ class MicCaptureService : Service() {
     }
 
     /**
+     * 本次录音会话里系统真实确认生效的效果（未推流 / 调试音 / 重建期间为空）。
+     * UI 只把这里返回的效果写成「已确认生效」，不把用户选择当成生效。
+     */
+    fun confirmedEffects(): Set<CaptureEffect> = audioEffects?.confirmedEffects() ?: emptySet()
+
+    /**
      * 更新协议音量档位（UI 在主线程调用，见 [MainViewModel.pushVolume]）。
      *
      * 主页十档点轨运行中可调（D-18）：采集线程每包封包时读取 [volume]，
@@ -570,7 +576,6 @@ class MicCaptureService : Service() {
             return
         }
         captureSettings = sanitized
-        captureSettingsChanged.set(true)
         AppLog.i(
             TAG,
             "采集选项已更新：audioSource=${sanitized.audioSource}，" +
@@ -578,8 +583,27 @@ class MicCaptureService : Service() {
                 "ns=${sanitized.noiseSuppressor} aec=${sanitized.echoCanceler} " +
                 "agc=${sanitized.gainControl}"
         )
-        if (isStreaming) {
+        if (isStreaming && !debugTone) {
+            // 只有真的在推流时才需要采集线程重建 AudioRecord（与“正在调整采集”对应）。
+            captureSettingsChanged.set(true)
             postMessage(getString(R.string.capture_msg_settings_applied))
+        }
+    }
+
+    /**
+     * 运行中切换调试音（04 采集设置即时生效）。
+     *
+     * 调试音不打开 AudioRecord：切到调试音时采集线程会释放录音/效果对象并改写正弦；
+     * 切回麦克风时会按当前音源/设备/效果重新打开 AudioRecord；若没有麦克风权限或
+     * 设备不可用，失败会走真实错误上报，不假装成功。
+     */
+    fun updateDebugTone(value: Boolean) {
+        if (debugTone == value) return
+        debugTone = value
+        AppLog.i(TAG, "调试音已${if (value) "开启" else "关闭"}")
+        if (isStreaming) {
+            captureSettingsChanged.set(true)
+            postMessage(if (value) "已改用调试音：不打开麦克风、不经过系统效果" else "已改用麦克风采集")
         }
     }
 
@@ -1233,7 +1257,12 @@ class MicCaptureService : Service() {
             // 重建 AudioRecord（调试音模式没有 AudioRecord，无需处理）
             val deviceChanged = hardwareChanged.getAndSet(false)
             val settingsChanged = captureSettingsChanged.getAndSet(false)
-            if ((deviceChanged || settingsChanged) && !debugTone) {
+            if ((deviceChanged || settingsChanged) && debugTone) {
+                // 调试音不持有 AudioRecord：释放既有录音/效果对象，下一轮由合成器提供声音。
+                releaseRecorder()
+                continue
+            }
+            if (deviceChanged || settingsChanged) {
                 AppLog.i(
                     TAG,
                     if (deviceChanged) {

@@ -1,6 +1,7 @@
 package com.miclink.open
 
 import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AudioEffect
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import com.miclink.open.AppLog as Log
@@ -95,12 +96,35 @@ class SystemAudioEffects {
         }
     }
 
+    /**
+     * 本次会话被系统真实确认启用的效果。
+     *
+     * 必须同时满足：已创建并绑定到本录音会话、回读 enabled 为真、且仍由本应用控制
+     * （hasControl）。只“选择了”或创建失败都不算生效；读不到时保守地按未确认处理。
+     */
+    fun confirmedEffects(): Set<CaptureEffect> = buildSet {
+        if (isConfirmed(noiseSuppressor)) add(CaptureEffect.NOISE_SUPPRESSOR)
+        if (isConfirmed(echoCanceler)) add(CaptureEffect.ECHO_CANCELER)
+        if (isConfirmed(gainControl)) add(CaptureEffect.GAIN_CONTROL)
+    }
+
+    private fun isConfirmed(effect: AudioEffect?): Boolean {
+        if (effect == null) return false
+        return try {
+            effect.enabled && effect.hasControl()
+        } catch (t: Throwable) {
+            Log.w(TAG, "读取效果确认状态异常：${t.message}")
+            false
+        }
+    }
+
     /** 实际生效的效果描述（如 "NS+AGC"；全部失败时空串）。 */
     fun describe(): String {
+        val confirmed = confirmedEffects()
         val parts = mutableListOf<String>()
-        if (noiseSuppressor?.enabled == true) parts.add("NS")
-        if (echoCanceler?.enabled == true) parts.add("AEC")
-        if (gainControl?.enabled == true) parts.add("AGC")
+        if (CaptureEffect.NOISE_SUPPRESSOR in confirmed) parts.add("NS")
+        if (CaptureEffect.ECHO_CANCELER in confirmed) parts.add("AEC")
+        if (CaptureEffect.GAIN_CONTROL in confirmed) parts.add("AGC")
         return parts.joinToString("+")
     }
 

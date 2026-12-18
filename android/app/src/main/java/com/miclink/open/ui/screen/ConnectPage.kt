@@ -8,6 +8,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.tooling.preview.Preview
 import com.miclink.open.MainViewModel
@@ -37,6 +38,7 @@ fun ConnectPage(
     modifier: Modifier = Modifier
 ) {
     val state = vm.uiState
+    var showCaptureSettings by rememberSaveable { mutableStateOf(false) }
     // 推流中计时用：250ms 刷新只影响顶部小计时；电平原生 20Hz 回调已驱动重组。
     val nowElapsedMs = rememberStreamingClock(
         active = state.state == MicCaptureService.STATE_STREAMING,
@@ -51,18 +53,26 @@ fun ConnectPage(
             onStartClicked = onStartClicked,
             onReauthorizePermissions = onReauthorizePermissions,
             onRefreshEnvironment = onRefreshEnvironment,
+            onOpenCaptureSettings = { showCaptureSettings = true },
             modifier = modifier
         )
-        return
+    } else {
+        TransmitPage(
+            vm = vm,
+            screen = screen,
+            scrollState = scrollState,
+            onStartClicked = onStartClicked,
+            onStopRequested = { vm.requestStopConfirmation() },
+            onOpenCaptureSettings = { showCaptureSettings = true },
+            modifier = modifier
+        )
     }
-    TransmitPage(
-        vm = vm,
-        screen = screen,
-        scrollState = scrollState,
-        onStartClicked = onStartClicked,
-        onStopRequested = { vm.requestStopConfirmation() },
-        modifier = modifier
-    )
+    if (showCaptureSettings) {
+        CaptureSettingsDrawer(
+            vm = vm,
+            onDismiss = { showCaptureSettings = false }
+        )
+    }
 }
 
 @Composable
