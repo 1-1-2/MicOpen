@@ -251,19 +251,26 @@ static int recv_exact(unsigned char *b, int n, int timeout_ms)
     while (got < n) {
         fd_set rf;
         struct timeval tv;
-        int remain = timeout_ms - (int)(GetTickCount() - t0), ready, r;
+        int remain = timeout_ms - (int)(GetTickCount() - t0), slice, ready, r;
+        /* Windows 的 shutdown() 不会唤醒正在 select() 的线程。切小 select 的
+         * 等待片，定期看会话是否已被 eng_stop 取消；否则停止会一直等到握手超时。 */
+        if (!g_run) {
+            snprintf(g_receive_detail, sizeof(g_receive_detail), "会话已停止");
+            return 0;
+        }
         if (remain <= 0) {
             snprintf(g_receive_detail, sizeof(g_receive_detail), "接收超时（%d/%d B）", got, n);
             return 0;
         }
+        slice = remain > 100 ? 100 : remain;
         FD_ZERO(&rf); FD_SET(g_tcp, &rf);
-        tv.tv_sec = remain / 1000; tv.tv_usec = (remain % 1000) * 1000;
+        tv.tv_sec = slice / 1000; tv.tv_usec = (slice % 1000) * 1000;
         ready = select(0, &rf, NULL, NULL, &tv);
-        if (ready <= 0) {
-            if (!ready) snprintf(g_receive_detail, sizeof(g_receive_detail), "接收超时（%d/%d B）", got, n);
-            else snprintf(g_receive_detail, sizeof(g_receive_detail), "等待接收失败 WSA=%d", WSAGetLastError());
+        if (ready < 0) {
+            snprintf(g_receive_detail, sizeof(g_receive_detail), "等待接收失败 WSA=%d", WSAGetLastError());
             return 0;
         }
+        if (!ready) continue;
         r = recv(g_tcp, (char *)b + got, n - got, 0);
         if (r <= 0) {
             if (!r) snprintf(g_receive_detail, sizeof(g_receive_detail), "对端已关闭连接（%d/%d B）", got, n);

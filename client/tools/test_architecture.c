@@ -3,9 +3,11 @@
  * 覆盖：
  *   1. 连接层 模式 → 会话能力 的对应关系（含预留的本地绑定地址默认值）；
  *   2. 音频引擎启动单的校验（不启动任何真实会话/设备/网络）。
+ *   3. 引擎会话生命周期：回环地址上的连续连接失败、线程收尾后再次启动，
+ *      以及显式停止等待握手的会话后回到空闲并可再次启动。
  *
  * 只链接 transport.c 与 engine.c（引擎的硬件/监听/解码依赖用本文件的桩替代），
- * 不触碰真实无线网卡、手机、驱动或网络配置。
+ * 不触碰真实无线网卡、手机、驱动或网络配置；生命周期测试只连接本机回环。
  */
 #include "../src/app.h"
 #include "../src/transport.h"
@@ -30,7 +32,7 @@ static void check(int ok, const char *what)
 }
 
 /* ------------------------------------------------- engine.c 的外部依赖桩 */
-/* 这两个测试都不启动真实引擎会话，桩只负责让 engine.c 可以链接。 */
+/* 这些桩不打开虚拟麦克风、解码器或监听；生命周期测试只启动连接本机回环的引擎。 */
 int devio_open(void) { return 0; }
 void devio_close(void) {}
 int devio_is_open(void) { return 0; }
@@ -289,12 +291,196 @@ static void test_launch_sheet(void)
     }
 }
 
+/* ------------------------------------- 引擎会话：线程收尾与失败后再次启动 */
+static int wait_for_engine_state(EngState want, DWORD timeout_ms)
+{
+    DWORD started = GetTickCount();
+    for (;;) {
+        EngineStats st;
+        eng_snapshot(&st);
+        if (st.state == want) return 1;
+        if ((DWORD)(GetTickCount() - started) >= timeout_ms) return 0;
+        Sleep(10);
+    }
+}
+
+static int closed_loopback_tcp_port(void)
+{
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    SOCKADDR_IN addr;
+    int len = sizeof(addr), port = 0;
+    if (s == INVALID_SOCKET) return 0;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(s, (SOCKADDR *)&addr, sizeof(addr)) == 0
+        && getsockname(s, (SOCKADDR *)&addr, &len) == 0)
+        port = ntohs(addr.sin_port);
+    closesocket(s);
+    return port;
+}
+
+static int free_udp_port(void)
+{
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    SOCKADDR_IN addr;
+    int len = sizeof(addr), port = 0;
+    if (s == INVALID_SOCKET) return 0;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(s, (SOCKADDR *)&addr, sizeof(addr)) == 0
+        && getsockname(s, (SOCKADDR *)&addr, &len) == 0)
+        port = ntohs(addr.sin_port);
+    closesocket(s);
+    return port;
+}
+
+/* 证明 worker 退出后媒体 socket 已释放：尝试以独占方式重新绑定同一个端口。 */
+static int can_bind_udp_port(int port)
+{
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    SOCKADDR_IN addr;
+    BOOL exclusive = TRUE;
+    int ok = 0;
+    if (s == INVALID_SOCKET) return 0;
+    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&exclusive, sizeof(exclusive));
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons((u_short)port);
+    if (bind(s, (SOCKADDR *)&addr, sizeof(addr)) == 0) ok = 1;
+    closesocket(s);
+    return ok;
+}
+
+static SOCKET listen_loopback(int *port_out)
+{
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    SOCKADDR_IN addr;
+    int len = sizeof(addr);
+    if (s == INVALID_SOCKET) return INVALID_SOCKET;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(s, (SOCKADDR *)&addr, sizeof(addr)) || listen(s, 1)
+        || getsockname(s, (SOCKADDR *)&addr, &len)) {
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
+    *port_out = ntohs(addr.sin_port);
+    return s;
+}
+
+static void test_engine_thread_lifecycle(void)
+{
+    WSADATA wsa;
+    SOCKET listener;
+    EngLaunch bad, live;
+    EngineStats st;
+    char error[256];
+    int port, media_port, listen_port = 0;
+    int i, wsa_ready;
+
+    printf("\n== architecture: engine thread lifecycle (loopback only) ==\n");
+    wsa_ready = WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+    check(wsa_ready, "WSAStartup for the loopback engine lifecycle test");
+    if (!wsa_ready) return;
+
+    port = closed_loopback_tcp_port();
+    media_port = free_udp_port();
+    check(port > 0 && media_port > 0, "find a closed loopback port and a free UDP port");
+    if (port <= 0 || media_port <= 0) {
+        WSACleanup();
+        return;
+    }
+    error[0] = 0;
+    check(eng_launch_init(&bad, TRANSPORT_MODE_WIFI, "127.0.0.1", port, media_port,
+                          48000, 60, 0, DEV_FEED_IOCTL, error, sizeof(error)),
+          "build a launch that will fail at TCP connect");
+
+    /* 连续失败：每一轮都必须等到 worker 自己收尾，下一轮 eng_start 才能接上。
+     * 固定同一个 UDP 媒体端口，顺便验证失败路径没把 socket 留在进程里。 */
+    for (i = 0; i < 3; i++) {
+        char label[192];
+        int reached, started;
+        error[0] = 0;
+        started = eng_start(&bad, error, sizeof(error));
+        snprintf(label, sizeof(label),
+                 "start a loopback session that fails at connect (round %d)", i + 1);
+        check(started, label);
+        if (!started) break;
+        snprintf(label, sizeof(label),
+                 "connection-refused session reaches ST_ERROR (round %d)", i + 1);
+        reached = wait_for_engine_state(ST_ERROR, 4000);
+        check(reached, label);
+        if (!reached) {
+            eng_stop();
+            break;
+        }
+        eng_snapshot(&st);
+        snprintf(label, sizeof(label),
+                 "failed session preserves its reason after worker cleanup (round %d)", i + 1);
+        check(st.state == ST_ERROR && st.last_error[0] != 0
+              && strstr(st.last_error, "连接失败") != NULL, label);
+        snprintf(label, sizeof(label),
+                 "failed session releases its UDP media port (round %d)", i + 1);
+        check(can_bind_udp_port(media_port), label);
+        Sleep(25);
+        {
+            EngineStats again;
+            eng_snapshot(&again);
+            snprintf(label, sizeof(label),
+                     "failed session's terminal state stays readable (round %d)", i + 1);
+            check(again.state == ST_ERROR && strcmp(again.last_error, st.last_error) == 0,
+                  label);
+        }
+    }
+
+    /* 活着的 worker：让它在本机 TCP 握手上等 6 秒，先验证重复启动被拒，
+     * 再显式停止。eng_stop 不应等握手超时，返回后状态已是空闲，可立即再启动。 */
+    listener = listen_loopback(&listen_port);
+    check(listener != INVALID_SOCKET, "open a loopback listener for the handshake wait");
+    if (listener != INVALID_SOCKET) {
+        DWORD stop_at, elapsed;
+        error[0] = 0;
+        check(eng_launch_init(&live, TRANSPORT_MODE_WIFI, "127.0.0.1", listen_port, 0,
+                              48000, 60, 0, DEV_FEED_IOCTL, error, sizeof(error)),
+              "build a launch that reaches the TCP handshake");
+        error[0] = 0;
+        check(eng_start(&live, error, sizeof(error)),
+              "start a loopback session that waits in handshake");
+        check(wait_for_engine_state(ST_HANDSHAKE, 4000), "worker reaches the handshake state");
+        error[0] = 0;
+        check(!eng_start(&live, error, sizeof(error)) && strstr(error, "会话正在运行") != NULL,
+              "a second eng_start is rejected while the worker is alive");
+        stop_at = GetTickCount();
+        eng_stop();
+        elapsed = GetTickCount() - stop_at;
+        printf("INFO eng_stop while waiting in handshake returned after %lu ms\n",
+               (unsigned long)elapsed);
+        check(elapsed < 5000, "eng_stop ends a handshake wait without the 6 second timeout");
+        eng_snapshot(&st);
+        check(st.state == ST_IDLE, "explicit stop leaves ST_IDLE after worker cleanup");
+        closesocket(listener);
+        listener = INVALID_SOCKET;
+        error[0] = 0;
+        check(eng_start(&bad, error, sizeof(error)),
+              "eng_start succeeds again after an explicit stop");
+        check(wait_for_engine_state(ST_ERROR, 4000),
+              "the post-stop session reaches its terminal error");
+    }
+    if (listener != INVALID_SOCKET) closesocket(listener);
+    WSACleanup();
+}
+
 int main(void)
 {
     printf("== architecture: transport capability handoff ==\n");
     test_transport_mapping();
     printf("\n== architecture: engine launch sheet ==\n");
     test_launch_sheet();
+    test_engine_thread_lifecycle();
     printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

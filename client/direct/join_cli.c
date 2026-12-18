@@ -68,6 +68,43 @@ static int save_state(const MicJoinIface *nic, const char *ssid,
     return 0;
 }
 
+static int read_state_text(FILE *f, const char *prefix, char *value, size_t cap)
+{
+    char line[512];
+    char *start;
+    size_t prefix_len = strlen(prefix);
+    size_t len;
+
+    if (!fgets(line, sizeof(line), f))
+        return -1;
+    if (strncmp(line, prefix, prefix_len) != 0)
+        return -1;
+    start = line + prefix_len;
+    len = strlen(start);
+    while (len > 0 && (start[len - 1] == '\n' || start[len - 1] == '\r'))
+        start[--len] = '\0';
+    if (len >= cap)
+        return -1;
+    memcpy(value, start, len + 1);
+    return 0;
+}
+
+static int read_state_uint(FILE *f, const char *prefix, unsigned *out)
+{
+    char value[64], extra;
+    if (read_state_text(f, prefix, value, sizeof(value)) != 0)
+        return -1;
+    return sscanf(value, "%u %c", out, &extra) == 1 ? 0 : -1;
+}
+
+static int read_state_int(FILE *f, const char *prefix, int *out)
+{
+    char value[64], extra;
+    if (read_state_text(f, prefix, value, sizeof(value)) != 0)
+        return -1;
+    return sscanf(value, "%d %c", out, &extra) == 1 ? 0 : -1;
+}
+
 static int do_rollback(const char *path)
 {
     FILE *f = fopen(path, "r");
@@ -81,11 +118,14 @@ static int do_rollback(const char *path)
 
     if (!f)
         return cli_error("state-read", -1);
-    if (fscanf(f, "IFACE=%255[^\n]\nSSID=%63[^\n]\nMEDIA_PORT=%u\nSUBNET=%63[^\n]\n"
-                  "PROFILE_ADDED=%d\nFIREWALL_ADDED=%d\nMETRIC_CHANGED=%d\n"
-                  "ORIGINAL_METRIC=%u\n",
-               ifname, ssid, &port, subnet, &profile, &firewall,
-               &metric_changed, &orig_metric) != 8) {
+    if (read_state_text(f, "IFACE=", ifname, sizeof(ifname)) != 0 ||
+        read_state_text(f, "SSID=", ssid, sizeof(ssid)) != 0 ||
+        read_state_uint(f, "MEDIA_PORT=", &port) != 0 ||
+        read_state_text(f, "SUBNET=", subnet, sizeof(subnet)) != 0 ||
+        read_state_int(f, "PROFILE_ADDED=", &profile) != 0 ||
+        read_state_int(f, "FIREWALL_ADDED=", &firewall) != 0 ||
+        read_state_int(f, "METRIC_CHANGED=", &metric_changed) != 0 ||
+        read_state_uint(f, "ORIGINAL_METRIC=", &orig_metric) != 0) {
         fclose(f);
         return cli_error("state-parse", -1);
     }
@@ -121,6 +161,7 @@ int main(int argc, char **argv)
     const char *ifname = NULL, *ssid = NULL, *pass = NULL;
     const char *subnet = NULL, *state = JOIN_CLI_STATE_FILE;
     int non_broadcast = 0, override = 0, media_port = 0;
+    int rollback = 0;
     int i, n, idx = -1, pick, rc;
     MicJoinIface list[JOIN_CLI_MAX_IFACES];
     MicJoinChanges c;
@@ -136,7 +177,7 @@ int main(int argc, char **argv)
         if (strcmp(argv[i], "--list") == 0) {
             return do_list();
         } else if (strcmp(argv[i], "--rollback") == 0) {
-            return do_rollback(state);
+            rollback = 1;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             usage();
             return 0;
@@ -162,6 +203,8 @@ int main(int argc, char **argv)
         }
     }
 
+    if (rollback)
+        return do_rollback(state);
     if (!ifname || !ssid || !pass)
         return cli_error("missing --if/--ssid/--pass", 1);
     if (media_port < 0 || media_port > 65535)

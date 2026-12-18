@@ -4,7 +4,8 @@
 # Steps (any failure exits non-zero):
 #   1. locate the repository/workspace from this script's own path;
 #   2. rebuild client/build/womic.exe with the portable zig toolchain;
-#   3. compile and run tools/test_architecture.c (hardware independent);
+#   3. compile and run tools/test_architecture.c (hardware independent, plus loopback
+#      checks for engine thread cleanup, failure restart, and stop during handshake);
 #   4. run tools/test_stream_transport.py (media/slowheader/legacy/oversize/closed);
 #   5. run verify/media_port_check.py --no-wine.
 #
