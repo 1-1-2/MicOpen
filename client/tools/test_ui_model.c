@@ -51,6 +51,43 @@ static void validate(UiWifiForm f, UiWifiValidation *v)
     ui_wifi_validate(&f, v);
 }
 
+static UiDirectForm valid_direct_form(void)
+{
+    UiDirectForm f;
+    memset(&f, 0, sizeof(f));
+    wcscpy(f.ssid, L"DIRECT-4X-bbbb");
+    wcscpy(f.passphrase, L"cVN2YHmq");
+    return f;
+}
+
+/* 5 adapters modeled from the 04 prototype / ticket 03:
+ * 0 = selectable wireless, band unknown
+ * 1 = selectable wireless, known 2.4 GHz only
+ * 2 = wireless carrying internet (default route)
+ * 3 = wireless carrying a non-best default route
+ * 4 = wired Ethernet */
+static int fill_direct_adapters(UiDirectAdapter *a)
+{
+    memset(a, 0, sizeof(*a) * 5);
+    wcscpy(a[0].name, L"Intel Wi-Fi 6 AX201");
+    a[0].wireless = 1; a[0].band = UI_DIRECT_BAND_UNKNOWN;
+    wcscpy(a[1].name, L"TP-Link Archer T3U");
+    a[1].wireless = 1; a[1].band = UI_DIRECT_BAND_24_ONLY;
+    wcscpy(a[2].name, L"WLAN 2");
+    a[2].wireless = 1; a[2].carries_default_route = 1; a[2].internet = 1;
+    wcscpy(a[3].name, L"WLAN 3");
+    a[3].wireless = 1; a[3].carries_default_route = 1;
+    wcscpy(a[4].name, L"Realtek PCIe GbE");
+    a[4].wireless = 0;
+    return 5;
+}
+
+static void validate_direct(UiDirectForm f, const UiDirectAdapter *a, int count,
+                            int selected, UiDirectValidation *v)
+{
+    ui_direct_validate(&f, a, count, selected, v);
+}
+
 /* ---------------------------------------------------------------- 主状态 / 接力 */
 static void test_main_states(void)
 {
@@ -166,72 +203,73 @@ static void test_primary(void)
     UiPrimaryView p;
     validate(f, &v);
 
-    ui_primary_view(&in, &v, &p);
+    ui_primary_view(&in, &v, NULL, &p);
     check(p.action == UI_ACT_CONNECT && wcscmp(p.label, L"连接手机") == 0,
           "idle valid: primary is 连接手机");
     check(p.enabled && !p.blocked && p.guard[0] == 0 && p.focus_field == UI_FIELD_NONE,
           "idle valid + driver ready: enabled, no guard");
 
     in.driver_state = DRV_NOT_INSTALLED;
-    ui_primary_view(&in, &v, &p);
+    ui_primary_view(&in, &v, NULL, &p);
     check(!p.enabled && p.blocked && has(p.guard, L"安装") && has(p.guard, L"驱动"),
           "driver missing: connect blocked with reason beside button");
     check(p.action == UI_ACT_CONNECT && wcscmp(p.label, L"连接手机") == 0,
           "driver missing: idle action remains 连接手机 (disabled)");
 
     in.driver_state = DRV_NEED_REBOOT;
-    ui_primary_view(&in, &v, &p);
+    ui_primary_view(&in, &v, NULL, &p);
     check(!p.enabled && p.blocked && has(p.guard, L"重启") && !has(p.guard, L"安装"),
           "driver reboot: guard asks restart/re-check, not install");
 
     in = base_input();
     in.running = 1;
     in.engine_state = ST_CONNECTING;
-    ui_primary_view(&in, &v, &p);
+    ui_primary_view(&in, &v, NULL, &p);
     check(p.action == UI_ACT_CANCEL && wcscmp(p.label, L"取消连接") == 0 && p.enabled,
           "connecting: primary is 取消连接 and clickable");
     check(has(p.helper, L"正在连接"), "connecting: helper explains locked inputs");
 
     in.engine_state = ST_STREAMING;
     in.frames = 4;
-    ui_primary_view(&in, &v, &p);
+    ui_primary_view(&in, &v, NULL, &p);
     check(p.action == UI_ACT_DISCONNECT && wcscmp(p.label, L"断开连接") == 0 && p.enabled,
           "receiving: primary is 断开连接");
     check(has(p.helper, L"断开"), "receiving: helper explains inputs lock until disconnect");
 
     in.mute = 1;
-    ui_primary_view(&in, &v, &p);
+    ui_primary_view(&in, &v, NULL, &p);
     check(p.action == UI_ACT_DISCONNECT && wcscmp(p.label, L"断开连接") == 0,
           "muted: primary is still 断开连接");
 
     in = base_input();
     in.engine_state = ST_ERROR;
     in.has_error = 1;
-    ui_primary_view(&in, &v, &p);
+    ui_primary_view(&in, &v, NULL, &p);
     check(p.action == UI_ACT_RETRY && wcscmp(p.label, L"重新连接") == 0 && p.enabled && !p.blocked,
           "error + valid + ready: primary is enabled 重新连接");
 
     in.driver_state = DRV_NOT_INSTALLED;
-    ui_primary_view(&in, &v, &p);
+    ui_primary_view(&in, &v, NULL, &p);
     check(!p.enabled && p.blocked && has(p.guard, L"驱动"),
           "error + driver missing: retry is blocked by driver guard");
 
-    /* 未接入的方式不能伪造可连接。 */
+    /* 未接入的方式不能伪造可连接；无线直连在缺少表单时会明确说明还缺什么。 */
     in = base_input();
     in.transport = TRANSPORT_MODE_DIRECT;
-    ui_primary_view(&in, &v, &p);
-    check(wcscmp(p.label, L"加入手机直连组") == 0 && !p.enabled && p.blocked,
-          "direct placeholder: 加入手机直连组 shown but blocked");
-    check(has(p.guard, L"后续"), "direct placeholder: guard says it arrives in a later ticket");
+    ui_primary_view(&in, &v, NULL, &p);
+    check(wcscmp(p.label, L"加入手机无线直连组") == 0 && !p.enabled && p.blocked,
+          "direct without form data: 加入手机无线直连组 is shown but blocked");
+    check(has(p.guard, L"组名") && has(p.guard, L"网卡"),
+          "direct without form data: guard says what is still needed");
 
     in = base_input();
     in.transport = TRANSPORT_MODE_BLUETOOTH;
-    ui_primary_view(&in, &v, &p);
+    ui_primary_view(&in, &v, NULL, &p);
     check(!p.enabled && p.blocked && has(p.guard, L"后续"),
           "bluetooth placeholder: blocked with honest reason");
     in = base_input();
     in.transport = TRANSPORT_MODE_USB;
-    ui_primary_view(&in, &v, &p);
+    ui_primary_view(&in, &v, NULL, &p);
     check(!p.enabled && p.blocked && has(p.guard, L"后续"),
           "usb placeholder: blocked with honest reason");
 
@@ -253,6 +291,362 @@ static void test_primary(void)
           && has(ui_driver_description(DRV_NEED_REBOOT), L"重启")
           && has(ui_driver_description(DRV_READY), L"已就绪"),
           "driver descriptions explain each basic driver state honestly");
+}
+
+/* ---------------------------------------------------------------- 无线直连：表单校验 */
+static void test_direct_validation(void)
+{
+    UiDirectAdapter a[5];
+    UiDirectForm f;
+    UiDirectValidation v;
+    int n = fill_direct_adapters(a);
+    int i;
+
+    f = valid_direct_form();
+    validate_direct(f, a, n, 0, &v);
+    check(v.ok && v.first_bad == UI_DIRECT_FIELD_NONE && v.selected == 0,
+          "direct valid form: ok and selected adapter 0");
+    check(strcmp(v.ssid_utf8, "DIRECT-4X-bbbb") == 0
+          && strcmp(v.passphrase_utf8, "cVN2YHmq") == 0,
+          "direct valid form: UTF-8 SSID and passphrase handed to the join kernel");
+    check(v.ssid_error[0] == 0 && v.pass_error[0] == 0 && v.adapter_error[0] == 0,
+          "direct valid form: no inline errors");
+
+    f = valid_direct_form();
+    validate_direct(f, a, n, 1, &v);
+    check(v.ok && v.selected == 1, "direct valid form accepts the 2.4-only adapter (with a warning)");
+
+    /* 组名校验：空、仅空白、32 字节边界、中文按 UTF-8 字节计。 */
+    f = valid_direct_form();
+    f.ssid[0] = 0;
+    validate_direct(f, a, n, 0, &v);
+    check(!v.ok && v.ssid_error[0] != 0 && v.first_bad == UI_DIRECT_FIELD_SSID,
+          "direct empty group name: inline SSID error and first_bad=SSID");
+    f.ssid[0] = L' '; f.ssid[1] = L'\t'; f.ssid[2] = 0;
+    validate_direct(f, a, n, 0, &v);
+    check(!v.ok && v.first_bad == UI_DIRECT_FIELD_SSID, "direct whitespace-only group name is rejected");
+    f = valid_direct_form();
+    for (i = 0; i < 32; i++) f.ssid[i] = L'A';
+    f.ssid[32] = 0;
+    validate_direct(f, a, n, 0, &v);
+    check(v.ok && strlen(v.ssid_utf8) == 32, "direct 32-byte group name accepted");
+    f.ssid[32] = L'B'; f.ssid[33] = 0;
+    validate_direct(f, a, n, 0, &v);
+    check(!v.ok && v.first_bad == UI_DIRECT_FIELD_SSID, "direct 33-byte group name rejected");
+    f = valid_direct_form();
+    wcscpy(f.ssid, L"手机无线直连组测试组"); /* 10 chars = 30 UTF-8 bytes */
+    validate_direct(f, a, n, 0, &v);
+    check(v.ok && strlen(v.ssid_utf8) == 30, "direct 10-char Chinese group name (30 bytes) accepted");
+    wcscpy(f.ssid, L"手机无线直连组测试组名"); /* 11 chars = 33 UTF-8 bytes */
+    validate_direct(f, a, n, 0, &v);
+    check(!v.ok && v.first_bad == UI_DIRECT_FIELD_SSID,
+          "direct 11-char Chinese group name (33 bytes) rejected");
+    f = valid_direct_form();
+    wcscpy(f.ssid, L"  DIRECT-4X-bbbb  ");
+    validate_direct(f, a, n, 0, &v);
+    check(v.ok && strcmp(v.ssid_utf8, "DIRECT-4X-bbbb") == 0, "direct group name is trimmed");
+
+    /* 口令校验：8–63 个可打印 ASCII，不修剪。 */
+    f = valid_direct_form();
+    f.passphrase[0] = 0;
+    validate_direct(f, a, n, 0, &v);
+    check(!v.ok && v.pass_error[0] != 0 && v.first_bad == UI_DIRECT_FIELD_PASS,
+          "direct empty passphrase: inline error and first_bad=PASS");
+    f = valid_direct_form();
+    wcscpy(f.passphrase, L"1234567");
+    validate_direct(f, a, n, 0, &v);
+    check(!v.ok && v.first_bad == UI_DIRECT_FIELD_PASS, "direct 7-character passphrase rejected");
+    wcscpy(f.passphrase, L"12345678");
+    validate_direct(f, a, n, 0, &v);
+    check(v.ok && strcmp(v.passphrase_utf8, "12345678") == 0,
+          "direct 8-character passphrase accepted");
+    for (i = 0; i < 63; i++) f.passphrase[i] = L'x';
+    f.passphrase[63] = 0;
+    validate_direct(f, a, n, 0, &v);
+    check(v.ok && strlen(v.passphrase_utf8) == 63, "direct 63-character passphrase accepted");
+    f.passphrase[63] = L'y'; f.passphrase[64] = 0;
+    validate_direct(f, a, n, 0, &v);
+    check(!v.ok && v.first_bad == UI_DIRECT_FIELD_PASS, "direct 64-character passphrase rejected");
+    f = valid_direct_form();
+    wcscpy(f.passphrase, L"口令口令口令口令");
+    validate_direct(f, a, n, 0, &v);
+    check(!v.ok && v.first_bad == UI_DIRECT_FIELD_PASS,
+          "direct non-ASCII passphrase rejected before touching WLAN");
+    f = valid_direct_form();
+    wcscpy(f.passphrase, L" pass1234 ");
+    validate_direct(f, a, n, 0, &v);
+    check(v.ok && strcmp(v.passphrase_utf8, " pass1234 ") == 0,
+          "direct passphrase keeps meaningful spaces verbatim");
+
+    /* 网卡：非无线、承载默认路由/上网、未选择都被拒并有原因。 */
+    f = valid_direct_form();
+    validate_direct(f, a, n, 2, &v);
+    check(!v.ok && v.first_bad == UI_DIRECT_FIELD_ADAPTER
+          && (has(v.adapter_error, L"上网") || has(v.adapter_error, L"默认路由")),
+          "direct internet-carrying wireless NIC rejected with reason");
+    validate_direct(f, a, n, 3, &v);
+    check(!v.ok && v.first_bad == UI_DIRECT_FIELD_ADAPTER && has(v.adapter_error, L"默认路由"),
+          "direct any-default-route wireless NIC rejected with reason");
+    validate_direct(f, a, n, 4, &v);
+    check(!v.ok && v.first_bad == UI_DIRECT_FIELD_ADAPTER && has(v.adapter_error, L"无线"),
+          "direct non-wireless NIC rejected with reason");
+    validate_direct(f, a, n, -1, &v);
+    check(!v.ok && v.first_bad == UI_DIRECT_FIELD_ADAPTER && v.adapter_error[0] != 0,
+          "direct no selected adapter rejected with reason");
+    validate_direct(f, a, 0, 0, &v);
+    check(!v.ok && v.first_bad == UI_DIRECT_FIELD_ADAPTER, "direct empty adapter list rejected");
+
+    /* 多个错误同时存在：按组名 → 口令 → 网卡的顺序定位。 */
+    f = valid_direct_form();
+    f.ssid[0] = 0;
+    wcscpy(f.passphrase, L"short");
+    validate_direct(f, a, n, 4, &v);
+    check(v.first_bad == UI_DIRECT_FIELD_SSID, "direct first bad field is SSID when all three are wrong");
+    f = valid_direct_form();
+    wcscpy(f.passphrase, L"short");
+    validate_direct(f, a, n, 4, &v);
+    check(v.first_bad == UI_DIRECT_FIELD_PASS, "direct first bad field is passphrase before adapter");
+}
+
+/* ---------------------------------------------------------------- 无线直连：网卡与频段 */
+static void test_direct_adapters(void)
+{
+    UiDirectAdapter a[5];
+    wchar_t s[320];
+    fill_direct_adapters(a);
+
+    check(ui_direct_adapter_selectable(&a[0]) && ui_direct_adapter_selectable(&a[1]),
+          "direct selectable adapters: eligible wireless NICs");
+    check(!ui_direct_adapter_selectable(&a[2]) && !ui_direct_adapter_selectable(&a[3])
+          && !ui_direct_adapter_selectable(&a[4]),
+          "direct ineligible adapters: internet/default-route and non-wireless NICs");
+    check(!ui_direct_adapter_selectable(NULL), "direct NULL adapter is never selectable");
+
+    ui_direct_adapter_status(&a[4], s, 320);
+    check(has(s, L"不是无线网卡"), "direct wired NIC status says it is not wireless");
+    ui_direct_adapter_status(&a[2], s, 320);
+    check(has(s, L"上网") && (has(s, L"不会") || has(s, L"不自动")),
+          "direct internet NIC status says it will not switch the internet connection");
+    ui_direct_adapter_status(&a[3], s, 320);
+    check(has(s, L"默认路由"), "direct default-route NIC status names the default route");
+    ui_direct_adapter_status(&a[1], s, 320);
+    check(has(s, L"2.4 GHz") && has(s, L"对照"), "direct 2.4-only NIC row carries a pre-join band warning");
+    ui_direct_adapter_status(&a[0], s, 320);
+    check(has(s, L"无法"), "direct unknown-band NIC row says the band cannot be determined");
+
+    ui_direct_adapter_note(&a[1], s, 320);
+    check(has(s, L"2.4 GHz") && has(s, L"5 GHz") && has(s, L"对照") && !has(s, L"已兼容"),
+          "direct 2.4-only note warns about 5 GHz groups without claiming compatibility");
+    ui_direct_adapter_note(&a[0], s, 320);
+    check(has(s, L"无法") && has(s, L"对照") && !has(s, L"兼容"),
+          "direct unknown-band note is honest and never claims compatibility");
+    ui_direct_adapter_note(NULL, s, 320);
+    check(s[0] == 0, "direct no selected adapter has no band note");
+    check(has(ui_direct_hint_text(), L"不会") && has(ui_direct_hint_text(), L"默认路由"),
+          "direct hint states no automatic search and no default-route change");
+}
+
+/* ---------------------------------------------------------------- 无线直连：只读摘要与失败说明 */
+static void test_direct_summary_and_errors(void)
+{
+    UiDirectForm f = valid_direct_form();
+    UiDirectAdapter a[5], sel;
+    UiDirectSummary s;
+    UiErrorCopy e;
+    fill_direct_adapters(a);
+
+    sel = a[0];
+    ui_direct_summary(&f, &sel, "192.168.49.164", &s);
+    check(wcscmp(s.ssid, L"DIRECT-4X-bbbb") == 0, "direct summary shows the phone group name");
+    check(has(s.pass_masked, L"••••") && has(s.pass_masked, L"收起")
+          && !has(s.pass_masked, L"cVN2YHmq"),
+          "direct summary masks the passphrase (plaintext never shown while connected)");
+    check(wcscmp(s.adapter, L"Intel Wi-Fi 6 AX201") == 0,
+          "direct summary shows the NIC used for the session");
+    check(wcscmp(s.local_ipv4, L"192.168.49.164") == 0,
+          "direct summary shows the bound local P2P IPv4");
+    ui_direct_summary(&f, NULL, "", &s);
+    check(wcscmp(s.adapter, L"—") == 0 && wcscmp(s.local_ipv4, L"—") == 0,
+          "direct summary shows em dash for unknown adapter/address");
+    ui_direct_summary(NULL, NULL, NULL, &s);
+    check(wcscmp(s.ssid, L"—") == 0 && wcscmp(s.pass_masked, L"—") == 0,
+          "direct summary never fabricates group/passphrase values");
+
+    ui_direct_error_view("WPA2-PSK profile XML 生成失败（SSID 或口令不合法）", &e);
+    check(has(e.fact, L"口令") && e.cause[0] && has(e.next, L"重新加入"),
+          "direct error: passphrase/profile failure explains fact, cause and next step");
+    ui_direct_error_view("扫描不到 SSID 或关联失败（频段/隐藏/口令/接口能力）", &e);
+    check(has(e.fact, L"没有加入") && has(e.cause, L"频段") && has(e.next, L"核对"),
+          "direct error: scan/association failure gives fact/cause/next");
+    ui_direct_error_view("所选网卡承载默认路由或正在上网，不能用于加入手机组（不会改变默认路由或断开上网网卡）", &e);
+    check(has(e.fact, L"网卡") && has(e.cause, L"默认路由") && has(e.next, L"无线网卡"),
+          "direct error: refused NIC explains why and suggests another wireless NIC");
+    ui_direct_error_view("WLAN 服务不可用 (1062)", &e);
+    check(has(e.fact, L"无线服务") && has(e.next, L"WLAN")
+          && !has(e.fact, L"1062") && !has(e.cause, L"1062") && !has(e.next, L"1062"),
+          "direct error: WLAN service failure keeps the raw code out of the main error copy");
+    ui_direct_error_view("添加本次尝试的 profile 到所选接口失败 (5, reason=8)", &e);
+    check((has(e.fact, L"配置") || has(e.fact, L"加入"))
+          && !has(e.fact, L"reason=") && !has(e.cause, L"reason=") && !has(e.next, L"reason="),
+          "direct error: profile creation failure is explained without raw reason codes");
+    ui_direct_error_view("101 握手失败：控制连接无应答", &e);
+    check(has(e.fact, L"音频") && e.cause[0] && has(e.next, L"重新加入"),
+          "direct error: post-join audio handshake failure says joined but audio not established");
+    ui_direct_error_view("；删除防火墙规则 MicLink-Direct-UDP-5004 失败（需要管理员权限？HRESULT=0x80070005）", &e);
+    check(has(e.fact, L"没有恢复") || has(e.fact, L"没恢复") || has(e.fact, L"未恢复")
+          || has(e.fact, L"失败"),
+          "direct error: rollback failure is stated as a fact");
+    check(has(e.next, L"排查") && !has(e.next, L"0x80070005"),
+          "direct error: rollback failure points to diagnostics without raw HRESULT");
+    ui_direct_error_view("某种未识别的错误", &e);
+    check(has(e.fact, L"没有加入") && has(e.cause, L"无法") && has(e.next, L"排查")
+          && has(e.next, L"重新加入"),
+          "direct error: unknown failure says the cause cannot be determined and points to diagnostics");
+    ui_direct_error_view(NULL, &e);
+    check(has(e.fact, L"没有加入") && has(e.cause, L"无法"),
+          "direct error: missing reason falls back to honest unknown-cause copy");
+    ui_direct_error_view("已取消加入", &e);
+    check(has(e.fact, L"取消") && has(e.next, L"加入"),
+          "direct error: a cancelled attempt is described as cancelled, not as a network failure");
+}
+
+/* ---------------------------------------------------------------- 无线直连：主状态 / 主操作 */
+static void test_direct_states_and_primary(void)
+{
+    UiStateInput in = base_input();
+    UiDirectForm f = valid_direct_form();
+    UiDirectAdapter a[5];
+    UiDirectValidation v;
+    UiRelayView r;
+    UiPrimaryView p;
+    int n = fill_direct_adapters(a);
+
+    in.transport = TRANSPORT_MODE_DIRECT;
+    validate_direct(f, a, n, 0, &v);
+
+    ui_relay_view(&in, &r);
+    check(ui_main_state(&in) == UI_MAIN_IDLE, "direct idle: state is UI_MAIN_IDLE");
+    check(wcscmp(r.tag, L"等手机先开始") == 0
+          && wcscmp(r.title, L"手机先开始，电脑再连接。") == 0,
+          "direct idle relay keeps the phone-first wording");
+    check(has(r.next, L"无线直连") && has(r.next, L"组名") && has(r.next, L"口令"),
+          "direct idle next says to start 无线直连 on the phone and enter group/passphrase");
+
+    ui_primary_view(&in, NULL, &v, &p);
+    check(p.action == UI_ACT_CONNECT && wcscmp(p.label, L"加入手机无线直连组") == 0
+          && p.enabled && !p.blocked && p.guard[0] == 0,
+          "direct idle valid: primary is enabled 加入手机无线直连组");
+    check(wcscmp(ui_method_action(TRANSPORT_MODE_DIRECT), L"加入手机无线直连组") == 0,
+          "direct method action uses the full 加入手机无线直连组 label");
+
+    in.driver_state = DRV_NOT_INSTALLED;
+    ui_primary_view(&in, NULL, &v, &p);
+    check(!p.enabled && p.blocked && has(p.guard, L"驱动"),
+          "direct idle driver missing: primary blocked by the driver guard");
+    in.driver_state = DRV_READY;
+
+    /* 失败的门控校验指出字段，避免把无效配置交给 WLAN。 */
+    {
+        UiDirectForm bad = f;
+        bad.passphrase[0] = 0;
+        validate_direct(bad, a, n, 0, &v);
+        ui_primary_view(&in, NULL, &v, &p);
+        check(!p.enabled && p.blocked && has(p.guard, L"口令")
+              && p.direct_focus_field == UI_DIRECT_FIELD_PASS,
+              "direct empty passphrase: blocked primary names 口令 and returns to the passphrase field");
+    }
+    {
+        UiDirectForm bad = f;
+        bad.ssid[0] = 0;
+        validate_direct(bad, a, n, 0, &v);
+        ui_primary_view(&in, NULL, &v, &p);
+        check(!p.enabled && p.blocked && has(p.guard, L"组名")
+              && p.direct_focus_field == UI_DIRECT_FIELD_SSID,
+              "direct empty group name: blocked primary names 组名 and returns to the SSID field");
+    }
+    validate_direct(f, a, n, 4, &v);
+    ui_primary_view(&in, NULL, &v, &p);
+    check(!p.enabled && p.blocked && has(p.guard, L"网卡")
+          && p.direct_focus_field == UI_DIRECT_FIELD_ADAPTER,
+          "direct ineligible NIC: blocked primary names 网卡");
+
+    /* 加入中 / 已加入：输入锁定，主操作是取消或断开。 */
+    validate_direct(f, a, n, 0, &v);
+    in.running = 1;
+    in.direct_phase = MIC_JOIN_SESSION_JOINING;
+    in.engine_state = ST_IDLE;
+    ui_relay_view(&in, &r);
+    check(ui_main_state(&in) == UI_MAIN_CONNECTING,
+          "direct joining (before the engine starts): still shown as connecting");
+    check(wcscmp(r.tag, L"正在加入") == 0 && has(r.title, L"正在加入")
+          && wcscmp(r.turn, L"电脑") == 0 && has(r.next, L"手机"),
+          "direct joining relay: 正在加入 and the PC is working");
+    ui_primary_view(&in, NULL, &v, &p);
+    check(p.action == UI_ACT_CANCEL && wcscmp(p.label, L"取消加入") == 0 && p.enabled,
+          "direct joining: primary is enabled 取消加入");
+
+    in.direct_phase = MIC_JOIN_SESSION_ACTIVE;
+    in.engine_state = ST_HANDSHAKE;
+    in.frames = 0;
+    ui_relay_view(&in, &r);
+    check(ui_main_state(&in) == UI_MAIN_CONNECTED_NO_MEDIA,
+          "direct joined + handshake: connected-but-no-media state");
+    check(wcscmp(r.title, L"已加入，等待音频。") == 0 && has(r.tag, L"已加入")
+          && wcscmp(r.turn, L"手机") == 0 && has(r.next, L"来自手机"),
+          "direct joined relay: 已加入，等待音频 and next points at the phone / 来自手机");
+    ui_primary_view(&in, NULL, &v, &p);
+    check(p.action == UI_ACT_DISCONNECT && wcscmp(p.label, L"断开连接") == 0 && p.enabled,
+          "direct joined: primary is 断开连接, not 加入");
+
+    in.engine_state = ST_STREAMING;
+    in.frames = 0;
+    ui_relay_view(&in, &r);
+    check(ui_main_state(&in) == UI_MAIN_CONNECTED_NO_MEDIA
+          && wcscmp(r.title, L"已加入，等待音频。") == 0,
+          "direct streaming with 0 frames: still 已加入，等待音频");
+    in.mute = 1;
+    ui_relay_view(&in, &r);
+    check(ui_main_state(&in) == UI_MAIN_LOCAL_MUTED
+          && wcscmp(r.tag, L"已加入 · 输出已静音") == 0
+          && has(r.title, L"还没送来声音"),
+          "direct muted before media: separate joined+muted state, not fake sound");
+    in.mute = 0;
+    in.frames = 12;
+    ui_relay_view(&in, &r);
+    check(ui_main_state(&in) == UI_MAIN_RECEIVING && wcscmp(r.tag, L"正在接收") == 0
+          && wcscmp(r.title, L"正在接收声音。") == 0,
+          "direct frames arrived: 正在接收声音");
+    in.mute = 1;
+    ui_relay_view(&in, &r);
+    check(ui_main_state(&in) == UI_MAIN_LOCAL_MUTED
+          && wcscmp(r.tag, L"正在接收 · 输出已静音") == 0
+          && has(r.title, L"输出被静音"),
+          "direct receiving muted: local mute has its own state and keeps receiving");
+
+    /* 失败：回到错误态，可重试；不把失败当作成功或锁定。 */
+    in = base_input();
+    in.transport = TRANSPORT_MODE_DIRECT;
+    in.has_error = 1;
+    in.direct_phase = MIC_JOIN_SESSION_ERROR;
+    ui_relay_view(&in, &r);
+    check(ui_main_state(&in) == UI_MAIN_ERROR,
+          "direct failure: state is UI_MAIN_ERROR");
+    check(wcscmp(r.tag, L"需要处理") == 0 && has(r.title, L"没有加入")
+          && wcscmp(r.turn, L"你") == 0 && has(r.next, L"重新加入"),
+          "direct failure relay: states failure and asks the user to retry");
+    ui_primary_view(&in, NULL, &v, &p);
+    check(p.action == UI_ACT_RETRY && wcscmp(p.label, L"重新加入") == 0 && p.enabled,
+          "direct failure valid form: primary is enabled 重新加入");
+    in.has_error = 0;
+    check(ui_main_state(&in) == UI_MAIN_ERROR,
+          "direct ERROR phase alone still reports failure");
+
+    in.direct_phase = 0;
+    in.driver_state = DRV_NEED_REBOOT;
+    ui_relay_view(&in, &r);
+    check(ui_main_state(&in) == UI_MAIN_DRIVER_NOT_READY
+          && has(r.tag, L"重启") && has(r.next, L"重新检查"),
+          "direct idle + driver reboot: driver gate precedes the direct form");
 }
 
 /* ---------------------------------------------------------------- 驱动全状态 / 连接门控 */
@@ -317,7 +711,7 @@ static void test_driver_states(void)
     for (i = 0; i < sizeof(not_ready) / sizeof(not_ready[0]); i++) {
         in = base_input();
         in.driver_state = not_ready[i];
-        ui_primary_view(&in, &v, &p);
+        ui_primary_view(&in, &v, NULL, &p);
         check(!p.enabled && p.blocked && p.guard[0] != 0 && p.action == UI_ACT_CONNECT
               && wcscmp(p.label, L"连接手机") == 0,
               "driver not ready: connect button stays disabled with a written reason");
@@ -385,7 +779,7 @@ static void test_wifi_validation(void)
     f = valid_form();
     f.host[0] = 0;
     validate(f, &v);
-    ui_primary_view(&in, &v, &p);
+    ui_primary_view(&in, &v, NULL, &p);
     check(!v.ok && v.host_error[0] != 0 && v.first_bad == UI_FIELD_HOST,
           "empty host: inline host error and first_bad=HOST");
     check(wcscmp(p.label, L"连接手机") == 0 && !p.enabled && p.blocked
@@ -447,7 +841,7 @@ static void test_wifi_validation(void)
     f = valid_form();
     wcscpy(f.media, L"abc");
     validate(f, &v);
-    ui_primary_view(&in, &v, &p);
+    ui_primary_view(&in, &v, NULL, &p);
     check(!v.ok && v.media_error[0] != 0 && v.first_bad == UI_FIELD_MEDIA,
           "non-numeric media port rejected");
     check(p.focus_field == UI_FIELD_MEDIA && has(p.guard, L"媒体端口") && !p.enabled,
@@ -477,7 +871,7 @@ static void test_wifi_validation(void)
     wcscpy(f.media, L"x");
     validate(f, &v);
     check(v.first_bad == UI_FIELD_PORT, "first bad field is port before media");
-    ui_primary_view(&in, &v, &p);
+    ui_primary_view(&in, &v, NULL, &p);
     check(p.focus_field == UI_FIELD_PORT && has(p.guard, L"控制端口"), "guard names the first bad field");
 }
 
@@ -701,6 +1095,14 @@ int main(void)
     test_main_states();
     printf("\n== ui_model: primary action / guards ==\n");
     test_primary();
+    printf("\n== ui_model: direct join validation ==\n");
+    test_direct_validation();
+    printf("\n== ui_model: direct join adapters / band ==\n");
+    test_direct_adapters();
+    printf("\n== ui_model: direct join summary / errors ==\n");
+    test_direct_summary_and_errors();
+    printf("\n== ui_model: direct join states / primary ==\n");
+    test_direct_states_and_primary();
     printf("\n== ui_model: driver states / connection gate ==\n");
     test_driver_states();
     printf("\n== ui_model: Wi-Fi validation ==\n");

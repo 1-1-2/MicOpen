@@ -33,6 +33,9 @@
 #ifndef IF_TYPE_IEEE80211
 #define IF_TYPE_IEEE80211 71
 #endif
+#ifndef IF_TYPE_ETHERNET_CSMACD
+#define IF_TYPE_ETHERNET_CSMACD 6
+#endif
 
 /* ------------------------------------------------------------ helpers */
 
@@ -108,7 +111,17 @@ static int default_routes(unsigned self_index, unsigned *other_metric,
 
 int mic_join_abi(void) { return MICLINK_JOIN_ABI; }
 
-int mic_join_enum(MicJoinIface *out, int cap)
+static int join_iface_is_virtual(const char *desc)
+{
+    if (!desc) return 0;
+    return strstr(desc, "Virtual") || strstr(desc, "virtual") ||
+           strstr(desc, "Hyper-V") || strstr(desc, "vEthernet") ||
+           strstr(desc, "Pseudo") || strstr(desc, "Loopback") ||
+           strstr(desc, "Teredo") || strstr(desc, "Tunnel") ||
+           strstr(desc, "Bluetooth") || strstr(desc, "虚拟");
+}
+
+static int enum_join_ifaces(MicJoinIface *out, int cap, int include_ethernet)
 {
     ULONG size = 0;
     IP_ADAPTER_ADDRESSES *buf;
@@ -131,21 +144,24 @@ int mic_join_enum(MicJoinIface *out, int cap)
         IP_ADAPTER_UNICAST_ADDRESS *u;
         unsigned other = 0xFFFFFFFFu, selfm = 0xFFFFFFFFu;
         int selfhas = 0;
-        if (a->IfType != IF_TYPE_IEEE80211) continue;
+        int wireless;
+        if (a->IfType == IF_TYPE_IEEE80211) wireless = 1;
+        else if (include_ethernet && a->IfType == IF_TYPE_ETHERNET_CSMACD) wireless = 0;
+        else continue;
         {
-            /* The Microsoft Wi-Fi Direct Virtual Adapter is not a real radio
-             * (it stays disconnected); never offer it as a P2P candidate. */
+            /* Virtual/tunnel/Bluetooth-PAN adapters are not real wired or
+             * wireless radios; never list them as join candidates. */
             char desc[256];
+            desc[0] = 0;
             to_utf8(a->Description, desc, (int)sizeof(desc));
-            if (strstr(desc, "Virtual") || strstr(desc, "virtual") || strstr(desc, "虚拟"))
-                continue;
+            if (join_iface_is_virtual(desc)) continue;
         }
         it = &out[n];
         memset(it, 0, sizeof(*it));
         to_utf8(a->FriendlyName, it->name, (int)sizeof(it->name));
         snprintf(it->guid, sizeof(it->guid), "%s", a->AdapterName);
         it->index = a->IfIndex;
-        it->wireless = 1;
+        it->wireless = wireless;
         it->connected = (a->OperStatus == IfOperStatusUp);
         for (u = a->FirstUnicastAddress; u; u = u->Next) {
             SOCKADDR_IN *sin;
@@ -165,6 +181,16 @@ int mic_join_enum(MicJoinIface *out, int cap)
     }
     free(buf);
     return n;
+}
+
+int mic_join_enum(MicJoinIface *out, int cap)
+{
+    return enum_join_ifaces(out, cap, 0);
+}
+
+int mic_join_enum_all(MicJoinIface *out, int cap)
+{
+    return enum_join_ifaces(out, cap, 1);
 }
 
 int mic_join_pick(const MicJoinIface *list, int count, const char *requested,
@@ -717,6 +743,67 @@ static int parse_guid(const char *s, GUID *g)
     wchar_t w[64];
     if (!s || !g || to_wide(s, w, 64)) return -1;
     return CLSIDFromString(w, g) == S_OK ? 0 : -1;
+}
+
+/* 2.4 GHz-only radios report legacy 2.4 PHYs and possibly HT (802.11n).
+ * Any 5 GHz-capable PHY (a/ac) or newer multi-band PHY (ax/be) makes the
+ * answer UNKNOWN, never a compatibility claim. */
+static int phy_is_24ghz_class(int phy)
+{
+    switch (phy) {
+    case dot11_phy_type_fhss:
+    case dot11_phy_type_dsss:
+    case dot11_phy_type_irbaseband:
+    case dot11_phy_type_hrdsss:
+    case dot11_phy_type_erp:
+    case dot11_phy_type_ht:
+        return 1;
+    default:
+        /* VHT/HE/EHT etc. can operate on multiple bands; the WLAN API does
+         * not say which ones this radio really supports, so stay unknown. */
+        return 0;
+    }
+}
+
+int mic_join_band_hint(const char *guid)
+{
+    GUID want;
+    HANDLE h = NULL;
+    DWORD neg = 0, r;
+    PWLAN_INTERFACE_INFO_LIST list = NULL;
+    int band = MIC_JOIN_BAND_UNKNOWN;
+    if (!guid || parse_guid(guid, &want) != 0) return band;
+    r = WlanOpenHandle(2, NULL, &neg, &h);
+    if (r != ERROR_SUCCESS || !h) return band;
+    r = WlanEnumInterfaces(h, NULL, &list);
+    if (r == ERROR_SUCCESS && list) {
+        DWORD i;
+        for (i = 0; i < list->dwNumberOfItems; i++) {
+            if (memcmp(&list->InterfaceInfo[i].InterfaceGuid, &want, sizeof(want)) == 0) {
+                PWLAN_INTERFACE_CAPABILITY cap = NULL;
+                if (WlanGetInterfaceCapability(h, &want, NULL, &cap) == ERROR_SUCCESS && cap) {
+                    DWORD j;
+                    if (cap->dwNumberOfSupportedPhys > 0 &&
+                        cap->dwNumberOfSupportedPhys <=
+                            (DWORD)(sizeof(cap->dot11PhyTypes) / sizeof(cap->dot11PhyTypes[0]))) {
+                        int only24 = 1;
+                        for (j = 0; j < cap->dwNumberOfSupportedPhys; j++) {
+                            if (!phy_is_24ghz_class((int)cap->dot11PhyTypes[j])) {
+                                only24 = 0;
+                                break;
+                            }
+                        }
+                        if (only24) band = MIC_JOIN_BAND_24_ONLY;
+                    }
+                    WlanFreeMemory(cap);
+                }
+                break;
+            }
+        }
+    }
+    if (list) WlanFreeMemory(list);
+    WlanCloseHandle(h, NULL);
+    return band;
 }
 
 /* Real WLAN API used by default.  A test may replace this through

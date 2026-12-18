@@ -111,9 +111,21 @@ int mic_join_abi(void);
 
 /* Enumerate 802.11 adapters.  Returns count, or negative on error. */
 int mic_join_enum(MicJoinIface *out, int cap);
+/* Enumerate 802.11 adapters plus physical Ethernet adapters so the ordinary
+ * direct-join UI can explain why a listed NIC cannot be selected.  Eligibility
+ * is still decided by mic_join_pick(); this adds no override. */
+int mic_join_enum_all(MicJoinIface *out, int cap);
 /* Enumerate through the installed system seam (real adapters in production,
  * injected candidates in hardware-independent tests). */
 int mic_join_enumerate(MicJoinIface *out, int cap);
+
+/* Best-effort band hint for a WLAN interface GUID (from
+ * WlanGetInterfaceCapability).  Returns MIC_JOIN_BAND_24_ONLY only when the
+ * adapter reports legacy 2.4 GHz / 802.11n PHYs and no 5 GHz-capable PHY;
+ * otherwise UNKNOWN.  UNKNOWN is honest uncertainty, never a promise. */
+#define MIC_JOIN_BAND_UNKNOWN 0
+#define MIC_JOIN_BAND_24_ONLY 1
+int mic_join_band_hint(const char *guid);
 
 /* Explicit selection: the caller must name the interface.  Any NIC that
  * carries a default route or internet is refused unless the legacy diagnostic

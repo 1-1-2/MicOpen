@@ -784,6 +784,40 @@ static void draw_lock_summary(HDC dc, int in_l, int in_r, int top)
     }
 }
 
+static void draw_direct_lock_summary(HDC dc, int in_l, int in_r, int top,
+                                     const char *local_ipv4)
+{
+    RECT box = { in_l, top, in_r, top + sd(150) };
+    UiDirectSummary s;
+    int x = in_l + sd(12), y = top + sd(8);
+    int lx, vx, i;
+    ui_current_direct_summary(&s, local_ipv4);
+    ui_fill_round(dc, box, sd(6), g_th.paper_hi, 255);
+    ui_stroke_round(dc, box, sd(6), g_th.line, 255, 1);
+    ui_text(dc, (RECT){ x, y, in_r - sd(10), y + sd(18) }, L"连接期间只读",
+            ui_font(12, FW_NORMAL, 0), g_th.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    y += sd(20);
+    ui_fill_round(dc, (RECT){ x, y, in_r - sd(12), y + 1 }, 0, g_th.line, 255);
+    y += sd(2);
+    lx = x; vx = x + sd(88);
+    {
+        const wchar_t *labels[4] = { L"手机组名", L"口令", L"加入用网卡", L"本机 P2P 地址" };
+        const wchar_t *values[4];
+        values[0] = s.ssid; values[1] = s.pass_masked;
+        values[2] = s.adapter; values[3] = s.local_ipv4;
+        for (i = 0; i < 4; i++) {
+            int ry = y + i * sd(28);
+            ui_text(dc, (RECT){ lx, ry, vx - sd(6), ry + sd(28) }, labels[i],
+                    ui_font(14, FW_NORMAL, 0), g_th.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            ui_text(dc, (RECT){ vx, ry, in_r - sd(12), ry + sd(28) }, values[i],
+                    ui_font(14, FW_SEMIBOLD, 1), g_th.ink,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            if (i < 3)
+                ui_fill_round(dc, (RECT){ x, ry + sd(28), in_r - sd(12), ry + sd(29) }, 0, g_th.line, 255);
+        }
+    }
+}
+
 static void draw_method_tabs(HDC dc, int in_l, int in_r, int top, int h)
 {
     static const wchar_t *lb[4] = { L"Wi-Fi", L"无线直连", L"蓝牙", L"USB" };
@@ -819,19 +853,145 @@ void ui_draw_access(HDC dc)
     int dy;
     UiStateInput st;
     UiWifiValidation v;
+    UiDirectValidation dv;
     UiPrimaryView pv;
     HFONT body = ui_font(14, FW_NORMAL, 0);
     HFONT cap = ui_font(12, FW_NORMAL, 0);
 
     ui_state_input(&st);
     ui_current_wifi_validation(&v);
-    ui_primary_view(&st, &v, &pv);
+    ui_current_direct_validation(&dv);
+    ui_primary_view(&st, &v, &dv, &pv);
 
     dy = draw_panel_head(dc, col, L"01", L"接入", L"手机先开始，电脑再连接");
     draw_method_tabs(dc, in_l, in_r, dy, sd(36));
     dy += sd(36) + sd(12);
 
-    if (g_ui.transport != TRANSPORT_MODE_WIFI) {
+    if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
+        if (g_ui.running) {
+            draw_direct_lock_summary(dc, in_l, in_r, dy, st.direct_local_ipv4);
+            dy += sd(150) + sd(6);
+            ui_text(dc, (RECT){ in_l, dy, in_r, dy + sd(22) }, L"输入已锁定，断开或取消后可以修改。",
+                    body, g_th.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            dy += sd(22) + sd(4);
+        } else {
+            int selidx = ui_direct_selected_index();
+            int cnt = ui_direct_adapter_count();
+            int i;
+            if (cnt > 8) cnt = 8;
+            if (cnt < 0) cnt = 0;
+
+            /* 组名 */
+            ui_text(dc, (RECT){ in_l, dy, in_l + sd(80), dy + sd(22) }, L"组名", body, g_th.ink_2,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            ui_text(dc, (RECT){ in_l, dy, in_r, dy + sd(22) }, L"手机无线直连页面显示", cap, g_th.ink_3,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            dy += sd(22);
+            draw_input_box(dc, g_lo.ed_ssid, has_focus(g_ui.edit_ssid));
+            dy += sd(38) + sd(4);
+            if (dv.ssid_error[0]) {
+                ui_text(dc, (RECT){ in_l, dy, in_r, dy + sd(20) }, dv.ssid_error, body, g_th.bad,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                dy += sd(20);
+            } else dy += sd(2);
+
+            /* 口令 + 显示/隐藏 */
+            ui_text(dc, (RECT){ in_l, dy, in_l + sd(80), dy + sd(22) }, L"口令", body, g_th.ink_2,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            ui_text(dc, (RECT){ in_l, dy, in_r, dy + sd(22) }, L"手机建组时显示", cap, g_th.ink_3,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            dy += sd(22);
+            draw_input_box(dc, g_lo.ed_pass, has_focus(g_ui.edit_pass));
+            {
+                int hov = g_ui.hover == ID_PASS_TOGGLE;
+                ui_fill_round(dc, g_lo.btn_pass, sd(5), hov ? g_th.paper_low : g_th.paper_hi, 255);
+                ui_stroke_round(dc, g_lo.btn_pass, sd(5), g_th.line_2, 255, 1);
+                ui_text(dc, g_lo.btn_pass, g_ui.direct_show_pass ? L"隐藏" : L"显示",
+                        ui_font(14, FW_NORMAL, 0), g_th.ink_2,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+            dy += sd(38) + sd(4);
+            if (dv.pass_error[0]) {
+                ui_text(dc, (RECT){ in_l, dy, in_r, dy + sd(20) }, dv.pass_error, body, g_th.bad,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                dy += sd(20);
+            } else dy += sd(2);
+
+            /* 本机无线网卡候选（不可选的行也列出并写明原因） */
+            ui_text(dc, (RECT){ in_l, dy, in_r, dy + sd(22) }, L"用哪块无线网卡加入", body, g_th.ink_2,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            dy += sd(22);
+            if (cnt == 0) {
+                const wchar_t *msg = L"没有检测到可列出的无线或有线网卡；请确认网卡已启用。";
+                int h = ui_text_wrap_h(msg, inner, 14, FW_NORMAL, 0);
+                ui_text(dc, (RECT){ in_l, dy, in_r, dy + sd(44) }, msg, body, g_th.ink_3,
+                        DT_LEFT | DT_TOP | DT_WORDBREAK);
+                (void)h;
+                dy += sd(44) + sd(4);
+            }
+            for (i = 0; i < cnt; i++) {
+                UiDirectAdapter a;
+                RECT row = g_lo.adapter_rows[i];
+                wchar_t status[220];
+                int selectable, selected, hov;
+                ui_direct_adapter_get(i, &a);
+                selectable = ui_direct_adapter_selectable(&a);
+                selected = (i == selidx) && selectable;
+                hov = (g_ui.hover == ID_ADAPTER0 + i) && selectable;
+                if (selected) {
+                    ui_fill_round(dc, row, sd(5), g_th.paper_hi, 255);
+                    ui_stroke_round(dc, row, sd(5), g_th.clay, 255, 1);
+                } else if (hov) {
+                    ui_fill_round(dc, row, sd(5), g_th.paper_low, 255);
+                }
+                {
+                    RECT radio = { row.left + sd(10), row.top + sd(8),
+                                   row.left + sd(24), row.top + sd(22) };
+                    ui_stroke_round(dc, radio, sd(7),
+                                    selected ? g_th.clay : g_th.line_2, 255, 1);
+                    if (selected) {
+                        RECT dot = { radio.left + sd(4), radio.top + sd(4),
+                                     radio.right - sd(4), radio.bottom - sd(4) };
+                        ui_fill_round(dc, dot, sd(3), g_th.clay, 255);
+                    }
+                }
+                ui_text(dc, (RECT){ row.left + sd(30), row.top + sd(3),
+                                    row.right - sd(8), row.top + sd(25) }, a.name,
+                        ui_font(14, selected ? FW_SEMIBOLD : FW_NORMAL, 0),
+                        selectable ? g_th.ink : g_th.ink_3,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                ui_direct_adapter_status(&a, status, 220);
+                ui_text(dc, (RECT){ row.left + sd(30), row.top + sd(23),
+                                    row.right - sd(8), row.top + sd(43) }, status,
+                        ui_font(12, FW_NORMAL, 0),
+                        !selectable ? g_th.bad
+                                    : (a.band == UI_DIRECT_BAND_24_ONLY ? g_th.clay_ink : g_th.ink_3),
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                dy += sd(46) + sd(4);
+            }
+            /* 选中网卡的频段说明 + 固定提示 */
+            {
+                wchar_t note[320];
+                int h;
+                note[0] = 0;
+                if (selidx >= 0) {
+                    UiDirectAdapter sel;
+                    ui_direct_adapter_get(selidx, &sel);
+                    ui_direct_adapter_note(&sel, note, 320);
+                }
+                if (note[0]) {
+                    h = ui_text_wrap_h(note, inner, 14, FW_NORMAL, 0);
+                    ui_text(dc, (RECT){ in_l, dy, in_r, dy + h }, note, body, g_th.ink_2,
+                            DT_LEFT | DT_TOP | DT_WORDBREAK);
+                    dy += h + sd(4);
+                }
+                h = ui_text_wrap_h(ui_direct_hint_text(), inner, 14, FW_NORMAL, 0);
+                ui_text(dc, (RECT){ in_l, dy, in_r, dy + h }, ui_direct_hint_text(), body, g_th.ink_3,
+                        DT_LEFT | DT_TOP | DT_WORDBREAK);
+                dy += h + sd(6);
+            }
+        }
+    } else if (g_ui.transport != TRANSPORT_MODE_WIFI) {
         const wchar_t *msg = L"这个连接方式的 04 接入将在后续步骤提供。当前版本先完成 Wi-Fi 主链路，请切回 Wi-Fi 继续。";
         int h = ui_text_wrap_h(msg, inner, 14, FW_NORMAL, 0);
         ui_text(dc, (RECT){ in_l, dy, in_r, dy + h }, msg, body, g_th.ink_2,
@@ -935,22 +1095,43 @@ void ui_draw_access(HDC dc)
 
     /* 就地错误（事实 / 可能原因 / 下一步；原始码只在排查里） */
     if (!g_ui.running && st.has_error) {
-        RECT box = { in_l, dy, in_r, dy + sd(118) };
         int tx = in_l + sd(12);
-        ui_fill_round(dc, box, sd(4), g_th.bad_bg, 255);
-        ui_fill_round(dc, (RECT){ in_l, dy, in_l + sd(2), dy + sd(118) }, 0, g_th.bad, 255);
-        ui_text(dc, (RECT){ tx, dy + sd(6), in_r - sd(8), dy + sd(26) }, L"这里没有成功",
-                ui_font(14, FW_SEMIBOLD, 0), g_th.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        ui_text(dc, (RECT){ tx, dy + sd(26), in_r - sd(8), dy + sd(44) },
-                L"电脑和手机之间的连接没有建立。", body, g_th.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        ui_text(dc, (RECT){ tx, dy + sd(44), in_r - sd(8), dy + sd(62) },
-                L"可能是手机还没开始采集，或地址不对。", body, g_th.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        ui_text(dc, (RECT){ tx, dy + sd(62), in_r - sd(8), dy + sd(80) },
-                L"核对后点「重新连接」。", body, g_th.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        ui_text(dc, g_lo.btn_error_diag, L"查看排查", ui_font(14, FW_SEMIBOLD, 0),
-                g_ui.hover == ID_DIAG ? g_th.ink : g_th.clay_ink,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        dy += sd(118) + sd(8);
+        if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
+            UiErrorCopy ec;
+            RECT box = { in_l, dy, in_r, dy + sd(150) };
+            wchar_t nextline[320];
+            ui_direct_error_view(g_ui.direct_error, &ec);
+            ui_fill_round(dc, box, sd(4), g_th.bad_bg, 255);
+            ui_fill_round(dc, (RECT){ in_l, dy, in_l + sd(2), dy + sd(150) }, 0, g_th.bad, 255);
+            ui_text(dc, (RECT){ tx, dy + sd(6), in_r - sd(8), dy + sd(28) }, ec.fact,
+                    ui_font(14, FW_SEMIBOLD, 0), g_th.ink,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            ui_text(dc, (RECT){ tx, dy + sd(28), in_r - sd(8), dy + sd(72) }, ec.cause,
+                    body, g_th.ink_2, DT_LEFT | DT_TOP | DT_WORDBREAK);
+            swprintf(nextline, 320, L"下一步：%ls", ec.next);
+            ui_text(dc, (RECT){ tx, dy + sd(72), in_r - sd(8), dy + sd(116) }, nextline,
+                    body, g_th.ink_2, DT_LEFT | DT_TOP | DT_WORDBREAK);
+            ui_text(dc, g_lo.btn_error_diag, L"查看排查", ui_font(14, FW_SEMIBOLD, 0),
+                    g_ui.hover == ID_DIAG ? g_th.ink : g_th.clay_ink,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            dy += sd(150) + sd(8);
+        } else {
+            RECT box = { in_l, dy, in_r, dy + sd(118) };
+            ui_fill_round(dc, box, sd(4), g_th.bad_bg, 255);
+            ui_fill_round(dc, (RECT){ in_l, dy, in_l + sd(2), dy + sd(118) }, 0, g_th.bad, 255);
+            ui_text(dc, (RECT){ tx, dy + sd(6), in_r - sd(8), dy + sd(26) }, L"这里没有成功",
+                    ui_font(14, FW_SEMIBOLD, 0), g_th.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            ui_text(dc, (RECT){ tx, dy + sd(26), in_r - sd(8), dy + sd(44) },
+                    L"电脑和手机之间的连接没有建立。", body, g_th.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            ui_text(dc, (RECT){ tx, dy + sd(44), in_r - sd(8), dy + sd(62) },
+                    L"可能是手机还没开始采集，或地址不对。", body, g_th.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            ui_text(dc, (RECT){ tx, dy + sd(62), in_r - sd(8), dy + sd(80) },
+                    L"核对后点「重新连接」。", body, g_th.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            ui_text(dc, g_lo.btn_error_diag, L"查看排查", ui_font(14, FW_SEMIBOLD, 0),
+                    g_ui.hover == ID_DIAG ? g_th.ink : g_th.clay_ink,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            dy += sd(118) + sd(8);
+        }
     }
 
     /* 唯一主操作 + 门控/辅助句 */

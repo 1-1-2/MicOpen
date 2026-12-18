@@ -198,13 +198,18 @@ try:
         position = (y << 16) | x
         u.SendMessageW(main, 0x201, 1, position)
         u.SendMessageW(main, 0x202, 0, position)
-    # Switching between Wi-Fi and the not-yet-wired 无线直连 tab is a real UI
-    # action that records an event; alternating keeps every click effective.
+    def click_diag():
+        cr = w.RECT()
+        assert u.GetClientRect(main, c.byref(cr))
+        # Footer 排查 button: right-padding 20 + half of the 56 px hit box; bottom 34 px bar.
+        click(cr.right - 48, cr.bottom - 17)
+    # Switching between Wi-Fi and 无线直连 is a real UI action that records one
+    # event; alternating keeps every click effective.
     for _ in range(30):
         click(147, 216)  # 无线直连
         click(74, 216)   # Wi-Fi
     time.sleep(.2)
-    click(1012, 883)  # 排查 (footer session bar)
+    click_diag()  # 排查 (footer session bar)
     time.sleep(.2)
     first = capture_window(main, 'gui-logs-live.png')
     main_rect = w.RECT(); assert u.GetWindowRect(main, c.byref(main_rect))
@@ -252,7 +257,7 @@ try:
     capture_window(main, 'gui-logs-cleared.png')
     click(1007, 178)  # Close drawer to use the method tabs again.
     click(147, 216)   # Switch to 无线直连: records one event while paused display is empty.
-    click(1012, 883)  # Reopen 排查.
+    click_diag()  # Reopen 排查.
     click(544, 218)   # 继续更新.
     click(636, 218)   # 复制全部: only post-clear events may remain.
     resumed = clipboard()
@@ -261,6 +266,39 @@ try:
     click(74, 216)
     assert p.poll() is None
     print('PASS log independent wheel scrolling, pause across ring wrap, copy snapshot, clear and continued recording')
+    # 无线直连: only the phone-GO join form (group, passphrase, local NIC); no old PC-GO fields.
+    click(147, 216)  # 无线直连
+    time.sleep(.2)
+    ssid = u.GetDlgItem(main, 103)
+    passwd = u.GetDlgItem(main, 104)
+    host = u.GetDlgItem(main, 100)
+    assert ssid and passwd and u.IsWindowVisible(ssid) and u.IsWindowVisible(passwd), 'direct form inputs missing'
+    assert host and not u.IsWindowVisible(host), 'Wi-Fi address field must hide on 无线直连'
+    assert u.SetWindowTextW(ssid, 'DIRECT-4X-bbbb')
+    assert u.SetWindowTextW(passwd, 'testpass123')
+    assert u.SendMessageW(passwd, 0x00D2, 0, 0) != 0, 'direct passphrase must start masked'
+    main_rect = w.RECT(); pass_rect = w.RECT()
+    assert u.GetWindowRect(main, c.byref(main_rect)) and u.GetWindowRect(passwd, c.byref(pass_rect))
+    toggle_x = pass_rect.right - main_rect.left + 6 + 27  # 6 px gap + half of the 54 px toggle
+    toggle_y = (pass_rect.top + pass_rect.bottom) // 2 - main_rect.top
+    click(toggle_x, toggle_y)  # 显示
+    assert u.SendMessageW(passwd, 0x00D2, 0, 0) == 0, 'display toggle did not reveal the passphrase'
+    click(toggle_x, toggle_y)  # 隐藏
+    assert u.SendMessageW(passwd, 0x00D2, 0, 0) != 0, 'display toggle did not hide the passphrase again'
+    value = c.create_unicode_buffer(64)
+    u.GetWindowTextW(passwd, value, len(value))
+    assert value.value == 'testpass123', 'passphrase toggle changed the input value'
+    capture_window(main, 'gui-direct-form.png')
+    # Invalid short passphrase: Enter/attempt leaves the form in place and never touches WLAN.
+    assert u.SetWindowTextW(passwd, 'short')
+    u.SendMessageW(main, 0x0100, 0x0D, 0)  # WM_KEYDOWN VK_RETURN
+    time.sleep(.2)
+    assert p.poll() is None, 'invalid direct form attempt crashed the GUI'
+    capture_window(main, 'gui-direct-invalid.png')
+    click(74, 216)  # back to Wi-Fi
+    time.sleep(.2)
+    assert u.IsWindowVisible(host), 'Wi-Fi address field did not return after leaving 无线直连'
+    print('PASS direct join form visibility, masked passphrase toggle, invalid submit and return to Wi-Fi')
     u.PostMessageW(main, 0x8003, 0, 0)  # WM_APP + 3
     help_window = None
     for _ in range(50):

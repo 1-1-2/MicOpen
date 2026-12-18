@@ -153,9 +153,265 @@ void ui_wifi_validate(const UiWifiForm *form, UiWifiValidation *out)
     }
 }
 
+/* ------------------------------------------------------------ 无线直连 */
+
+static int wide_to_utf8(const wchar_t *src, char *dst, int cap)
+{
+    int n;
+    if (!src || !dst || cap <= 0) return 0;
+    n = WideCharToMultiByte(CP_UTF8, 0, src, -1, dst, cap, NULL, NULL);
+    if (n <= 0) { dst[0] = 0; return 0; }
+    return n - 1;
+}
+
+static void set_text(wchar_t *dst, int cap, const wchar_t *src)
+{
+    if (!dst || cap <= 0) return;
+    wcsncpy(dst, src ? src : L"", (size_t)cap - 1);
+    dst[cap - 1] = 0;
+}
+
+void ui_direct_validate(const UiDirectForm *form, const UiDirectAdapter *adapters,
+                        int count, int selected, UiDirectValidation *out)
+{
+    wchar_t ssid[96];
+    int i, len;
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->selected = -1;
+    out->first_bad = UI_DIRECT_FIELD_NONE;
+
+    if (!form) {
+        wcscpy(out->ssid_error, L"填手机无线直连页面上显示的组名。");
+        wcscpy(out->pass_error, L"填手机建组时显示的口令。");
+        out->first_bad = UI_DIRECT_FIELD_SSID;
+    } else {
+        trim_copy(ssid, 96, form->ssid);
+        if (!ssid[0]) {
+            wcscpy(out->ssid_error, L"填手机无线直连页面上显示的组名。");
+            out->first_bad = UI_DIRECT_FIELD_SSID;
+        } else {
+            len = wide_to_utf8(ssid, out->ssid_utf8, (int)sizeof(out->ssid_utf8));
+            if (len <= 0 || len > 32) {
+                out->ssid_utf8[0] = 0;
+                wcscpy(out->ssid_error, L"组名最多 32 字节，照着手机上抄全。");
+                if (out->first_bad == UI_DIRECT_FIELD_NONE) out->first_bad = UI_DIRECT_FIELD_SSID;
+            }
+        }
+
+        if (!form->passphrase[0]) {
+            wcscpy(out->pass_error, L"填手机建组时显示的口令。");
+            if (out->first_bad == UI_DIRECT_FIELD_NONE) out->first_bad = UI_DIRECT_FIELD_PASS;
+        } else {
+            int bad_char = 0;
+            for (i = 0; form->passphrase[i]; i++) {
+                wchar_t c = form->passphrase[i];
+                if (c < 0x20 || c > 0x7E) { bad_char = 1; break; }
+            }
+            if (bad_char) {
+                wcscpy(out->pass_error, L"口令里只能有英文字母、数字和常见符号。");
+                if (out->first_bad == UI_DIRECT_FIELD_NONE) out->first_bad = UI_DIRECT_FIELD_PASS;
+            } else {
+                len = wide_to_utf8(form->passphrase, out->passphrase_utf8,
+                                   (int)sizeof(out->passphrase_utf8));
+                if (len < 8) {
+                    out->passphrase_utf8[0] = 0;
+                    wcscpy(out->pass_error, L"口令通常至少 8 位，照着手机上的抄全。");
+                    if (out->first_bad == UI_DIRECT_FIELD_NONE) out->first_bad = UI_DIRECT_FIELD_PASS;
+                } else if (len > 63) {
+                    out->passphrase_utf8[0] = 0;
+                    wcscpy(out->pass_error, L"口令通常不超过 63 位，请核对。");
+                    if (out->first_bad == UI_DIRECT_FIELD_NONE) out->first_bad = UI_DIRECT_FIELD_PASS;
+                }
+            }
+        }
+    }
+
+    if (!adapters || count <= 0) {
+        wcscpy(out->adapter_error, L"没有检测到可用的无线网卡。");
+        if (out->first_bad == UI_DIRECT_FIELD_NONE) out->first_bad = UI_DIRECT_FIELD_ADAPTER;
+    } else if (selected < 0 || selected >= count) {
+        wcscpy(out->adapter_error, L"选一块可用来加入的无线网卡。");
+        if (out->first_bad == UI_DIRECT_FIELD_NONE) out->first_bad = UI_DIRECT_FIELD_ADAPTER;
+    } else if (!adapters[selected].wireless) {
+        wcscpy(out->adapter_error, L"所选网卡不是无线网卡，不能用于加入手机组。");
+        if (out->first_bad == UI_DIRECT_FIELD_NONE) out->first_bad = UI_DIRECT_FIELD_ADAPTER;
+    } else if (adapters[selected].carries_default_route || adapters[selected].internet) {
+        wcscpy(out->adapter_error, L"所选网卡承载默认路由或正在上网，不能用于加入。");
+        if (out->first_bad == UI_DIRECT_FIELD_NONE) out->first_bad = UI_DIRECT_FIELD_ADAPTER;
+    } else {
+        out->selected = selected;
+    }
+    out->ok = (out->first_bad == UI_DIRECT_FIELD_NONE);
+}
+
+int ui_direct_adapter_selectable(const UiDirectAdapter *adapter)
+{
+    return adapter && adapter->wireless && !adapter->carries_default_route
+           && !adapter->internet;
+}
+
+void ui_direct_adapter_status(const UiDirectAdapter *adapter, wchar_t *out, int cap)
+{
+    if (!out || cap <= 0) return;
+    out[0] = 0;
+    if (!adapter) return;
+    if (!adapter->wireless)
+        set_text(out, cap, L"不可选：不是无线网卡");
+    else if (adapter->internet)
+        set_text(out, cap, L"不可选：正承载上网连接，不会自动切走");
+    else if (adapter->carries_default_route)
+        set_text(out, cap, L"不可选：承载默认路由，不会自动切走");
+    else if (adapter->band == UI_DIRECT_BAND_24_ONLY)
+        set_text(out, cap, L"仅 2.4 GHz · 请对照手机频段");
+    else
+        set_text(out, cap, L"频段无法自动判断 · 请对照手机");
+}
+
+void ui_direct_adapter_note(const UiDirectAdapter *adapter, wchar_t *out, int cap)
+{
+    if (!out || cap <= 0) return;
+    out[0] = 0;
+    if (!adapter) return;
+    if (adapter->band == UI_DIRECT_BAND_24_ONLY)
+        set_text(out, cap,
+                 L"这块网卡只支持 2.4 GHz；如果手机建的是 5 GHz 组，会加不进去。请对照手机上显示的频段。");
+    else
+        set_text(out, cap,
+                 L"MicLink 无法自动判断手机组和这块网卡的频段；请对照手机上显示的频段。");
+}
+
+const wchar_t *ui_direct_hint_text(void)
+{
+    return L"MicLink 不会自动搜索手机组；加入不会切换上网网络，也不会改动默认路由。";
+}
+
+void ui_direct_summary(const UiDirectForm *form, const UiDirectAdapter *selected_adapter,
+                       const char *local_ipv4, UiDirectSummary *out)
+{
+    wchar_t ssid[96];
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    trim_copy(ssid, 96, form ? form->ssid : L"");
+    set_text(out->ssid, 96, ssid[0] ? ssid : L"—");
+    if (form && form->passphrase[0])
+        set_text(out->pass_masked, 64, L"••••••••（连接期间收起）");
+    else
+        set_text(out->pass_masked, 64, L"—");
+    if (selected_adapter && selected_adapter->name[0])
+        set_text(out->adapter, 256, selected_adapter->name);
+    else
+        set_text(out->adapter, 256, L"—");
+    if (local_ipv4 && local_ipv4[0]) {
+        wchar_t tmp[24];
+        if (MultiByteToWideChar(CP_UTF8, 0, local_ipv4, -1, tmp, 24) > 0) {
+            tmp[23] = 0;
+            set_text(out->local_ipv4, 24, tmp);
+        } else {
+            set_text(out->local_ipv4, 24, L"—");
+        }
+    } else {
+        set_text(out->local_ipv4, 24, L"—");
+    }
+}
+
+static int has_txt(const char *haystack, const char *needle)
+{
+    return haystack && needle && strstr(haystack, needle) != NULL;
+}
+
+void ui_direct_error_view(const char *raw_error_utf8, UiErrorCopy *out)
+{
+    const char *raw = raw_error_utf8 ? raw_error_utf8 : "";
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+
+    if (has_txt(raw, "取消")) {
+        set_text(out->fact, 192, L"已经取消了本次加入。");
+        set_text(out->next, 224, L"要再次加入，点「加入手机无线直连组」。");
+        return;
+    }
+    /* 回滚失败优先：它比最初的加入失败更需要用户知道发生了什么。 */
+    if (has_txt(raw, "回滚失败") || has_txt(raw, "撤销") ||
+        (has_txt(raw, "删除") && has_txt(raw, "失败"))) {
+        set_text(out->fact, 192, L"加入失败，部分配置没恢复。");
+        set_text(out->cause, 192, L"系统拒绝撤销本次尝试的 profile 或规则。");
+        set_text(out->next, 224, L"先看「排查」的原始信息，再核对本次直连配置。");
+        return;
+    }
+    if (has_txt(raw, "WLAN 服务") || has_txt(raw, "WLAN 不可用") ||
+        has_txt(raw, "无法枚举") || has_txt(raw, "WLANAutoConfig")) {
+        set_text(out->fact, 192, L"无线服务没能加入手机组。");
+        set_text(out->cause, 192, L"WLAN 服务没运行，或无线网卡暂时不可用。");
+        set_text(out->next, 224, L"确认 WLAN 服务和无线网卡正常后重新加入。");
+        return;
+    }
+    if (has_txt(raw, "默认路由") || has_txt(raw, "不是无线网卡") ||
+        has_txt(raw, "所选接口") || has_txt(raw, "所选网卡")) {
+        set_text(out->fact, 192, L"这块网卡不能用于加入。");
+        set_text(out->cause, 192, L"它正在上网或承载默认路由，或不是无线网卡。");
+        set_text(out->next, 224, L"换一块不承载上网的无线网卡，再点「重新加入」。");
+        return;
+    }
+    if (has_txt(raw, "扫描不到") || has_txt(raw, "关联失败") ||
+        has_txt(raw, "未获得 IPv4") || has_txt(raw, "DHCP") ||
+        has_txt(raw, "加入后未取得")) {
+        set_text(out->fact, 192, L"电脑没有加入手机直连组。");
+        set_text(out->cause, 192, L"组名或口令不对、手机组关了，或网卡频段不符。");
+        set_text(out->next, 224, L"核对手机上显示的组名、口令和频段后再重试。");
+        return;
+    }
+    if (has_txt(raw, "口令") || has_txt(raw, "WPA2-PSK") || has_txt(raw, "profile XML")) {
+        set_text(out->fact, 192, L"口令和手机组对不上。");
+        set_text(out->cause, 192, L"手机拒绝了这次加入，通常是口令抄错或漏位。");
+        set_text(out->next, 224, L"照着手机上显示的口令重新输入，再点「重新加入」。");
+        return;
+    }
+    if (has_txt(raw, "添加本次尝试") || has_txt(raw, "profile") ||
+        has_txt(raw, "profile 名称") || has_txt(raw, "接口 GUID")) {
+        set_text(out->fact, 192, L"无线配置没能用于加入。");
+        set_text(out->cause, 192, L"系统拒绝了本次尝试的直连配置。");
+        set_text(out->next, 224, L"确认 WLAN 服务正常后重新加入；详情看排查。");
+        return;
+    }
+    if (has_txt(raw, "握手") || has_txt(raw, "101") || has_txt(raw, "102") ||
+        has_txt(raw, "103") || has_txt(raw, "UDP") || has_txt(raw, "媒体") ||
+        has_txt(raw, "回执") || has_txt(raw, "控制连接") || has_txt(raw, "音频") ||
+        has_txt(raw, "会话") || has_txt(raw, "引擎") || has_txt(raw, "socket") ||
+        has_txt(raw, "SOCKET") || has_txt(raw, "连接失败") || has_txt(raw, "无应答") ||
+        has_txt(raw, "被拒") || has_txt(raw, "无法确定手机")) {
+        set_text(out->fact, 192, L"已加入，但音频连接没建立。");
+        set_text(out->cause, 192, L"手机可能没停在等待画面，或控制/媒体连接失败。");
+        set_text(out->next, 224, L"确认手机在等待后点「重新加入」；详情看排查。");
+        return;
+    }
+    set_text(out->fact, 192, L"没有加入手机直连组。");
+    set_text(out->cause, 192, L"无法从系统返回确定具体原因。");
+    set_text(out->next, 224, L"核对组名、口令和网卡后点「重新加入」；详情看「排查」。");
+}
+
 UiMainState ui_main_state(const UiStateInput *in)
 {
     if (!in) return UI_MAIN_IDLE;
+    if (in->transport == TRANSPORT_MODE_DIRECT) {
+        /* 无线直连：加入阶段与引擎加入后的音频等待是两件事。加入中即使引擎
+         * 还没启动（ST_IDLE）也必须保持 CONNECTING，不能当成空闲。 */
+        if (in->direct_phase == MIC_JOIN_SESSION_JOINING) return UI_MAIN_CONNECTING;
+        if (in->direct_phase == MIC_JOIN_SESSION_ERROR) return UI_MAIN_ERROR;
+        if (in->running) {
+            if (in->engine_state == ST_STREAMING) {
+                if (in->mute) return UI_MAIN_LOCAL_MUTED;
+                if (in->frames == 0) return UI_MAIN_CONNECTED_NO_MEDIA;
+                return UI_MAIN_RECEIVING;
+            }
+            if (in->engine_state == ST_HANDSHAKE) return UI_MAIN_CONNECTED_NO_MEDIA;
+            if (in->engine_state == ST_ERROR) return UI_MAIN_ERROR;
+            return UI_MAIN_CONNECTING;
+        }
+        if (in->has_error) return UI_MAIN_ERROR;
+        if (in->driver_state != DRV_READY) return UI_MAIN_DRIVER_NOT_READY;
+        return UI_MAIN_IDLE;
+    }
     if (in->running) {
         if (in->engine_state == ST_STREAMING) {
             /* 本地静音是输出侧事实，不依赖是否已经收到媒体帧。 */
@@ -274,7 +530,7 @@ const wchar_t *ui_method_label(int transport)
 const wchar_t *ui_method_action(int transport)
 {
     switch (transport) {
-    case TRANSPORT_MODE_DIRECT: return L"加入手机直连组";
+    case TRANSPORT_MODE_DIRECT: return L"加入手机无线直连组";
     case TRANSPORT_MODE_BLUETOOTH: return L"连接蓝牙手机";
     case TRANSPORT_MODE_USB: return L"连接 USB 手机";
     default: return L"连接手机";
@@ -290,6 +546,99 @@ void ui_relay_view(const UiStateInput *in, UiRelayView *out)
     st = ui_main_state(in);
     out->state = st;
     out->neutral = 1;
+
+    if (in->transport == TRANSPORT_MODE_DIRECT) {
+        if (st == UI_MAIN_ERROR) {
+            wcscpy(out->tag, L"需要处理");
+            wcscpy(out->title, L"没有加入手机组。");
+            wcscpy(out->turn, L"你");
+            wcscpy(out->next, L"核对手机上显示的组名、口令和网卡，再点「重新加入」。");
+            out->neutral = 0;
+            return;
+        }
+        if (st == UI_MAIN_CONNECTING) {
+            wcscpy(out->tag, L"正在加入");
+            wcscpy(out->title, L"正在加入手机直连组…");
+            wcscpy(out->turn, L"电脑");
+            wcscpy(out->next, L"正在用所选无线网卡加入；保持手机停在无线直连等待画面。");
+            return;
+        }
+        if (st == UI_MAIN_CONNECTED_NO_MEDIA) {
+            wcscpy(out->tag, L"已加入 · 等待音频");
+            wcscpy(out->title, L"已加入，等待音频。");
+            wcscpy(out->turn, L"手机");
+            wcscpy(out->next, L"确认手机已点「开始采集」并在无线直连发射，再看「来自手机」有没有读数。");
+            out->neutral = 0;
+            return;
+        }
+        if (st == UI_MAIN_LOCAL_MUTED) {
+            if (in->frames == 0) {
+                wcscpy(out->tag, L"已加入 · 输出已静音");
+                wcscpy(out->title, L"电脑的输出已静音，手机还没送来声音。");
+                wcscpy(out->turn, L"电脑");
+                wcscpy(out->next, L"取消「本地静音」后，手机开始发送时声音才会写入虚拟麦克风。");
+            } else {
+                wcscpy(out->tag, L"正在接收 · 输出已静音");
+                wcscpy(out->title, L"手机还在发送，电脑的输出被静音了。");
+                wcscpy(out->turn, L"电脑");
+                wcscpy(out->next, L"取消「本地静音」后，会议软件才会重新收到声音。手机那边不用动。");
+            }
+            return;
+        }
+        if (st == UI_MAIN_RECEIVING) {
+            wcscpy(out->tag, L"正在接收");
+            wcscpy(out->title, L"正在接收声音。");
+            wcscpy(out->turn, L"电脑");
+            wcscpy(out->next, L"去会议或录音软件里，把麦克风选成「WO Mic」。听到你的声音，就算成了。");
+            return;
+        }
+        if (st == UI_MAIN_DRIVER_NOT_READY) {
+            if (in->driver_state == DRV_NEED_REBOOT) {
+                wcscpy(out->tag, L"需要重启");
+                wcscpy(out->title, L"驱动装好了，还差一次重启。");
+                wcscpy(out->turn, L"电脑");
+                wcscpy(out->next, L"重启电脑后回到这里，点「重新检查」。现在不需要再装一遍驱动。");
+            } else if (in->driver_state == DRV_INSTALLING) {
+                wcscpy(out->tag, L"驱动安装中");
+                wcscpy(out->title, L"正在安装虚拟麦克风驱动。");
+                wcscpy(out->turn, L"电脑");
+                wcscpy(out->next, L"安装程序马上会请 Windows 确认权限。装好前不用加入手机组。");
+            } else if (in->driver_state == DRV_WAIT_UAC) {
+                wcscpy(out->tag, L"等待 UAC");
+                wcscpy(out->title, L"正在等你允许安装驱动。");
+                wcscpy(out->turn, L"你");
+                out->neutral = 0;
+                wcscpy(out->next, L"在 Windows 弹出的权限提示里点「是」。没看到提示时，看看任务栏有没有闪动的盾牌。");
+            } else if (in->driver_state == DRV_WRITING) {
+                wcscpy(out->tag, L"驱动写入中");
+                wcscpy(out->title, L"正在写入虚拟麦克风驱动。");
+                wcscpy(out->turn, L"电脑");
+                wcscpy(out->next, L"不用操作。装好后，这里会变成「手机先开始，电脑再连接」。");
+            } else if (in->driver_state == DRV_ERROR) {
+                wcscpy(out->tag, L"驱动错误");
+                wcscpy(out->title, L"虚拟麦克风驱动没有正常工作。");
+                wcscpy(out->turn, L"电脑");
+                wcscpy(out->next, L"在右侧重新安装一次；仍然失败，就到「排查」里复制日志。");
+            } else if (in->driver_state == DRV_UNKNOWN) {
+                wcscpy(out->tag, L"输出未就绪 · 状态未知");
+                wcscpy(out->title, L"还无法确认驱动状态。");
+                wcscpy(out->turn, L"电脑");
+                wcscpy(out->next, L"先在右侧「输出与监听」点「重新检查」；仍然无法确认，就到「排查」里看细节。");
+            } else {
+                wcscpy(out->tag, L"输出未就绪");
+                wcscpy(out->title, L"还差驱动，声音才有地方去。");
+                wcscpy(out->turn, L"电脑");
+                wcscpy(out->next, L"先在右侧「输出与监听」里安装 WO Mic 驱动。装好后，再加入手机组。");
+            }
+            return;
+        }
+        out->neutral = 0;
+        wcscpy(out->tag, L"等手机先开始");
+        wcscpy(out->title, L"手机先开始，电脑再连接。");
+        wcscpy(out->turn, L"手机");
+        wcscpy(out->next, L"点「开始采集」并选无线直连，建立网络；再把组名和口令填到左侧，加入手机组。");
+        return;
+    }
 
     if (st == UI_MAIN_ERROR) {
         wcscpy(out->tag, L"需要处理");
@@ -391,13 +740,66 @@ void ui_relay_view(const UiStateInput *in, UiRelayView *out)
     wcscpy(out->next, L"点「开始采集」并选 Wi-Fi；把手机显示的地址填到左侧，然后连接。");
 }
 
-void ui_primary_view(const UiStateInput *in, const UiWifiValidation *wifi, UiPrimaryView *out)
+void ui_primary_view(const UiStateInput *in, const UiWifiValidation *wifi,
+                     const UiDirectValidation *direct, UiPrimaryView *out)
 {
     int err_state;
     if (!out) return;
     memset(out, 0, sizeof(*out));
     out->focus_field = UI_FIELD_NONE;
+    out->direct_focus_field = UI_DIRECT_FIELD_NONE;
     if (!in) return;
+
+    if (in->transport == TRANSPORT_MODE_DIRECT) {
+        if (in->running && in->direct_phase != MIC_JOIN_SESSION_ERROR) {
+            if (in->direct_phase == MIC_JOIN_SESSION_JOINING) {
+                out->action = UI_ACT_CANCEL;
+                wcscpy(out->label, L"取消加入");
+                wcscpy(out->helper, L"正在加入手机直连组…输入先锁着。");
+                out->enabled = 1;
+                return;
+            }
+            if (in->engine_state != ST_ERROR) {
+                out->action = UI_ACT_DISCONNECT;
+                wcscpy(out->label, L"断开连接");
+                wcscpy(out->helper, L"已加入手机组；输入已锁定。断开后可以改组名、口令或换网卡。");
+                out->enabled = 1;
+                return;
+            }
+        }
+
+        err_state = in->has_error || in->direct_phase == MIC_JOIN_SESSION_ERROR
+                    || (in->running && in->engine_state == ST_ERROR);
+        out->action = err_state ? UI_ACT_RETRY : UI_ACT_CONNECT;
+        wcscpy(out->label, err_state ? L"重新加入" : ui_method_action(in->transport));
+
+        if (in->driver_state != DRV_READY) {
+            wcscpy(out->guard, ui_driver_guard(in->driver_state));
+            out->blocked = 1;
+            return;
+        }
+        if (!direct) {
+            wcscpy(out->guard, L"先填好手机显示的组名、口令并选择无线网卡。");
+            out->blocked = 1;
+            return;
+        }
+        if (!direct->ok) {
+            UiDirectField bad = direct->first_bad == UI_DIRECT_FIELD_NONE
+                                ? UI_DIRECT_FIELD_SSID : direct->first_bad;
+            const wchar_t *e = L"";
+            if (bad == UI_DIRECT_FIELD_SSID) e = direct->ssid_error;
+            else if (bad == UI_DIRECT_FIELD_PASS) e = direct->pass_error;
+            else e = direct->adapter_error;
+            if (bad == UI_DIRECT_FIELD_SSID) swprintf(out->guard, 256, L"组名要改对：%ls", e);
+            else if (bad == UI_DIRECT_FIELD_PASS) swprintf(out->guard, 256, L"口令要改对：%ls", e);
+            else swprintf(out->guard, 256, L"%ls", e[0] ? e : L"先选一块可用来加入的无线网卡。");
+            out->direct_focus_field = bad;
+            out->blocked = 1;
+            return;
+        }
+        out->enabled = 1;
+        return;
+    }
 
     if (in->running && in->engine_state != ST_ERROR) {
         if (in->engine_state == ST_STREAMING) {

@@ -33,6 +33,8 @@ static void empty_rects(void)
     for (i = 0; i < 4; i++) SetRectEmpty(&g_lo.seg_trans[i]);
     for (i = 0; i < 3; i++) { SetRectEmpty(&g_lo.seg_rate[i]); SetRectEmpty(&g_lo.seg_buf[i]); }
     SetRectEmpty(&g_lo.ed_host); SetRectEmpty(&g_lo.ed_port); SetRectEmpty(&g_lo.ed_media);
+    SetRectEmpty(&g_lo.ed_ssid); SetRectEmpty(&g_lo.ed_pass); SetRectEmpty(&g_lo.btn_pass);
+    g_lo.adapter_row_count = 0;
     SetRectEmpty(&g_lo.btn_adv); SetRectEmpty(&g_lo.btn_conn);
     SetRectEmpty(&g_lo.btn_error_diag);
     SetRectEmpty(&g_lo.slider); SetRectEmpty(&g_lo.sw_mute); SetRectEmpty(&g_lo.sw_gainext);
@@ -56,6 +58,7 @@ static void layout_once(void)
     int doc_bottom = console_top;
     UiStateInput st;
     UiWifiValidation wifi;
+    UiDirectValidation dv;
     UiChannelView cv;
     UiOutputView ov;
     UiPrimaryView pv;
@@ -99,9 +102,10 @@ static void layout_once(void)
 
     ui_state_input(&st);
     ui_current_wifi_validation(&wifi);
+    ui_current_direct_validation(&dv);
     ui_channel_view(&st, ui_meter_phone_db(), ui_meter_signal_db(), ui_meter_peak_db(), &cv);
     ui_output_view(&st, &ov);
-    ui_primary_view(&st, &wifi, &pv);
+    ui_primary_view(&st, &wifi, &dv, &pv);
 
     /* ---------------- 01 接入 ---------------- */
     {
@@ -122,7 +126,56 @@ static void layout_once(void)
         }
         dy += sd(36) + sd(12);
 
-        if (g_ui.transport != TRANSPORT_MODE_WIFI) {
+        if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
+            if (!g_ui.running) {
+                /* 组名 */
+                dy += sd(22);
+                g_lo.ed_ssid = R4(in_l, dy, in_r, dy + sd(38));
+                dy += sd(38) + sd(4);
+                dy += dv.ssid_error[0] ? sd(20) : sd(2);
+
+                /* 口令 + 显示/隐藏 */
+                dy += sd(22);
+                {
+                    int bw = sd(54);
+                    g_lo.ed_pass = R4(in_l, dy, in_r - bw - sd(6), dy + sd(38));
+                    g_lo.btn_pass = R4(in_r - bw, dy, in_r, dy + sd(38));
+                }
+                dy += sd(38) + sd(4);
+                dy += dv.pass_error[0] ? sd(20) : sd(2);
+
+                /* 本机无线网卡候选：非无线/承载默认路由的行也列出，但不可选。 */
+                dy += sd(22);
+                {
+                    int cnt = ui_direct_adapter_count();
+                    int i;
+                    if (cnt > 8) cnt = 8;
+                    if (cnt < 0) cnt = 0;
+                    g_lo.adapter_row_count = cnt;
+                    if (cnt == 0) dy += sd(44) + sd(4);
+                    for (i = 0; i < cnt; i++) {
+                        g_lo.adapter_rows[i] = R4(in_l, dy, in_r, dy + sd(46));
+                        dy += sd(46) + sd(4);
+                    }
+                }
+                /* 频段/上网说明（与绘制共用同一组文案） */
+                {
+                    wchar_t note[320];
+                    int sel = ui_direct_selected_index();
+                    note[0] = 0;
+                    if (sel >= 0) {
+                        UiDirectAdapter a;
+                        ui_direct_adapter_get(sel, &a);
+                        ui_direct_adapter_note(&a, note, 320);
+                    }
+                    if (note[0]) dy += ui_text_wrap_h(note, inner, 14, FW_NORMAL, 0) + sd(4);
+                    dy += ui_text_wrap_h(ui_direct_hint_text(), inner, 14, FW_NORMAL, 0) + sd(6);
+                }
+            } else {
+                /* 连接期间只读摘要（4 行，与 Wi-Fi 摘要同高） */
+                dy += sd(150) + sd(6) + sd(22) + sd(4);
+            }
+        } else if (g_ui.transport != TRANSPORT_MODE_WIFI) {
             /* 其他方式由后续票接入：只留诚实占位，不画假字段。 */
             dy += sd(92);
         } else if (!g_ui.running) {
@@ -170,9 +223,10 @@ static void layout_once(void)
         }
 
         if (!g_ui.running && st.has_error) {
-            g_lo.btn_error_diag = R4(in_l + sd(12), dy + sd(118) - sd(30),
-                                     in_l + sd(92), dy + sd(118) - sd(8));
-            dy += sd(118) + sd(8);
+            int card_h = g_ui.transport == TRANSPORT_MODE_DIRECT ? sd(150) : sd(118);
+            g_lo.btn_error_diag = R4(in_l + sd(12), dy + card_h - sd(30),
+                                     in_l + sd(92), dy + card_h - sd(8));
+            dy += card_h + sd(8);
         }
 
         /* 唯一主操作 */
@@ -332,6 +386,18 @@ int ui_hit_test(int x, int y)
     if (g_ui.running && g_ui.st.state == ST_STREAMING && PtInRect(&g_lo.sw_mute, p)) return ID_MUTE;
 
     if (!g_ui.running) {
+        if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
+            if (!IsRectEmpty(&g_lo.btn_pass) && PtInRect(&g_lo.btn_pass, p))
+                return ID_PASS_TOGGLE;
+            for (i = 0; i < g_lo.adapter_row_count && i < 8; i++) {
+                UiDirectAdapter a;
+                ui_direct_adapter_get(i, &a);
+                if (ui_direct_adapter_selectable(&a) &&
+                    !IsRectEmpty(&g_lo.adapter_rows[i]) &&
+                    PtInRect(&g_lo.adapter_rows[i], p))
+                    return ID_ADAPTER0 + i;
+            }
+        }
         for (i = 0; i < 4; i++)
             if (!IsRectEmpty(&g_lo.seg_trans[i]) && PtInRect(&g_lo.seg_trans[i], p))
                 return ID_TRANS0 + i;

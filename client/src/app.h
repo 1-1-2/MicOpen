@@ -374,6 +374,7 @@ typedef struct { char text[LOG_LEN]; wchar_t ts[16]; int kind; } LogLine;
 typedef struct {
     HWND  hwnd;
     HWND  edit_host, edit_port, edit_media;
+    HWND  edit_ssid, edit_pass;
     HBRUSH br_card;
     HBRUSH br_sunken;           /* 输入框底色刷（= paper_hi，随主题重建） */
     UINT  dpi;
@@ -397,6 +398,11 @@ typedef struct {
     wchar_t form_host[256];    /* Wi-Fi 表单值（EDIT 控件的同源快照） */
     wchar_t form_port[32];
     wchar_t form_media[32];
+    wchar_t form_ssid[96];     /* 无线直连表单值（EDIT 控件的同源快照） */
+    wchar_t form_pass[96];
+    int   direct_show_pass;    /* 口令输入框当前是否明文显示 */
+    int   direct_sel;          /* 当前选中的网卡下标（main.c 的候选缓存） */
+    char  direct_error[256];   /* 最近一次加入失败的原始原因（只给映射/排查，无口令） */
     int   stat_half;           /* 500ms 节拍计数 */
     LogLine logs[LOG_LINES];
     int   log_head, log_count;
@@ -424,6 +430,9 @@ enum {
     ID_BUF0, ID_BUF1, ID_BUF2,
     ID_DIAG, ID_DIAG_CLOSE, ID_COPYLOG, ID_CLEARLOG, ID_PAUSELOG, ID_LOG_SCROLL,
     ID_SCROLL_H, ID_SCROLL_V,
+    ID_PASS_TOGGLE,
+    ID_ADAPTER0, ID_ADAPTER1, ID_ADAPTER2, ID_ADAPTER3,
+    ID_ADAPTER4, ID_ADAPTER5, ID_ADAPTER6, ID_ADAPTER7,
     ID_MAX_
 };
 

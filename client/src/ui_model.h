@@ -8,6 +8,7 @@
 #define MICLINK_UI_MODEL_H
 
 #include "app.h"
+#include "join_session.h"
 
 /* 主状态（04 顶部接力句与输出卡共用这一份分类） */
 typedef enum {
@@ -35,6 +36,20 @@ typedef enum {
 } UiWifiField;
 
 typedef enum {
+    UI_DIRECT_FIELD_NONE = 0,
+    UI_DIRECT_FIELD_SSID,
+    UI_DIRECT_FIELD_PASS,
+    UI_DIRECT_FIELD_ADAPTER
+} UiDirectField;
+
+/* 无线直连网卡频段提示：只有能确定“仅 2.4 GHz”时才给提示；其余一律
+ * 未知（绝不声称已兼容手机组频段）。 */
+typedef enum {
+    UI_DIRECT_BAND_UNKNOWN = 0,
+    UI_DIRECT_BAND_24_ONLY = 1
+} UiDirectBand;
+
+typedef enum {
     UI_OUT_WAITING_CONNECT = 0,
     UI_OUT_WAITING_MEDIA,
     UI_OUT_WRITING,
@@ -56,6 +71,9 @@ typedef struct {
     int device_ready;              /* 引擎报告虚拟麦克风可写 */
     int monitor_wanted;
     int monitor_active;
+    int direct_phase;              /* MIC_JOIN_SESSION_*（仅无线直连；其它方式为 0） */
+    int direct_canceled;           /* 上一次加入被用户取消 */
+    char direct_local_ipv4[16];    /* 本次加入得到的 P2P 本机地址（未知为空） */
 } UiStateInput;
 
 typedef struct {
@@ -86,6 +104,45 @@ typedef struct {
     int media_port;                /* ok 时：0 = 留空（随机） */
 } UiWifiValidation;
 
+/* 无线直连（手机建组、电脑加入）表单与网卡候选；纯输入，不是连接事实。 */
+typedef struct {
+    wchar_t ssid[96];
+    wchar_t passphrase[96];
+    int show_passphrase;           /* 仅影响输入框显示，不改变校验 */
+} UiDirectForm;
+
+typedef struct {
+    wchar_t name[256];
+    int wireless;
+    int carries_default_route;
+    int internet;
+    int band;                      /* UiDirectBand */
+} UiDirectAdapter;
+
+typedef struct {
+    wchar_t ssid_error[128];
+    wchar_t pass_error[128];
+    wchar_t adapter_error[160];
+    int ok;
+    UiDirectField first_bad;
+    char ssid_utf8[64];            /* 校验通过（trim 后）可交给加入内核的组名 */
+    char passphrase_utf8[64];      /* 校验通过的口令；只在内存，不落盘/不写日志 */
+    int selected;                  /* 校验通过的网卡下标；-1 表示无 */
+} UiDirectValidation;
+
+typedef struct {
+    wchar_t ssid[96];
+    wchar_t pass_masked[64];
+    wchar_t adapter[256];
+    wchar_t local_ipv4[24];
+} UiDirectSummary;
+
+typedef struct {
+    wchar_t fact[192];
+    wchar_t cause[192];
+    wchar_t next[224];
+} UiErrorCopy;
+
 typedef struct {
     UiPrimaryAction action;
     wchar_t label[40];
@@ -94,6 +151,7 @@ typedef struct {
     int enabled;                   /* 是否可点（校验不通过时为 0，点击仍会定位错误字段） */
     int blocked;                   /* 被门控/字段错误/未接入的方式拦住 */
     UiWifiField focus_field;       /* 字段错误时焦点应回到哪一格 */
+    UiDirectField direct_focus_field; /* 无线直连字段错误时焦点应回到哪一格 */
 } UiPrimaryView;
 
 typedef struct {
@@ -121,10 +179,19 @@ typedef struct {
 } UiOutputView;
 
 void ui_wifi_validate(const UiWifiForm *form, UiWifiValidation *out);
+void ui_direct_validate(const UiDirectForm *form, const UiDirectAdapter *adapters,
+                        int count, int selected, UiDirectValidation *out);
+int  ui_direct_adapter_selectable(const UiDirectAdapter *adapter);
+void ui_direct_adapter_status(const UiDirectAdapter *adapter, wchar_t *out, int cap);
+void ui_direct_adapter_note(const UiDirectAdapter *adapter, wchar_t *out, int cap);
+const wchar_t *ui_direct_hint_text(void);
+void ui_direct_summary(const UiDirectForm *form, const UiDirectAdapter *selected_adapter,
+                       const char *local_ipv4, UiDirectSummary *out);
+void ui_direct_error_view(const char *raw_error_utf8, UiErrorCopy *out);
 UiMainState ui_main_state(const UiStateInput *in);
 void ui_relay_view(const UiStateInput *in, UiRelayView *out);
 void ui_primary_view(const UiStateInput *in, const UiWifiValidation *wifi,
-                     UiPrimaryView *out);
+                     const UiDirectValidation *direct, UiPrimaryView *out);
 void ui_channel_view(const UiStateInput *in, float phone_db, float signal_db,
                      float peak_db, UiChannelView *out);
 void ui_output_view(const UiStateInput *in, UiOutputView *out);

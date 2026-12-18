@@ -13,6 +13,7 @@
 #include "ui_model.h"
 #include "ui_voicemeter.h"
 #include "ui_help.h"
+#include "join_session.h"
 #include "cli.h"
 #include "drvinst.h"
 #include "drvbridge.h"
@@ -30,6 +31,8 @@
 Ui g_ui;
 static int g_dirty;
 static CliArgs g_args;
+static UiDirectAdapter g_direct_adapters[16];
+static int g_direct_count;
 
 /* ---------------------------------------------------------------- 日志回调 */
 static void eng_log_cb(const char *line, int kind)
@@ -80,6 +83,13 @@ void ui_state_input(UiStateInput *out)
     out->device_ready = (g_ui.st.device_ok || g_ui.st.dev_handshake_ok) ? 1 : 0;
     out->monitor_wanted = g_ui.monitor;
     out->monitor_active = g_ui.mon.active;
+    if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
+        MicJoinSessionStatus js;
+        mic_join_session_status(&js);
+        out->direct_phase = js.phase;
+        out->direct_canceled = js.canceled;
+        snprintf(out->direct_local_ipv4, sizeof(out->direct_local_ipv4), "%s", js.local_ipv4);
+    }
 }
 
 void ui_current_wifi_validation(UiWifiValidation *out)
@@ -94,11 +104,94 @@ void ui_current_wifi_validation(UiWifiValidation *out)
     ui_wifi_validate(&f, out);
 }
 
+/* ------------------------------------------------------- 无线直连表单/候选缓存 */
+
+int ui_direct_adapter_count(void) { return g_direct_count; }
+int ui_direct_selected_index(void) { return g_ui.direct_sel; }
+
+void ui_direct_adapter_get(int index, UiDirectAdapter *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (index >= 0 && index < g_direct_count) *out = g_direct_adapters[index];
+}
+
+static void build_direct_form(UiDirectForm *f)
+{
+    memset(f, 0, sizeof(*f));
+    wcsncpy(f->ssid, g_ui.form_ssid, 95); f->ssid[95] = 0;
+    wcsncpy(f->passphrase, g_ui.form_pass, 95); f->passphrase[95] = 0;
+    f->show_passphrase = g_ui.direct_show_pass;
+}
+
+void ui_current_direct_validation(UiDirectValidation *out)
+{
+    UiDirectForm f;
+    build_direct_form(&f);
+    ui_direct_validate(&f, g_direct_adapters, g_direct_count, g_ui.direct_sel, out);
+}
+
+void ui_current_direct_summary(UiDirectSummary *out, const char *local_ipv4)
+{
+    UiDirectForm f;
+    build_direct_form(&f);
+    if (g_ui.direct_sel >= 0 && g_ui.direct_sel < g_direct_count)
+        ui_direct_summary(&f, &g_direct_adapters[g_ui.direct_sel], local_ipv4, out);
+    else
+        ui_direct_summary(&f, NULL, local_ipv4, out);
+}
+
+/* 列出无线 + 有线物理网卡及频段提示；不打开 WLAN 连接、不修改任何网络配置。
+ * 只有无线且不承载默认路由/上网的网卡可选；选择保持按网卡名，失效则自动选第一块可用无线网卡。 */
+static void refresh_direct_adapters(void)
+{
+    MicJoinIface list[16];
+    wchar_t keep_name[256];
+    int n, i, outn = 0, keep = g_ui.direct_sel;
+    keep_name[0] = 0;
+    if (keep >= 0 && keep < g_direct_count)
+        wcsncpy(keep_name, g_direct_adapters[keep].name, 255), keep_name[255] = 0;
+    n = mic_join_enum_all(list, 16);
+    if (n < 0) n = 0;
+    memset(g_direct_adapters, 0, sizeof(g_direct_adapters));
+    for (i = 0; i < n && outn < 16; i++) {
+        UiDirectAdapter *a = &g_direct_adapters[outn];
+        if (MultiByteToWideChar(CP_UTF8, 0, list[i].name, -1, a->name, 256) <= 0) continue;
+        a->name[255] = 0;
+        a->wireless = list[i].wireless ? 1 : 0;
+        a->carries_default_route = list[i].carries_default_route ? 1 : 0;
+        a->internet = list[i].internet ? 1 : 0;
+        a->band = UI_DIRECT_BAND_UNKNOWN;
+        if (a->wireless && mic_join_band_hint(list[i].guid) == MIC_JOIN_BAND_24_ONLY)
+            a->band = UI_DIRECT_BAND_24_ONLY;
+        outn++;
+    }
+    g_direct_count = outn;
+    g_ui.direct_sel = -1;
+    if (keep_name[0]) {
+        for (i = 0; i < g_direct_count; i++)
+            if (wcscmp(g_direct_adapters[i].name, keep_name) == 0 &&
+                ui_direct_adapter_selectable(&g_direct_adapters[i])) {
+                g_ui.direct_sel = i;
+                break;
+            }
+    }
+    if (g_ui.direct_sel < 0) {
+        for (i = 0; i < g_direct_count; i++)
+            if (ui_direct_adapter_selectable(&g_direct_adapters[i])) {
+                g_ui.direct_sel = i;
+                break;
+            }
+    }
+}
+
 static void form_sync_from_controls(void)
 {
     if (g_ui.edit_host) GetWindowTextW(g_ui.edit_host, g_ui.form_host, 256);
     if (g_ui.edit_port) GetWindowTextW(g_ui.edit_port, g_ui.form_port, 32);
     if (g_ui.edit_media) GetWindowTextW(g_ui.edit_media, g_ui.form_media, 32);
+    if (g_ui.edit_ssid) GetWindowTextW(g_ui.edit_ssid, g_ui.form_ssid, 96);
+    if (g_ui.edit_pass) GetWindowTextW(g_ui.edit_pass, g_ui.form_pass, 96);
 }
 
 /* ---------------------------------------------------------------- 输入框摆放 */
@@ -150,6 +243,7 @@ static void show_edit(HWND h, int show, RECT box)
 static void place_edits(void)
 {
     int base = !g_ui.running && g_ui.transport == TRANSPORT_MODE_WIFI;
+    int base_direct = !g_ui.running && g_ui.transport == TRANSPORT_MODE_DIRECT;
     int dg = g_ui.diag_open && !IsRectEmpty(&g_lo.diag_panel);
     show_edit(g_ui.edit_host, base && rect_onscreen(g_lo.ed_host) &&
               !(dg && rect_overlap(g_lo.ed_host, g_lo.diag_panel)), g_lo.ed_host);
@@ -157,6 +251,10 @@ static void place_edits(void)
               !(dg && rect_overlap(g_lo.ed_port, g_lo.diag_panel)), g_lo.ed_port);
     show_edit(g_ui.edit_media, base && g_ui.advanced_open && rect_onscreen(g_lo.ed_media) &&
               !(dg && rect_overlap(g_lo.ed_media, g_lo.diag_panel)), g_lo.ed_media);
+    show_edit(g_ui.edit_ssid, base_direct && rect_onscreen(g_lo.ed_ssid) &&
+              !(dg && rect_overlap(g_lo.ed_ssid, g_lo.diag_panel)), g_lo.ed_ssid);
+    show_edit(g_ui.edit_pass, base_direct && rect_onscreen(g_lo.ed_pass) &&
+              !(dg && rect_overlap(g_lo.ed_pass, g_lo.diag_panel)), g_lo.ed_pass);
 }
 
 static void focus_field(UiWifiField field)
@@ -169,6 +267,21 @@ static void focus_field(UiWifiField field)
     if (field == UI_FIELD_HOST) target = g_ui.edit_host;
     else if (field == UI_FIELD_PORT) target = g_ui.edit_port;
     else if (field == UI_FIELD_MEDIA) target = g_ui.edit_media;
+    if (target && IsWindowVisible(target)) {
+        SetFocus(target);
+        SendMessageW(target, EM_SETSEL, 0, -1);
+    }
+    g_dirty = 1;
+}
+
+static void focus_direct_field(UiDirectField field)
+{
+    HWND target = NULL;
+    if (field == UI_DIRECT_FIELD_NONE) return;
+    ui_layout_compute();
+    place_edits();
+    if (field == UI_DIRECT_FIELD_SSID) target = g_ui.edit_ssid;
+    else if (field == UI_DIRECT_FIELD_PASS) target = g_ui.edit_pass;
     if (target && IsWindowVisible(target)) {
         SetFocus(target);
         SendMessageW(target, EM_SETSEL, 0, -1);
@@ -219,10 +332,85 @@ static int connect_session(void)
     return 1;
 }
 
+/* 手机建组、电脑加入：只用表单里的组名/口令与所选无线网卡，经 join_session
+ * 完成 WPA2-PSK 加入和 P2P 地址绑定；口令只在内存，绝不写日志。 */
+static int start_direct_join(void)
+{
+    UiDirectValidation v;
+    MicJoinSessionConfig cfg;
+    char err[256] = {0};
+    if (g_ui.running || g_ui.transport != TRANSPORT_MODE_DIRECT) return 0;
+    if (g_ui.drv.state != DRV_READY) return 0;
+    ui_current_direct_validation(&v);
+    if (!v.ok) {
+        focus_direct_field(v.first_bad);
+        g_dirty = 1;
+        return 0;
+    }
+    if (v.selected < 0 || v.selected >= g_direct_count) return 0;
+    mic_join_session_config_init(&cfg);
+    snprintf(cfg.ssid, sizeof(cfg.ssid), "%s", v.ssid_utf8);
+    snprintf(cfg.passphrase, sizeof(cfg.passphrase), "%s", v.passphrase_utf8);
+    if (!WideCharToMultiByte(CP_UTF8, 0, g_direct_adapters[v.selected].name, -1,
+                             cfg.interface_name, (int)sizeof(cfg.interface_name), NULL, NULL)) {
+        SecureZeroMemory(cfg.passphrase, sizeof(cfg.passphrase));
+        snprintf(g_ui.direct_error, sizeof(g_ui.direct_error), "%s", "所选网卡名称无法转换");
+        ui_log_add("所选网卡名称无法转换", 1);
+        g_ui.error = 1;
+        g_dirty = 1;
+        return 0;
+    }
+    /* 无线直连第一版不暴露端口/采样率表单：沿用已验证的默认值，仅本地增益与灌音方式跟随会话。 */
+    cfg.gain_db10 = g_ui.gain_db10;
+    cfg.feed = g_args.feed_write ? DEV_FEED_WRITE : DEV_FEED_IOCTL;
+    g_ui.error = 0;
+    g_ui.direct_error[0] = 0;
+    if (!mic_join_session_start(&cfg, err, sizeof(err))) {
+        SecureZeroMemory(cfg.passphrase, sizeof(cfg.passphrase));
+        snprintf(g_ui.direct_error, sizeof(g_ui.direct_error), "%s",
+                 err[0] ? err : "无法开始加入手机组");
+        ui_log_add(g_ui.direct_error, 1);
+        g_ui.error = 1;
+        g_dirty = 1;
+        return 0;
+    }
+    {
+        char line[480];
+        snprintf(line, sizeof(line), "正在加入手机无线直连组：%s（%s）",
+                 cfg.ssid, cfg.interface_name);
+        ui_log_add(line, 0);
+    }
+    SecureZeroMemory(cfg.passphrase, sizeof(cfg.passphrase));
+    g_ui.running = 1;
+    g_ui.error = 0;
+    ui_meter_reset();
+    eng_snapshot(&g_ui.st);
+    g_ui.st_disp = g_ui.st;
+    g_dirty = 1;
+    return 1;
+}
+
 /* 唯一主操作：连接/重试、取消、断开都从现有状态派生后走这里。 */
 static void toggle_connection(void)
 {
     if (g_ui.running) {
+        if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
+            MicJoinSessionStatus before;
+            int was_active;
+            mic_join_session_status(&before);
+            was_active = before.phase == MIC_JOIN_SESSION_ACTIVE
+                         || g_ui.st.state == ST_HANDSHAKE
+                         || g_ui.st.state == ST_STREAMING;
+            mic_join_session_stop(); /* 取消/断开; worker 停止引擎并只回滚本次尝试 */
+            g_ui.running = 0;
+            g_ui.error = 0;
+            g_ui.direct_error[0] = 0;
+            if (g_ui.mute) { g_ui.mute = 0; eng_set_mute(0); }
+            ui_log_add(was_active ? "已断开无线直连" : "已取消加入", 0);
+            refresh_direct_adapters();
+            g_dirty = 1;
+            return;
+        }
         int was_streaming = (g_ui.st.state == ST_STREAMING);
         eng_stop();
         g_ui.running = 0;
@@ -233,6 +421,11 @@ static void toggle_connection(void)
         }
         ui_log_add(was_streaming ? "已断开连接" : "已取消连接", 0);
         g_dirty = 1;
+        return;
+    }
+    if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
+        if (g_ui.drv.state != DRV_READY) return;
+        start_direct_join();
         return;
     }
     if (g_ui.transport != TRANSPORT_MODE_WIFI) return;
@@ -470,9 +663,41 @@ void ui_on_click(int id, int x, int y)
         if (!g_ui.running) {
             int nt = id - ID_TRANS0;
             if (nt != g_ui.transport) {
+                if (g_ui.transport == TRANSPORT_MODE_DIRECT) mic_join_session_stop();
                 g_ui.transport = nt;
                 g_ui.error = 0;
+                g_ui.direct_error[0] = 0;
+                if (nt == TRANSPORT_MODE_DIRECT) refresh_direct_adapters();
                 ui_log_add("已切换连接方式", 0);
+            }
+        }
+        break;
+    case ID_PASS_TOGGLE:
+        if (!g_ui.running && g_ui.transport == TRANSPORT_MODE_DIRECT) {
+            g_ui.direct_show_pass = !g_ui.direct_show_pass;
+            if (g_ui.edit_pass) {
+                SendMessageW(g_ui.edit_pass, EM_SETPASSWORDCHAR,
+                             g_ui.direct_show_pass ? 0 : (WPARAM)0x25CF, 0);
+                InvalidateRect(g_ui.edit_pass, NULL, TRUE);
+            }
+        }
+        break;
+    case ID_ADAPTER0: case ID_ADAPTER1: case ID_ADAPTER2: case ID_ADAPTER3:
+    case ID_ADAPTER4: case ID_ADAPTER5: case ID_ADAPTER6: case ID_ADAPTER7:
+        if (!g_ui.running && g_ui.transport == TRANSPORT_MODE_DIRECT) {
+            int idx = id - ID_ADAPTER0;
+            if (idx >= 0 && idx < g_direct_count &&
+                ui_direct_adapter_selectable(&g_direct_adapters[idx]) &&
+                g_ui.direct_sel != idx) {
+                char name_utf8[256], line[384];
+                g_ui.direct_sel = idx;
+                g_ui.error = 0;
+                g_ui.direct_error[0] = 0;
+                if (WideCharToMultiByte(CP_UTF8, 0, g_direct_adapters[idx].name, -1,
+                                        name_utf8, (int)sizeof(name_utf8), NULL, NULL) > 0) {
+                    snprintf(line, sizeof(line), "无线直连加入网卡：%s", name_utf8);
+                    ui_log_add(line, 0);
+                }
             }
         }
         break;
@@ -619,6 +844,12 @@ static unsigned long layout_signature(void)
     s |= (unsigned long)(cv.note_strong ? 1 : 0) << 21;
     s |= (unsigned long)(g_ui.st.state == ST_STREAMING && g_ui.mute ? 1 : 0) << 22;
     s |= (unsigned long)(ov.state & 7) << 23;
+    if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
+        MicJoinSessionStatus js;
+        mic_join_session_status(&js);
+        s |= (unsigned long)(js.phase & 7) << 26;
+        s |= (unsigned long)(js.engine_started ? 1 : 0) << 29;
+    }
     return s;
 }
 
@@ -635,6 +866,11 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         wcscpy(g_ui.form_host, L"192.168.1.100");
         wcscpy(g_ui.form_port, L"8125");
         g_ui.form_media[0] = 0;
+        wcscpy(g_ui.form_ssid, L"");
+        wcscpy(g_ui.form_pass, L"");
+        g_ui.direct_show_pass = 0;
+        g_ui.direct_sel = -1;
+        g_ui.direct_error[0] = 0;
         rebuild_brushes();
         if (GetEnvironmentVariableW(L"MICLINK_SHOW_HELP", NULL, 0) > 0)
             PostMessageW(hwnd, WM_APP + 3, 0, 0);
@@ -644,17 +880,27 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_LEFT, 0, 0, 10, 10, hwnd, (HMENU)101, NULL, NULL);
         g_ui.edit_media = CreateWindowExW(0, L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_LEFT, 0, 0, 10, 10, hwnd, (HMENU)102, NULL, NULL);
+        g_ui.edit_ssid = CreateWindowExW(0, L"EDIT", L"",
+            WS_CHILD | ES_AUTOHSCROLL | ES_LEFT, 0, 0, 10, 10, hwnd, (HMENU)103, NULL, NULL);
+        g_ui.edit_pass = CreateWindowExW(0, L"EDIT", L"",
+            WS_CHILD | ES_AUTOHSCROLL | ES_LEFT | ES_PASSWORD, 0, 0, 10, 10, hwnd, (HMENU)104, NULL, NULL);
         SetWindowTheme(g_ui.edit_host, L" ", L" ");
         SetWindowTheme(g_ui.edit_port, L" ", L" ");
         SetWindowTheme(g_ui.edit_media, L" ", L" ");
+        SetWindowTheme(g_ui.edit_ssid, L" ", L" ");
+        SetWindowTheme(g_ui.edit_pass, L" ", L" ");
         {
             HFONT f = ui_font(16, FW_NORMAL, 1);
             SendMessageW(g_ui.edit_host, WM_SETFONT, (WPARAM)f, TRUE);
             SendMessageW(g_ui.edit_port, WM_SETFONT, (WPARAM)f, TRUE);
             SendMessageW(g_ui.edit_media, WM_SETFONT, (WPARAM)f, TRUE);
+            SendMessageW(g_ui.edit_ssid, WM_SETFONT, (WPARAM)f, TRUE);
+            SendMessageW(g_ui.edit_pass, WM_SETFONT, (WPARAM)f, TRUE);
             SendMessageW(g_ui.edit_host, EM_SETLIMITTEXT, 255, 0);
             SendMessageW(g_ui.edit_port, EM_SETLIMITTEXT, 15, 0);
             SendMessageW(g_ui.edit_media, EM_SETLIMITTEXT, 15, 0);
+            SendMessageW(g_ui.edit_ssid, EM_SETLIMITTEXT, 64, 0);
+            SendMessageW(g_ui.edit_pass, EM_SETLIMITTEXT, 63, 0);
         }
         monitor_init();
         if (GetEnvironmentVariableW(L"MICLINK_SHOW_MONITOR", NULL, 0) > 0)
@@ -673,9 +919,13 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_PAINT: paint(hwnd); return 0;
     case WM_COMMAND: {
         int id = LOWORD(wp), code = HIWORD(wp);
-        if (code == EN_CHANGE && (id == 100 || id == 101 || id == 102)) {
+        if (code == EN_CHANGE && (id == 100 || id == 101 || id == 102 ||
+                                  id == 103 || id == 104)) {
             form_sync_from_controls();
-            if (g_ui.error) g_ui.error = 0;
+            if (g_ui.error) {
+                g_ui.error = 0;
+                g_ui.direct_error[0] = 0;
+            }
             ui_layout_compute();
             place_edits();
             g_dirty = 1;
@@ -696,7 +946,31 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             g_dirty = 1;
         }
         g_ui.st = st;
-        if (g_ui.running && (st.state == ST_IDLE || st.state == ST_ERROR)) {
+        if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
+            if (g_ui.running) {
+                MicJoinSessionStatus js;
+                mic_join_session_status(&js);
+                if (js.phase == MIC_JOIN_SESSION_ERROR) {
+                    snprintf(g_ui.direct_error, sizeof(g_ui.direct_error), "%s",
+                             js.error[0] ? js.error : "无线直连加入失败");
+                    ui_log_add(js.error[0] ? js.error : "无线直连加入失败", 1);
+                    mic_join_session_stop(); /* worker 已终态：回收并清空状态；错误另存供界面映射 */
+                    g_ui.running = 0;
+                    g_ui.error = 1;
+                    if (g_ui.mute) { g_ui.mute = 0; eng_set_mute(0); }
+                    refresh_direct_adapters();
+                    g_dirty = 1;
+                } else if (js.phase == MIC_JOIN_SESSION_IDLE) {
+                    /* 对端正常关闭或 worker 自行结束（非用户断开路径）。 */
+                    mic_join_session_stop();
+                    g_ui.running = 0;
+                    if (g_ui.mute) { g_ui.mute = 0; eng_set_mute(0); }
+                    ui_log_add("无线直连会话已结束", 0);
+                    refresh_direct_adapters();
+                    g_dirty = 1;
+                }
+            }
+        } else if (g_ui.running && (st.state == ST_IDLE || st.state == ST_ERROR)) {
             g_ui.running = 0;
             g_ui.error = (st.state == ST_ERROR) ? 1 : g_ui.error;
             if (st.state == ST_ERROR) ui_log_add(st.last_error, 1);
@@ -878,7 +1152,8 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             else if (g_ui.diag_open) { g_ui.diag_open = 0; ui_layout_compute(); place_edits(); InvalidateRect(hwnd, NULL, FALSE); }
         }
         if (wp == VK_RETURN && GetFocus() != g_ui.edit_host && GetFocus() != g_ui.edit_port &&
-            GetFocus() != g_ui.edit_media)
+            GetFocus() != g_ui.edit_media && GetFocus() != g_ui.edit_ssid &&
+            GetFocus() != g_ui.edit_pass)
             toggle_connection();
         if (wp == 'C' && (GetKeyState(VK_CONTROL) & 0x8000)) {
             if (ui_log_copy_all()) ui_log_add("事件已全部复制到剪贴板", 2);
@@ -918,6 +1193,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_DESTROY:
         KillTimer(hwnd, 1);
+        mic_join_session_stop();
         eng_stop();
         monitor_shutdown();
         devio_close();
@@ -1075,6 +1351,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE prev, LPSTR cmd, int show)
 
     cli_apply_to_ui(&g_args);
     form_sync_from_controls();
+    if (g_ui.transport == TRANSPORT_MODE_DIRECT) refresh_direct_adapters();
 
     drv_detect(&g_ui.drv, 1);
     if (g_ui.drv.state == DRV_READY) {

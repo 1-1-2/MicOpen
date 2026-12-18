@@ -26,6 +26,9 @@ typedef struct {
     /* 接入栏交互区 */
     RECT seg_trans[4];
     RECT ed_host, ed_port, ed_media;
+    RECT ed_ssid, ed_pass, btn_pass;
+    RECT adapter_rows[8];
+    int  adapter_row_count;
     RECT btn_adv;
     RECT seg_rate[3], seg_buf[3];
     RECT btn_conn;
@@ -66,5 +69,10 @@ int  ui_hit_test(int x, int y);
  * 从当前表单快照构造 Wi-Fi 校验。它们只读当前状态，不保存第二套事实。 */
 void ui_state_input(UiStateInput *out);
 void ui_current_wifi_validation(UiWifiValidation *out);
+void ui_current_direct_validation(UiDirectValidation *out);
+int  ui_direct_adapter_count(void);
+int  ui_direct_selected_index(void);
+void ui_direct_adapter_get(int index, UiDirectAdapter *out);
+void ui_current_direct_summary(UiDirectSummary *out, const char *local_ipv4);
 
 #endif /* MICLINK_UI_LAYOUT_H */
