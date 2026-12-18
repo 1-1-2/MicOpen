@@ -291,23 +291,39 @@ def ensure_debug_tone(want):
     wait_text("声音怎么采")
     r = scroll_until_text("调试音", max_swipes=6)
     # 调试音行是唯一包含「用 440 Hz 测试音代替麦克风」的可勾选行。
-    node = None
-    for n in nodes(r):
-        if n.get("checkable") == "true" and "440 Hz" in blob(n):
-            node = n
-            break
-    if node is None:
-        for n in nodes(r):
+    def find_tone_node(root):
+        for n in nodes(root):
+            if n.get("checkable") == "true" and "440 Hz" in blob(n):
+                return n
+        for n in nodes(root):
             if n.get("checkable") == "true" and "调试音" in blob(n):
-                node = n
-                break
+                return n
+        return None
+
+    node = find_tone_node(r)
+    # 「调试音」标题可能先于开关行进入可访问树；继续向下滚，直到可勾选行出现。
+    for _ in range(4):
+        if node is not None:
+            break
+        shell("input", "swipe", "540", "1700", "540", "900", "300")
+        time.sleep(0.5)
+        r = dump("debug-tone-row")
+        node = find_tone_node(r)
     assert node is not None, f"debug tone switch not found: {texts(r)}"
     current = node.get("checked") == "true"
     if current != want:
         tap_node(node)
         time.sleep(0.6)
-        r = scroll_until_text("调试音", max_swipes=3)
-        node = next(n for n in nodes(r) if n.get("checkable") == "true" and "440 Hz" in blob(n))
+        r = dump("debug-tone-after")
+        node = find_tone_node(r)
+        for _ in range(3):
+            if node is not None:
+                break
+            shell("input", "swipe", "540", "1700", "540", "900", "300")
+            time.sleep(0.5)
+            r = dump("debug-tone-after-scroll")
+            node = find_tone_node(r)
+        assert node is not None, f"debug tone switch missing after toggle: {texts(r)}"
         assert (node.get("checked") == "true") == want, "debug tone switch did not toggle"
     key("KEYCODE_BACK")
     wait_text("声音怎么采", present=False)
