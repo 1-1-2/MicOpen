@@ -14,6 +14,7 @@
 #include "ui_diag.h"
 #include "ui_voicemeter.h"
 #include "ui_help.h"
+#include "ui_a11y.h"
 #include "join_session.h"
 #include "startup.h"
 #include "cli.h"
@@ -25,6 +26,7 @@
 #include <windowsx.h>
 #include <uxtheme.h>
 #include <shellapi.h>
+#include <ole2.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -50,6 +52,10 @@ static int g_session_established;  /* 本次会话已经到达握手/接通的�
 static int g_startup_attempt_active; /* 启动时那次唯一自动连接正在进行 */
 static int g_startup_auto_done;
 static StartupOnce g_startup_once;
+static int g_dpi_override;          /* MICLINK_DPI 固定逻辑布局（截图/验收用） */
+static int g_ole_ok;
+
+static void toggle_connection(void);
 
 static uint64_t ui_now_ms(void) { return (uint64_t)GetTickCount64(); }
 
@@ -560,6 +566,349 @@ static void place_edits(void)
     show_edit(g_ui.edit_bt, bt_edit && rect_onscreen(g_lo.ed_bt) &&
               !(dg && rect_overlap(g_lo.ed_bt, g_lo.diag_panel)), g_lo.ed_bt);
     place_mon_combo();
+}
+
+/* ------------------------------------------------------------ 键盘焦点 / 无障碍 */
+/* 自绘控件不是原生子窗口，键盘焦点由这份 UI 状态跟踪；Tab 顺序与读屏子项都
+ * 来自 ui_a11y_build 的同一份清单。原生 EDIT / COMBOBOX 仍由系统处理编辑键。 */
+static HWND focus_child_hwnd(int id)
+{
+    switch (id) {
+    case ID_EDIT_HOST: return g_ui.edit_host;
+    case ID_EDIT_PORT: return g_ui.edit_port;
+    case ID_EDIT_MEDIA: return g_ui.edit_media;
+    case ID_EDIT_SSID: return g_ui.edit_ssid;
+    case ID_EDIT_PASS: return g_ui.edit_pass;
+    case ID_EDIT_BT: return g_ui.edit_bt;
+    case ID_MON_DEVICE: return g_ui.cb_mon_device;
+    default: return NULL;
+    }
+}
+
+static int focus_id_is_titlebar(int id)
+{
+    return id == ID_SETTINGS || id == ID_THEME || id == ID_MIN || id == ID_MAX || id == ID_CLOSE;
+}
+
+static int focus_id_is_footer(int id)
+{
+    return id == ID_DIAG || id == ID_COPYDIAG;
+}
+
+static void ui_reveal_control(int id)
+{
+    RECT r;
+    int changed = 0;
+    if (!id || focus_id_is_titlebar(id) || focus_id_is_footer(id)) return;
+    if (!ui_a11y_rect(id, &r)) return;
+    if (g_ui.settings_open) {
+        RECT body = g_lo.set_body;
+        if (r.bottom <= body.top || r.top >= body.bottom) return;
+        if (r.top < body.top) {
+            g_ui.settings_scroll -= (body.top - r.top) + sd(4);
+            changed = 1;
+        } else if (r.bottom > body.bottom) {
+            g_ui.settings_scroll += (r.bottom - body.bottom) + sd(4);
+            changed = 1;
+        }
+        if (changed) {
+            if (g_ui.settings_scroll < 0) g_ui.settings_scroll = 0;
+            if (g_ui.settings_scroll > g_lo.set_max_scroll) g_ui.settings_scroll = g_lo.set_max_scroll;
+            ui_layout_compute();
+            place_edits();
+            g_dirty = 1;
+            InvalidateRect(g_ui.hwnd, NULL, FALSE);
+        }
+        return;
+    }
+    if (g_ui.diag_open) return;
+    {
+        RECT clip = g_lo.console_clip;
+        if (r.top >= clip.top && r.bottom <= clip.bottom
+            && r.left >= clip.left && r.right <= clip.right)
+            return;
+        if (r.top < clip.top) g_ui.scroll_y -= (clip.top - r.top);
+        else if (r.bottom > clip.bottom) g_ui.scroll_y += (r.bottom - clip.bottom);
+        if (r.left < clip.left) g_ui.scroll_x -= (clip.left - r.left);
+        else if (r.right > clip.right) g_ui.scroll_x += (r.right - clip.right);
+        if (g_ui.scroll_y < 0) g_ui.scroll_y = 0;
+        if (g_ui.scroll_x < 0) g_ui.scroll_x = 0;
+        ui_layout_compute();
+        place_edits();
+        g_dirty = 1;
+        InvalidateRect(g_ui.hwnd, NULL, FALSE);
+    }
+}
+
+void ui_focus_control(int id, int by_keyboard)
+{
+    HWND child;
+    if (!id) return;
+    g_ui.focus_id = id;
+    g_ui.kbd_focus = by_keyboard ? 1 : 0;
+    ui_reveal_control(id);
+    child = focus_child_hwnd(id);
+    if (child) {
+        if (IsWindowVisible(child) && IsWindowEnabled(child) && GetFocus() != child)
+            SetFocus(child);
+    } else if (GetFocus() != g_ui.hwnd) {
+        SetFocus(g_ui.hwnd);
+    }
+    ui_a11y_notify_focus(id);
+    g_dirty = 1;
+    if (g_ui.hwnd) InvalidateRect(g_ui.hwnd, NULL, FALSE);
+}
+
+static void ui_gain_set_db10(int db10)
+{
+    if (db10 < GAIN_DB10_MIN) db10 = GAIN_DB10_MIN;
+    if (db10 > ui_gain_db10_max()) db10 = ui_gain_db10_max();
+    if (db10 == g_ui.gain_db10) return;
+    g_ui.gain_db10 = db10;
+    eng_set_gain_db(g_ui.gain_db10);
+    g_ui.prefs.gain_db10 = g_ui.gain_db10;
+    prefs_mark_dirty();
+    g_dirty = 1;
+    ui_a11y_notify_value();
+    if (g_ui.hwnd) InvalidateRect(g_ui.hwnd, NULL, FALSE);
+}
+
+static void ui_monitor_vol_set(int pct)
+{
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    if (pct == g_ui.mon.volume) return;
+    monitor_volume(pct);
+    g_ui.mon.volume = pct;
+    g_ui.prefs.monitor_volume = pct;
+    prefs_mark_dirty();
+    g_dirty = 1;
+    ui_a11y_notify_value();
+    if (g_ui.hwnd) InvalidateRect(g_ui.hwnd, NULL, FALSE);
+}
+
+static void ui_scroll_by_key(int vk)
+{
+    RECT c = g_lo.console_clip;
+    int page = (c.bottom - c.top) - sd(48);
+    int v = g_ui.scroll_y;
+    if (page < sd(80)) page = sd(80);
+    if (vk == VK_UP) v -= sd(48);
+    else if (vk == VK_DOWN) v += sd(48);
+    else if (vk == VK_PRIOR) v -= page;
+    else if (vk == VK_NEXT) v += page;
+    else if (vk == VK_HOME) v = 0;
+    else if (vk == VK_END) v = g_lo.max_scroll_y;
+    else return;
+    if (v < 0) v = 0;
+    if (v > g_lo.max_scroll_y) v = g_lo.max_scroll_y;
+    if (v == g_ui.scroll_y) return;
+    g_ui.scroll_y = v;
+    ui_layout_compute();
+    place_edits();
+    g_dirty = 1;
+    InvalidateRect(g_ui.hwnd, NULL, FALSE);
+}
+
+static int ui_slider_key(int vk)
+{
+    if (g_ui.focus_id == ID_SLIDER) {
+        int pos = ui_gain_pos(g_ui.gain_db10);
+        int delta = 0;
+        if (vk == VK_RIGHT || vk == VK_UP) delta = 25;
+        else if (vk == VK_LEFT || vk == VK_DOWN) delta = -25;
+        else if (vk == VK_PRIOR) delta = 100;
+        else if (vk == VK_NEXT) delta = -100;
+        else if (vk == VK_HOME) pos = 0;
+        else if (vk == VK_END) pos = 1000;
+        else return 0;
+        if (delta) pos += delta;
+        if (pos < 0) pos = 0;
+        if (pos > 1000) pos = 1000;
+        ui_gain_set_db10(ui_pos_to_db10(pos));
+        return 1;
+    }
+    if (g_ui.focus_id == ID_MON_VOL) {
+        int pct = g_ui.mon.volume;
+        if (vk == VK_RIGHT || vk == VK_UP) pct += 5;
+        else if (vk == VK_LEFT || vk == VK_DOWN) pct -= 5;
+        else if (vk == VK_PRIOR) pct += 10;
+        else if (vk == VK_NEXT) pct -= 10;
+        else if (vk == VK_HOME) pct = 0;
+        else if (vk == VK_END) pct = 100;
+        else return 0;
+        ui_monitor_vol_set(pct);
+        return 1;
+    }
+    return 0;
+}
+
+static int ui_radio_key(int vk)
+{
+    int id = g_ui.focus_id;
+    int dir = 0;
+    if (vk == VK_LEFT || vk == VK_UP) dir = -1;
+    else if (vk == VK_RIGHT || vk == VK_DOWN) dir = 1;
+    if (!dir) return 0;
+    if (id >= ID_TRANS0 && id <= ID_TRANS3) {
+        int n = id - ID_TRANS0 + dir;
+        if (ui_session_locked() || n < 0 || n > 3) return 1;
+        if (n != id - ID_TRANS0) {
+            ui_on_click(ID_TRANS0 + n, 0, 0);
+            ui_focus_control(ID_TRANS0 + n, 1);
+        }
+        return 1;
+    }
+    if (!ui_session_locked() && g_ui.advanced_open
+        && g_ui.transport == TRANSPORT_MODE_WIFI) {
+        if (id >= ID_RATE0 && id <= ID_RATE2) {
+            int n = id - ID_RATE0 + dir;
+            if (n >= 0 && n <= 2 && n != id - ID_RATE0) {
+                ui_on_click(ID_RATE0 + n, 0, 0);
+                ui_focus_control(ID_RATE0 + n, 1);
+            }
+            return 1;
+        }
+        if (id >= ID_BUF0 && id <= ID_BUF2) {
+            int n = id - ID_BUF0 + dir;
+            if (n >= 0 && n <= 2 && n != id - ID_BUF0) {
+                ui_on_click(ID_BUF0 + n, 0, 0);
+                ui_focus_control(ID_BUF0 + n, 1);
+            }
+            return 1;
+        }
+    }
+    if (!ui_session_locked() && g_ui.transport == TRANSPORT_MODE_DIRECT) {
+        if (id >= ID_ADAPTER0 && id < ID_ADAPTER0 + 8) {
+            int idx = id - ID_ADAPTER0, n = idx + dir;
+            while (n >= 0 && n < g_lo.adapter_row_count && n < 8) {
+                UiDirectAdapter a;
+                ui_direct_adapter_get(n, &a);
+                if (ui_direct_adapter_selectable(&a)) {
+                    ui_on_click(ID_ADAPTER0 + n, 0, 0);
+                    ui_focus_control(ID_ADAPTER0 + n, 1);
+                    break;
+                }
+                n += dir;
+            }
+            return 1;
+        }
+    }
+    if (!ui_session_locked() && g_ui.transport == TRANSPORT_MODE_BLUETOOTH
+        && id >= ID_BT_DEV0 && id < ID_BT_DEV0 + UI_BT_MAX_PAIRED) {
+        int n = id - ID_BT_DEV0 + dir;
+        if (n >= 0 && n < g_lo.bt_dev_count && n < UI_BT_MAX_PAIRED) {
+            ui_on_click(ID_BT_DEV0 + n, 0, 0);
+            ui_focus_control(ID_BT_DEV0 + n, 1);
+        }
+        return 1;
+    }
+    if (!ui_session_locked() && g_ui.transport == TRANSPORT_MODE_USB
+        && id >= ID_USB_DEV0 && id < ID_USB_DEV0 + UI_USB_MAX_DEVICES) {
+        int n = id - ID_USB_DEV0 + dir;
+        if (n >= 0 && n < g_lo.usb_dev_count && n < UI_USB_MAX_DEVICES) {
+            ui_on_click(ID_USB_DEV0 + n, 0, 0);
+            ui_focus_control(ID_USB_DEV0 + n, 1);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+/* 键盘激活：Space/Enter 与 MSAA 默认动作共用。滑杆由方向键调整，不走点击。 */
+void ui_activate_control(int id)
+{
+    if (!id) return;
+    if (id == ID_SLIDER || id == ID_MON_VOL) return;
+    if (focus_child_hwnd(id)) {
+        ui_focus_control(id, g_ui.kbd_focus);
+        if (id == ID_MON_DEVICE && g_ui.cb_mon_device)
+            SendMessageW(g_ui.cb_mon_device, CB_SHOWDROPDOWN, TRUE, 0);
+        return;
+    }
+    ui_on_click(id, 0, 0);
+}
+
+/* 主窗口与其原生子窗口共享的键盘处理；返回 1 表示已消费。 */
+static int ui_handle_keydown(WPARAM vk)
+{
+    int focus = g_ui.focus_id;
+    int on_child = focus_child_hwnd(focus) != NULL;
+    int shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    int ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+
+    if (vk == 'C' && ctrl) {
+        copy_log_snapshot();
+        g_dirty = 1;
+        InvalidateRect(g_ui.hwnd, NULL, FALSE);
+        return 1;
+    }
+    if (vk == VK_TAB) {
+        int nxt = ui_a11y_focus_step(focus, shift ? -1 : 1);
+        if (nxt) ui_focus_control(nxt, 1);
+        return 1;
+    }
+    if (vk == VK_ESCAPE) {
+        if (ui_help_is_open()) { ui_help_close(); return 1; }
+        if (g_ui.settings_open) { ui_on_click(ID_SETTINGS_CLOSE, 0, 0); return 1; }
+        if (g_ui.diag_open) { ui_on_click(ID_DIAG_CLOSE, 0, 0); return 1; }
+        return 0;
+    }
+    if (vk == VK_RETURN || vk == VK_SPACE) {
+        if (on_child) {
+            if (focus == ID_MON_DEVICE) return 0;   /* 下拉框自己处理 Enter/Space */
+            if (vk == VK_RETURN && !g_ui.settings_open && !g_ui.diag_open) {
+                toggle_connection();
+                return 1;
+            }
+            return 0;
+        }
+        if (focus) {
+            ui_activate_control(focus);
+            return 1;
+        }
+        if (vk == VK_RETURN && !g_ui.settings_open && !g_ui.diag_open) {
+            toggle_connection();
+            return 1;
+        }
+        return 0;
+    }
+    if (on_child) return 0;             /* 编辑框与下拉自己处理方向键 */
+    if (ui_slider_key((int)vk)) return 1;
+    if (ui_radio_key((int)vk)) return 1;
+    if (!focus || focus == ID_NONE) {
+        if (vk == VK_UP || vk == VK_DOWN || vk == VK_PRIOR || vk == VK_NEXT
+            || vk == VK_HOME || vk == VK_END) {
+            ui_scroll_by_key((int)vk);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* 消息循环先处理主窗口及其 EDIT/COMBOBOX 子窗口的 Tab/Esc/Enter：
+ * 编辑框会吞掉这些键，需在派发前交回键盘焦点模型。 */
+static int ui_preprocess_key(MSG *m)
+{
+    HWND root;
+    if (!m || m->message != WM_KEYDOWN || !g_ui.hwnd) return 0;
+    if (m->hwnd == g_ui.hwnd) return ui_handle_keydown(m->wParam);
+    root = m->hwnd ? GetAncestor(m->hwnd, GA_ROOT) : NULL;
+    if (root != g_ui.hwnd) return 0;
+    if (m->hwnd == g_ui.cb_mon_device) {
+        if (SendMessageW(m->hwnd, CB_GETDROPPEDSTATE, 0, 0)) return 0;
+        if (m->wParam == VK_TAB || m->wParam == VK_ESCAPE || m->wParam == VK_RETURN)
+            return ui_handle_keydown(m->wParam);
+        return 0;
+    }
+    {
+        int cid = GetDlgCtrlID(m->hwnd);
+        if (cid >= 100 && cid <= 105) {
+            if (m->wParam == VK_TAB || m->wParam == VK_ESCAPE || m->wParam == VK_RETURN)
+                return ui_handle_keydown(m->wParam);
+        }
+    }
+    return 0;
 }
 
 /* ---------------------------------------------------- 主栏监听输出设备下拉 */
@@ -1245,11 +1594,7 @@ static void slider_apply(int x)
     pos = (x - s.left) * 1000 / w;
     if (pos < 0) pos = 0;
     if (pos > 1000) pos = 1000;
-    g_ui.gain_db10 = ui_pos_to_db10(pos);
-    eng_set_gain_db(g_ui.gain_db10);
-    g_ui.prefs.gain_db10 = g_ui.gain_db10;
-    prefs_mark_dirty();
-    g_dirty = 1;
+    ui_gain_set_db10(ui_pos_to_db10(pos));
 }
 
 /* 监听音量：独立于本地增益的旁路音量，0..100，直接交给 monitor worker。 */
@@ -1262,11 +1607,7 @@ static void monitor_slider_apply(int x)
     pct = (x - s.left) * 100 / w;
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
-    monitor_volume(pct);
-    g_ui.mon.volume = pct;
-    g_ui.prefs.monitor_volume = pct;
-    prefs_mark_dirty();
-    g_dirty = 1;
+    ui_monitor_vol_set(pct);
 }
 
 /* 只在显示/布局相关字段变化时重绘，不把原始 message 或丢弃计数当状态。 */
@@ -1477,6 +1818,8 @@ static void settings_scroll_to(int y)
 /* ---------------------------------------------------------------- 交互 */
 void ui_on_click(int id, int x, int y)
 {
+    int was_settings = g_ui.settings_open;
+    int was_diag = g_ui.diag_open;
     if (id >= ID_BT_DEV0 && id < ID_BT_DEV0 + UI_BT_MAX_PAIRED) {
         int idx = id - ID_BT_DEV0;
         if (!ui_session_locked() && idx >= 0 && idx < g_ui.bt_count) {
@@ -1693,6 +2036,11 @@ void ui_on_click(int id, int x, int y)
         g_ui.diag_open = !g_ui.diag_open;
         if (g_ui.diag_open) { g_ui.settings_open = 0; ui_log_scroll(0); }
         break;
+    case ID_ERROR_DIAG:
+        g_ui.diag_open = 1;
+        g_ui.settings_open = 0;
+        ui_log_scroll(0);
+        break;
     case ID_DIAG_CLOSE: g_ui.diag_open = 0; break;
     case ID_COPYLOG: copy_log_snapshot(); break;
     case ID_COPYDIAG: copy_diagnostic(); break;
@@ -1723,6 +2071,23 @@ void ui_on_click(int id, int x, int y)
     }
     ui_layout_compute();
     place_edits();
+    if (!was_settings && g_ui.settings_open) {
+        g_ui.focus_return = ID_SETTINGS;
+        ui_focus_control(ID_SETTINGS_CLOSE, g_ui.kbd_focus);
+    } else if (was_settings && !g_ui.settings_open) {
+        int back = g_ui.focus_return ? g_ui.focus_return : ID_SETTINGS;
+        g_ui.focus_return = 0;
+        ui_focus_control(back, g_ui.kbd_focus);
+    } else if (!was_diag && g_ui.diag_open) {
+        g_ui.focus_return = ID_DIAG;
+        ui_focus_control(ID_DIAG_CLOSE, g_ui.kbd_focus);
+    } else if (was_diag && !g_ui.diag_open) {
+        int back = g_ui.focus_return ? g_ui.focus_return : ID_DIAG;
+        g_ui.focus_return = 0;
+        ui_focus_control(back, g_ui.kbd_focus);
+    } else if (id) {
+        ui_a11y_notify_state();
+    }
     g_dirty = 1;
 }
 
@@ -1798,6 +2163,20 @@ static unsigned long long layout_signature(void)
     s |= (unsigned long long)(g_ui.rc.attempt & 3) << 37;
     s |= (unsigned long long)(g_ui.settings_open ? 1 : 0) << 39;
     return s;
+}
+
+static void apply_control_fonts(void)
+{
+    HFONT ef = ui_font(16, FW_NORMAL, 1);
+    HWND edits[6];
+    int i;
+    edits[0] = g_ui.edit_host; edits[1] = g_ui.edit_port; edits[2] = g_ui.edit_media;
+    edits[3] = g_ui.edit_ssid; edits[4] = g_ui.edit_pass; edits[5] = g_ui.edit_bt;
+    for (i = 0; i < 6; i++)
+        if (edits[i]) SendMessageW(edits[i], WM_SETFONT, (WPARAM)ef, TRUE);
+    if (g_ui.cb_mon_device)
+        SendMessageW(g_ui.cb_mon_device, WM_SETFONT,
+                     (WPARAM)ui_font(14, FW_NORMAL, 0), TRUE);
 }
 
 /* ---------------------------------------------------------------- 窗口过程 */
@@ -1899,6 +2278,25 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         ui_log_add("客户端已启动，等待连接", 0);
         SetTimer(hwnd, 1, 16, NULL);
         return 0;
+    case WM_DPICHANGED: {
+        /* Per-Monitor V2：移到不同缩放的显示器时更新逻辑缩放与字体缓存。
+         * MICLINK_DPI 锁定时保持测试/截图指定的逻辑 DPI 不变。 */
+        UINT ndpi = HIWORD(wp);
+        RECT *sug = (RECT *)lp;
+        if (!g_dpi_override && ndpi >= 72 && ndpi <= 480 && ndpi != g_ui.dpi) {
+            g_ui.dpi = ndpi;
+            ui_fonts_reset();
+            apply_control_fonts();
+            if (sug)
+                SetWindowPos(hwnd, NULL, sug->left, sug->top,
+                             sug->right - sug->left, sug->bottom - sug->top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            ui_layout_compute();
+            place_edits();
+            InvalidateRect(hwnd, NULL, TRUE);
+        }
+        return 0;
+    }
     case WM_SIZE:
         g_ui.w = LOWORD(lp); g_ui.h = HIWORD(lp);
         ui_layout_compute();
@@ -1909,6 +2307,22 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_PAINT: paint(hwnd); return 0;
     case WM_COMMAND: {
         int id = LOWORD(wp), code = HIWORD(wp);
+        if (code == EN_SETFOCUS && id >= 100 && id <= 105) {
+            static const int map[6] = {
+                ID_EDIT_HOST, ID_EDIT_PORT, ID_EDIT_MEDIA,
+                ID_EDIT_SSID, ID_EDIT_PASS, ID_EDIT_BT
+            };
+            g_ui.focus_id = map[id - 100];
+            ui_a11y_notify_focus(g_ui.focus_id);
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
+        if (id == 110 && code == CBN_SETFOCUS) {
+            g_ui.focus_id = ID_MON_DEVICE;
+            ui_a11y_notify_focus(g_ui.focus_id);
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
         if (id == 110 && code == CBN_DROPDOWN) {
             SetWindowRgn(g_ui.cb_mon_device, NULL, TRUE);
             return 0;
@@ -2053,6 +2467,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 ui_layout_compute();
                 place_edits();
                 g_dirty = 1;
+                ui_a11y_notify_live();
             }
         }
 
@@ -2258,6 +2673,14 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
         int h = ui_hit_test(x, y);
         g_ui.pressed = h;
+        if (h != ID_NONE) {
+            RECT fr;
+            if (ui_a11y_rect(h, &fr)) {
+                g_ui.focus_id = h;
+                g_ui.kbd_focus = 0;      /* 鼠标焦点不画键盘焦点框 */
+                ui_a11y_notify_focus(h);
+            }
+        }
         ui_on_click(h, x, y);
         InvalidateRect(hwnd, NULL, FALSE);
         return 0;
@@ -2280,23 +2703,14 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         SetBkColor(dc, g_th.paper_hi);
         return (LRESULT)(g_ui.br_card ? g_ui.br_card : g_ui.br_sunken);
     }
+    case WM_GETOBJECT: {
+        LRESULT lr = ui_a11y_wm_getobject(hwnd, wp, lp);
+        if (lr) return lr;
+        break;
+    }
     case WM_KEYDOWN:
-        if (wp == VK_ESCAPE) {
-            if (ui_help_is_open()) ui_help_close();
-            else if (g_ui.settings_open) { g_ui.settings_open = 0; ui_layout_compute(); place_edits(); InvalidateRect(hwnd, NULL, FALSE); }
-            else if (g_ui.diag_open) { g_ui.diag_open = 0; ui_layout_compute(); place_edits(); InvalidateRect(hwnd, NULL, FALSE); }
-        }
-        if (wp == VK_RETURN && !g_ui.settings_open &&
-            GetFocus() != g_ui.edit_host && GetFocus() != g_ui.edit_port &&
-            GetFocus() != g_ui.edit_media && GetFocus() != g_ui.edit_ssid &&
-            GetFocus() != g_ui.edit_pass)
-            toggle_connection();
-        if (wp == 'C' && (GetKeyState(VK_CONTROL) & 0x8000)) {
-            copy_log_snapshot();
-            g_dirty = 1;
-            InvalidateRect(hwnd, NULL, FALSE);
-        }
-        return 0;
+        if (ui_handle_keydown(wp)) return 0;
+        break;
     case WM_NCCALCSIZE:
         if (wp) return 0;
         break;
@@ -2459,6 +2873,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE prev, LPSTR cmd, int show)
     prefs_default_path(g_prefs_path, MAX_PATH);
     prefs_load(g_prefs_path, &g_ui.prefs);
 
+    /* WM_GETOBJECT 的 LresultFromObject 与 MSAA 代理需要本线程初始化 COM。 */
+    g_ole_ok = SUCCEEDED(OleInitialize(NULL));
+
     {
         WNDCLASSEXW wc;
         memset(&wc, 0, sizeof(wc));
@@ -2485,7 +2902,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE prev, LPSTR cmd, int show)
             wchar_t dbuf[16];
             if (GetEnvironmentVariableW(L"MICLINK_DPI", dbuf, 16) > 0) {
                 int dv = _wtoi(dbuf);
-                if (dv >= 72 && dv <= 480) g_ui.dpi = (UINT)dv;
+                if (dv >= 72 && dv <= 480) { g_ui.dpi = (UINT)dv; g_dpi_override = 1; }
             }
         }
     }
@@ -2558,9 +2975,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE prev, LPSTR cmd, int show)
     }
 
     while (GetMessageW(&m, NULL, 0, 0) > 0) {
+        if (ui_preprocess_key(&m)) continue;
         if (monitor_handle_message(&m)) continue;
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
+    if (g_ole_ok) OleUninitialize();
     return 0;
 }

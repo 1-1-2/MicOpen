@@ -656,7 +656,8 @@ int ui_hit_test(int x, int y)
 
     if (PtInRect(&g_lo.btn_conn, p)) return ID_CONN;
     if (PtInRect(&g_lo.btn_adv, p)) return ID_ADV;
-    if (PtInRect(&g_lo.btn_error_diag, p)) return ID_DIAG;
+    if (!IsRectEmpty(&g_lo.btn_error_diag) && PtInRect(&g_lo.btn_error_diag, p))
+        return ID_ERROR_DIAG;
     if (ui_driver_action_enabled(g_ui.drv.state) && PtInRect(&g_lo.out_driver_act, p))
         return ID_DRVACT;
     if (!IsRectEmpty(&g_lo.out_driver_alt) && PtInRect(&g_lo.out_driver_alt, p))

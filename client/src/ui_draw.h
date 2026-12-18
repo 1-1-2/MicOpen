@@ -20,6 +20,7 @@ int sd(int v);
  * 尺寸单位是逻辑像素（96dpi 下 1px = 1px），内部再按 DPI 放大。 */
 HFONT ui_font(int px, int weight, int mono);
 void  ui_fonts_reset(void);
+const wchar_t *ui_font_face_name(int mono);
 int   ui_pad(void);
 /* 子控件裁剪 */
 int   ui_clip_push(HDC dc, RECT r);

@@ -10,6 +10,7 @@ import struct
 import zlib
 
 u = c.windll.user32
+u.SetProcessDPIAware()
 u.FindWindowW.argtypes = [w.LPCWSTR, w.LPCWSTR]
 u.FindWindowW.restype = w.HWND
 u.GetDlgItem.argtypes = [w.HWND, c.c_int]
@@ -107,7 +108,11 @@ for args, upper in [(['--gain-table'], '6.0'), (['--gain-table', '--gain-ext'], 
     output = result.stdout.decode('utf-8', errors='replace')
     assert result.returncode == 0 and 'monotonic=YES' in output and f'db(pos=1000)={upper}' in output, output
 print('PASS normal/extended gain mapping, endpoints and monotonicity')
-env = dict(os.environ, MICLINK_SHOW_MONITOR='1')
+prefs_path = Path('probe-results/prefs-ui.txt').resolve()
+prefs_path.parent.mkdir(parents=True, exist_ok=True)
+if prefs_path.exists():
+    prefs_path.unlink()
+env = dict(os.environ, MICLINK_SHOW_MONITOR='1', MICLINK_PREFS_PATH=str(prefs_path))
 p = subprocess.Popen([str(exe)], cwd=exe.parent, env=env)
 try:
     panel = None

@@ -410,6 +410,12 @@ UiMainState ui_main_state(const UiStateInput *in)
          * 还没启动（ST_IDLE）也必须保持 CONNECTING，不能当成空闲。 */
         if (in->direct_phase == MIC_JOIN_SESSION_JOINING) return UI_MAIN_CONNECTING;
         if (in->direct_phase == MIC_JOIN_SESSION_ERROR) return UI_MAIN_ERROR;
+        if (in->running && in->engine_state == ST_ERROR) return UI_MAIN_ERROR;
+        if (!in->running && in->has_error) return UI_MAIN_ERROR;
+        /* 驱动是输出的前提。会话进行中驱动掉线时，不能继续用「正在接收」把
+         * 接力句写成「声音正在写入虚拟麦克风」；主表读数由 ui_channel_view
+         * 按真实到达的媒体单独保留。 */
+        if (in->driver_state != DRV_READY) return UI_MAIN_DRIVER_NOT_READY;
         if (in->running) {
             if (in->engine_state == ST_STREAMING) {
                 if (in->mute) return UI_MAIN_LOCAL_MUTED;
@@ -417,13 +423,14 @@ UiMainState ui_main_state(const UiStateInput *in)
                 return UI_MAIN_RECEIVING;
             }
             if (in->engine_state == ST_HANDSHAKE) return UI_MAIN_CONNECTED_NO_MEDIA;
-            if (in->engine_state == ST_ERROR) return UI_MAIN_ERROR;
             return UI_MAIN_CONNECTING;
         }
-        if (in->has_error) return UI_MAIN_ERROR;
-        if (in->driver_state != DRV_READY) return UI_MAIN_DRIVER_NOT_READY;
         return UI_MAIN_IDLE;
     }
+    /* 同上：运行中的会话也要服从真实的驱动状态；ST_ERROR 仍优先显示为错误。 */
+    if (in->running && in->engine_state == ST_ERROR) return UI_MAIN_ERROR;
+    if (!in->running && in->has_error) return UI_MAIN_ERROR;
+    if (in->driver_state != DRV_READY) return UI_MAIN_DRIVER_NOT_READY;
     if (in->running) {
         if (in->engine_state == ST_STREAMING) {
             /* 本地静音是输出侧事实，不依赖是否已经收到媒体帧。 */
@@ -431,11 +438,8 @@ UiMainState ui_main_state(const UiStateInput *in)
             if (in->frames == 0) return UI_MAIN_CONNECTED_NO_MEDIA;
             return UI_MAIN_RECEIVING;
         }
-        if (in->engine_state == ST_ERROR) return UI_MAIN_ERROR;
         return UI_MAIN_CONNECTING;
     }
-    if (in->has_error) return UI_MAIN_ERROR;
-    if (in->driver_state != DRV_READY) return UI_MAIN_DRIVER_NOT_READY;
     return UI_MAIN_IDLE;
 }
 
@@ -1176,15 +1180,20 @@ void ui_channel_view(const UiStateInput *in, float phone_db, float signal_db,
                      float peak_db, UiChannelView *out)
 {
     UiMainState st;
-    int silence, clip, sig_ok;
+    int silence, clip, sig_ok, receiving;
     double raw;
     if (!out) return;
     memset(out, 0, sizeof(*out));
     if (!in) return;
     st = ui_main_state(in);
-    out->live = (st == UI_MAIN_RECEIVING || st == UI_MAIN_LOCAL_MUTED);
+    receiving = in->running && in->engine_state == ST_STREAMING;
+    /* 驱动掉线时接力句/输出必须说「驱动未就绪」，但主表读的是手机送来的
+     * 信号（本地静音前）；仍要显示真实到达的读数，不能倒退回「无信号」。 */
+    out->live = (st == UI_MAIN_RECEIVING || st == UI_MAIN_LOCAL_MUTED
+                 || (st == UI_MAIN_DRIVER_NOT_READY && receiving));
     out->can_mute = (st == UI_MAIN_RECEIVING || st == UI_MAIN_LOCAL_MUTED
-                     || st == UI_MAIN_CONNECTED_NO_MEDIA);
+                     || st == UI_MAIN_CONNECTED_NO_MEDIA
+                     || (st == UI_MAIN_DRIVER_NOT_READY && receiving));
 
     silence = !(phone_db > -50.0f) || !out->live;
     out->from_known = out->live && !silence;
@@ -1236,7 +1245,10 @@ void ui_channel_view(const UiStateInput *in, float phone_db, float signal_db,
             wcscpy(out->note, L"连接并收到声音后，这里才会有读数。");
         return;
     }
-    if (in->mute) {
+    if (st == UI_MAIN_DRIVER_NOT_READY) {
+        wcscpy(out->note, L"主表仍在读；驱动未就绪，声音还没有写入虚拟麦克风。");
+        out->note_strong = 1;
+    } else if (in->mute) {
         if (in->frames == 0)
             wcscpy(out->note, L"输出已静音；手机还没送来声音，主表暂时没有读数。");
         else

@@ -100,6 +100,9 @@ typedef struct {
     int (*firewall_exists)(const char *rule_name, int *exists, char *error, int cap);
     /* Enumerate candidate interfaces (wireless only in production). */
     int (*enum_ifaces)(MicJoinIface *out, int cap);
+    /* 1 = selected interface is link-up, 0 = still down.  Optional; NULL keeps
+     * the legacy IPv4-only wait for hardware-independent test doubles. */
+    int (*iface_link_up)(unsigned index, const char *guid);
 } MicJoinSystemApi;
 
 #ifdef MICLINK_JOIN_TEST

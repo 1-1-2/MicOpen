@@ -543,22 +543,29 @@ int transport_usb_probe(TransportUsbProbe *out)
     char result[4096];
     DWORD found;
     LONG saved;
+    WSADATA wsa;
+    int wsa_started;
     if (!out) return 0;
     memset(out, 0, sizeof(*out));
     saved = cancelled;
     cancelled = 0;
+    /* 探测可能先于任何会话运行（例如刚打开界面点 USB）。Winsock 只在引擎
+     * 启动时初始化，而 adb_listening 也要 socket，因此这里独立持有一份引用。 */
+    wsa_started = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    if (!wsa_started) { cancelled = saved; return 1; }
     transport_cleanup();                 /* 空闲时的残留状态先收干净 */
     found = SearchPathA(NULL, "adb.exe", NULL, MAX_PATH, exe, NULL);
-    if (!found || found >= MAX_PATH) { cancelled = saved; return 1; }
-    if (!adb_prepare()) { transport_cleanup(); cancelled = saved; return 1; }
+    if (!found || found >= MAX_PATH) goto done;
+    if (!adb_prepare()) { transport_cleanup(); goto done; }
     result[0] = 0;
     if (!adb_run("devices", result, sizeof(result))) {
         transport_cleanup();
-        cancelled = saved;
-        return 1;
+        goto done;
     }
     transport_parse_adb_devices(result, out);
     transport_cleanup();
+done:
+    WSACleanup();
     cancelled = saved;
     return 1;
 }

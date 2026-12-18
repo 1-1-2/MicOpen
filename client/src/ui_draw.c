@@ -8,6 +8,7 @@
 #include "ui_layout.h"
 #include "ui_voicemeter.h"
 #include "ui_diag.h"
+#include "ui_a11y.h"
 #include <windowsx.h>
 #include <stdio.h>
 #include <string.h>
@@ -172,6 +173,12 @@ static const wchar_t *face_get(int kind)
         g_face_done[kind] = 1;
     }
     return g_face_cache[kind];
+}
+
+const wchar_t *ui_font_face_name(int mono)
+{
+    if (mono < 0 || mono > 2) mono = 0;
+    return face_get(mono);
 }
 
 HFONT ui_font(int px, int weight, int mono)
@@ -490,11 +497,16 @@ static int has_focus(HWND h)
     return h && GetFocus() == h;
 }
 
-static void draw_focus(HDC dc, RECT r)
+static void draw_focus_color(HDC dc, RECT r, COLORREF c)
 {
     RECT f = r;
     InflateRect(&f, sd(2), sd(2));
-    ui_stroke_round(dc, f, sd(6), g_th.focus, 255, sd(2));
+    ui_stroke_round(dc, f, sd(6), c, 255, sd(2));
+}
+
+static void draw_focus(HDC dc, RECT r)
+{
+    draw_focus_color(dc, r, g_th.focus);
 }
 
 static void draw_badge(HDC dc, int right_x, int y, const wchar_t *text,
@@ -1408,7 +1420,7 @@ void ui_draw_access(HDC dc)
             ui_text(dc, (RECT){ tx, dy + sd(72), in_r - sd(8), dy + sd(116) }, nextline,
                     body, g_th.ink_2, DT_LEFT | DT_TOP | DT_WORDBREAK);
             ui_text(dc, g_lo.btn_error_diag, L"查看排查", ui_font(14, FW_SEMIBOLD, 0),
-                    g_ui.hover == ID_DIAG ? g_th.ink : g_th.clay_ink,
+                    g_ui.hover == ID_ERROR_DIAG ? g_th.ink : g_th.clay_ink,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             dy += sd(150) + sd(8);
         } else {
@@ -1439,7 +1451,7 @@ void ui_draw_access(HDC dc)
                         DT_LEFT | DT_TOP | DT_WORDBREAK);
             }
             ui_text(dc, g_lo.btn_error_diag, L"查看排查", ui_font(14, FW_SEMIBOLD, 0),
-                    g_ui.hover == ID_DIAG ? g_th.ink : g_th.clay_ink,
+                    g_ui.hover == ID_ERROR_DIAG ? g_th.ink : g_th.clay_ink,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         }
     }
@@ -2181,6 +2193,28 @@ void ui_draw_all(HDC dc)
     ui_draw_diag(dc);
     ui_draw_settings(dc);
     ui_draw_toast(dc);
+
+    /* 键盘焦点框：用与控件同源的矩形画在最上层；鼠标焦点不显示，避免和悬停混淆。 */
+    if (g_ui.kbd_focus && g_ui.focus_id) {
+        RECT fr;
+        if (ui_a11y_rect(g_ui.focus_id, &fr) && !IsRectEmpty(&fr)) {
+            COLORREF fc = (g_th.dark || !(g_ui.focus_id == ID_SETTINGS
+                                         || g_ui.focus_id == ID_THEME
+                                         || g_ui.focus_id == ID_MIN
+                                         || g_ui.focus_id == ID_MAX
+                                         || g_ui.focus_id == ID_CLOSE))
+                          ? g_th.focus : RGB(0xF2, 0xB6, 0x8F);
+            int saved = 0, clipped = 0;
+            if (g_ui.settings_open && g_ui.focus_id != ID_SETTINGS_CLOSE) {
+                saved = SaveDC(dc);
+                IntersectClipRect(dc, g_lo.set_body.left, g_lo.set_body.top,
+                                  g_lo.set_body.right, g_lo.set_body.bottom);
+                clipped = 1;
+            }
+            draw_focus_color(dc, fr, fc);
+            if (clipped) RestoreDC(dc, saved);
+        }
+    }
 }
 
 /* ------------------------------------------------------- 增益 dB 刻度（与 CLI 共用） */

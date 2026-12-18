@@ -10,10 +10,14 @@
 #       channel reading / output-state display projection);
 #   3c. compile and run tools/test_drvbridge_job.c with tools/fake_drvinst.c
 #       (real installer process lifecycle: RUNNING, exit code, reset/retry; no UAC/driver);
+#   3d. compile and run tools/font_probe.c with ui_draw.c (real Windows system fonts:
+#       Microsoft YaHei UI / Consolas / SimSun face, glyph coverage and 600 raster);
 #   4. run tools/test_stream_transport.py (media/slowheader/legacy/oversize/closed);
 #   5. run verify/media_port_check.py --no-wine.
 #
 # No CI workflow, network configuration, WLAN or Android files are touched.
+# Interactive-desktop checks live under client/monitor/: test_ui.py, test_accessibility.py,
+# test_layout.py (run separately with MICLINK_DPI=96 on an unlocked desktop).
 param(
     [string]$Zig = '',
     [string]$Python = ''
@@ -106,6 +110,7 @@ $testExePath = Join-Path $client 'build\test_architecture.exe'
 $uiTestExePath = Join-Path $client 'build\test_ui_model.exe'
 $fakeDrvExePath = Join-Path $client 'build\fake_drvinst.exe'
 $jobTestExePath = Join-Path $client 'build\test_drvbridge_job.exe'
+$fontProbeExePath = Join-Path $client 'build\font_probe.exe'
 
 function Invoke-Native([string]$Label, [string]$Exe, [string[]]$Arguments) {
     Write-Host ''
@@ -124,7 +129,7 @@ $sources = @(
     'src/main.c', 'src/transport.c', 'src/engine.c', 'src/monitor_ui.c', 'src/devio.c',
     'src/opusdec.c', 'src/drvpkg.c', 'src/drvinst.c', 'src/singleinst.c', 'src/cli.c',
     'src/theme.c', 'src/ui_model.c', 'src/ui_diag.c', 'src/ui_draw.c', 'src/ui_switch.c', 'src/ui_layout.c',
-    'src/ui_voicemeter.c', 'src/ui_help.c', 'src/drvbridge.c',
+    'src/ui_voicemeter.c', 'src/ui_help.c', 'src/ui_a11y.c', 'src/drvbridge.c',
     'src/join.c', 'src/join_session.c',
     'src/prefs.c', 'src/auto_reconnect.c', 'src/startup.c'
 )
@@ -137,7 +142,7 @@ $buildArgs = @(
     '-Ldeps/opus/lib', '-lopus', '-lgdi32', '-luser32', '-lws2_32', '-lbthprops',
     '-luxtheme', '-ldwmapi', '-lshell32', '-lole32', '-lwinmm', '-lsetupapi',
     '-lcrypt32', '-lnewdev', '-ladvapi32', '-lcomctl32', '-luuid',
-    '-lwlanapi', '-liphlpapi', '-loleaut32'
+    '-lwlanapi', '-liphlpapi', '-loleaut32', '-loleacc'
 )
 
 $testCompileArgs = @(
@@ -169,6 +174,13 @@ try {
     Invoke-Native 'run test_architecture.exe' $testExePath @()
     Invoke-Native 'compile test_ui_model.exe' $Zig $uiTestCompileArgs
     Invoke-Native 'run test_ui_model.exe' $uiTestExePath @()
+    Invoke-Native 'compile font_probe.exe' $Zig @(
+        'cc', '-Os', '-std=c99', '-Wall', '-Wno-unused-function', '-Wno-macro-redefined',
+        '-o', 'build\font_probe.exe',
+        'tools\font_probe.c', 'src\ui_draw.c', 'src\ui_switch.c', 'src\theme.c',
+        '-lgdi32', '-luser32'
+    )
+    Invoke-Native 'run font_probe.exe' $fontProbeExePath @()
     Invoke-Native 'compile fake driver installer (test only)' $Zig @(
         'cc', '-Os', '-std=c99', '-Wall', '-Wno-macro-redefined',
         '-o', 'build\fake_drvinst.exe', 'tools\fake_drvinst.c'
@@ -196,5 +208,5 @@ try {
 }
 
 Write-Host ''
-Write-Host 'VERIFY PASSED: architecture + stream transport + media port'
+Write-Host 'VERIFY PASSED: architecture + model + fonts + stream transport + media port'
 exit 0

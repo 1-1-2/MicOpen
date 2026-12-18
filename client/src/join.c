@@ -175,6 +175,11 @@ static int enum_join_ifaces(MicJoinIface *out, int cap, int include_ethernet)
             break;
         }
         default_routes(a->IfIndex, &other, &selfm, &selfhas);
+        /* A disconnected NIC cannot carry traffic.  Windows can leave a stale
+         * default route behind after a Wi-Fi Direct session is rolled back;
+         * that inert route must not permanently make the dedicated P2P NIC
+         * unselectable (the user needs to be able to join again). */
+        if (!it->connected) selfhas = 0;
         it->carries_default_route = selfhas;
         it->internet = selfhas && selfm <= other;
         n++;
@@ -632,15 +637,19 @@ static int real_firewall_apply(const char *rule_name, const char *subnet,
     return 0;
 }
 
+static int real_iface_link_up(unsigned index, const char *guid);
+
 #ifdef MICLINK_JOIN_TEST
 static const MicJoinSystemApi k_real_system_api = {
     real_query_ipv4, real_default_routes, real_get_metric, real_set_metric,
-    real_sleep_ms, real_firewall_apply, real_firewall_exists, mic_join_enum
+    real_sleep_ms, real_firewall_apply, real_firewall_exists, mic_join_enum,
+    real_iface_link_up
 };
 #endif
 static MicJoinSystemApi g_sys = {
     real_query_ipv4, real_default_routes, real_get_metric, real_set_metric,
-    real_sleep_ms, real_firewall_apply, real_firewall_exists, mic_join_enum
+    real_sleep_ms, real_firewall_apply, real_firewall_exists, mic_join_enum,
+    real_iface_link_up
 };
 #ifdef MICLINK_JOIN_TEST
 void mic_join_set_system_api(const MicJoinSystemApi *api)
@@ -806,6 +815,36 @@ int mic_join_band_hint(const char *guid)
     return band;
 }
 
+/* A stale IPv4 address can survive a previous P2P disconnect.  Verify the
+ * selected interface is actually link-up before accepting its address.  If the
+ * interface cannot be matched (test doubles use synthetic GUIDs), stay
+ * optimistic and keep the IPv4-only behavior. */
+static int real_iface_link_up(unsigned index, const char *guid)
+{
+    ULONG size = 0;
+    IP_ADAPTER_ADDRESSES *buf, *a;
+    DWORD r;
+    int up = 1;
+    (void)index;
+    if (!guid || !guid[0]) return 1;
+    GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                                 GAA_FLAG_SKIP_DNS_SERVER, NULL, NULL, &size);
+    if (!size) return 1;
+    buf = (IP_ADAPTER_ADDRESSES *)malloc(size);
+    if (!buf) return 1;
+    r = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                                         GAA_FLAG_SKIP_DNS_SERVER, NULL, buf, &size);
+    if (r != NO_ERROR) { free(buf); return 1; }
+    for (a = buf; a; a = a->Next) {
+        if (a->AdapterName && lstrcmpiA(a->AdapterName, guid) == 0) {
+            up = (a->OperStatus == IfOperStatusUp);
+            break;
+        }
+    }
+    free(buf);
+    return up;
+}
+
 /* Real WLAN API used by default.  A test may replace this through
  * mic_join_set_wlan_api() (compiled only with MICLINK_JOIN_TEST). */
 #ifdef MICLINK_JOIN_TEST
@@ -940,7 +979,11 @@ int mic_join_connect_ex(const MicJoinIface *nic, const char *ssid, const char *p
         return -6;
     }
 
-    /* Bounded wait for an IPv4 address on the selected interface (20 s). */
+    /* Bounded wait for an IPv4 address on the selected interface (20 s).
+     * A stale IPv4 address can survive a previous P2P disconnect; require the
+     * WLAN connection state to actually be connected before accepting it.
+     * If the platform cannot report connection state (test doubles / old
+     * drivers), keep the IPv4-only behavior. */
     for (i = 0; i < 100 && !got; i++) {
         char candidate[16] = {0}, gw[16] = {0};
         unsigned pfx = 0;
@@ -949,6 +992,10 @@ int mic_join_connect_ex(const MicJoinIface *nic, const char *ssid, const char *p
             join_canceled_error(error, cap);
             g_wlan.close(h, NULL);
             return -12;
+        }
+        if (g_sys.iface_link_up && !g_sys.iface_link_up(nic->index, nic->guid)) {
+            g_sys.sleep_ms(200);
+            continue;
         }
         q = g_sys.query_ipv4(nic->index, candidate, (int)sizeof(candidate),
                              &pfx, gw, (int)sizeof(gw));

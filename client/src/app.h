@@ -439,6 +439,9 @@ typedef struct {
     int   tick;
     wchar_t toast[256];        /* 复制/清空等操作的短暂反馈（明确成功或失败） */
     unsigned long toast_until; /* GetTickCount() 到期时间；0 = 当前没有反馈 */
+    int   focus_id;            /* 当前键盘焦点控件（下方 ID_EDIT_* / ID_MON_DEVICE 等） */
+    int   kbd_focus;           /* 1 = 键盘导航中，绘制清楚的焦点框 */
+    int   focus_return;        /* 打开抽屉前的焦点入口；关闭后恢复到这里 */
 } Ui;
 
 extern Ui g_ui;
@@ -457,6 +460,7 @@ enum {
     ID_RATE0, ID_RATE1, ID_RATE2,
     ID_BUF0, ID_BUF1, ID_BUF2,
     ID_DIAG, ID_DIAG_CLOSE, ID_COPYLOG, ID_COPYDIAG, ID_CLEARLOG, ID_PAUSELOG, ID_LOG_SCROLL,
+    ID_ERROR_DIAG,              /* 就地错误块里的「查看排查」 */
     ID_SCROLL_H, ID_SCROLL_V,
     ID_PASS_TOGGLE,
     ID_ADAPTER0, ID_ADAPTER1, ID_ADAPTER2, ID_ADAPTER3,
@@ -472,7 +476,16 @@ enum {
     ID_SET_AUTORECONNECT,      /* 设置：会话中断后自动重连 */
     ID_SET_AUTOCONNECT,        /* 设置：启动时自动连接上次设备 */
     ID_SET_CLEAR,              /* 设置：清空已记住的内容 */
-    ID_SETTINGS_SCROLL         /* 设置抽屉滚动条 */
+    ID_SETTINGS_SCROLL,        /* 设置抽屉滚动条 */
+    /* 以下是无障碍/键盘焦点用的逻辑 id，与原生子控件的 HWND 控件号（100..105,
+     * 110）错开，避免与菜单/命令 id 混用。 */
+    ID_EDIT_HOST = 200,
+    ID_EDIT_PORT,
+    ID_EDIT_MEDIA,
+    ID_EDIT_SSID,
+    ID_EDIT_PASS,
+    ID_EDIT_BT,
+    ID_MON_DEVICE = 210
 };
 
 /* 界面模块（详见各 .h） */

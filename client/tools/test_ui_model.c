@@ -209,6 +209,57 @@ static void test_main_states(void)
     check(ui_main_state(&in) == UI_MAIN_IDLE, "dismissed error returns to idle");
 }
 
+/* 会话进行中驱动变为未就绪：接力句和输出不能继续声称正在写入虚拟麦克风，
+ * 但真实到达的主表读数仍应保留（手机确实在发送，只是电脑输出不成立）。 */
+static void test_driver_loss_mid_session(void)
+{
+    static const int not_ready[] = {
+        DRV_NOT_INSTALLED, DRV_NEED_REBOOT, DRV_INSTALLING,
+        DRV_WAIT_UAC, DRV_WRITING, DRV_ERROR, DRV_UNKNOWN
+    };
+    int i;
+    for (i = 0; i < (int)(sizeof(not_ready) / sizeof(not_ready[0])); i++) {
+        UiStateInput in = base_input();
+        UiRelayView r;
+        in.running = 1;
+        in.engine_state = ST_STREAMING;
+        in.frames = 12;
+        in.injected = 9600;
+        in.device_ready = 1;
+        in.driver_state = not_ready[i];
+        ui_relay_view(&in, &r);
+        check(ui_main_state(&in) == UI_MAIN_DRIVER_NOT_READY,
+              "driver lost while receiving: main state is DRIVER_NOT_READY");
+        check(wcscmp(r.title, L"声音正在写入虚拟麦克风。") != 0 && !has(r.title, L"声音正在写入"),
+              "driver lost while receiving: relay does not claim writing to the virtual mic");
+        check(r.state == UI_MAIN_DRIVER_NOT_READY,
+              "driver lost while receiving: relay reports the driver-not-ready state");
+    }
+
+    {
+        UiStateInput in = base_input();
+        UiChannelView c;
+        UiOutputView o;
+        UiPrimaryView p;
+        in.running = 1;
+        in.engine_state = ST_STREAMING;
+        in.frames = 12;
+        in.injected = 9600;
+        in.device_ready = 1;
+        in.driver_state = DRV_ERROR;
+        ui_output_view(&in, &o);
+        check(o.state == UI_OUT_NONE && wcscmp(o.label, L"没有输出") == 0
+              && has(o.note, L"驱动"),
+              "driver lost while receiving: output is 没有输出 and points at the driver");
+        ui_channel_view(&in, -12.0f, -6.0f, -5.0f, &c);
+        check(c.live && c.signal_known && wcscmp(c.signal_text, L"-6.0") == 0,
+              "driver lost while receiving: real phone signal still read on the main meter");
+        ui_primary_view(&in, NULL, NULL, &p);
+        check(p.action == UI_ACT_DISCONNECT && p.enabled,
+              "driver lost while receiving: the user can still disconnect");
+    }
+}
+
 /* ---------------------------------------------------------------- 主操作与门控 */
 static void test_primary(void)
 {
@@ -2531,6 +2582,7 @@ int main(void)
 {
     printf("== ui_model: main state / relay ==\n");
     test_main_states();
+    test_driver_loss_mid_session();
     printf("\n== ui_model: primary action / guards ==\n");
     test_primary();
     printf("\n== ui_model: direct join validation ==\n");
