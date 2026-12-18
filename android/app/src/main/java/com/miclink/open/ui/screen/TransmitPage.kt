@@ -1,7 +1,5 @@
 package com.miclink.open.ui.screen
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
@@ -67,6 +65,7 @@ import com.miclink.open.TransmitRailState
 import com.miclink.open.TransmitScreen
 import com.miclink.open.TransmitTurn
 import com.miclink.open.TransmitVolume
+import com.miclink.open.copyPlainText
 import com.miclink.open.ui.component.LocalMicLinkTokens
 import kotlin.math.roundToInt
 
@@ -74,8 +73,8 @@ import kotlin.math.roundToInt
  * 04「安静助手」发射态：接力句 + 四站进度 + 两条同尺电平 + 推流音量 / 发送静音 + 唯一主操作。
  *
  * 所有文字、读数、禁用与「轮到谁」都来自 [Transmit.screen] 的展示派生；本文件只绘制。
- * Wi-Fi 地址交接与无线直连组名 / 口令交接卡在这里呈现；采集设置抽屉已接入，
- * 辅助抽屉与排查日志由后续纵向票接入，本屏不预埋假入口。
+ * Wi-Fi 地址交接与无线直连组名 / 口令交接卡在这里呈现；采集设置与排查抽屉由
+ * 上层 [ConnectPage] 接入，本屏只提供入口。
  */
 @Composable
 fun TransmitPage(
@@ -85,6 +84,7 @@ fun TransmitPage(
     onStartClicked: () -> Unit,
     onStopRequested: () -> Unit,
     onOpenCaptureSettings: () -> Unit = {},
+    onOpenTroubleshooting: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val tokens = LocalMicLinkTokens.current
@@ -109,7 +109,7 @@ fun TransmitPage(
                 modifier = Modifier.semantics { heading() }
             )
             if (screen.phase == TransmitPhase.ERROR) {
-                ErrorCard(screen)
+                ErrorCard(screen = screen, onOpenTroubleshooting = onOpenTroubleshooting)
                 QuietButton(
                     label = "回到准备，不重新开始",
                     onClick = { vm.returnToPreparation() }
@@ -148,6 +148,10 @@ fun TransmitPage(
                     QuietButton(
                         label = "采集设置",
                         onClick = onOpenCaptureSettings
+                    )
+                    QuietButton(
+                        label = "排查",
+                        onClick = onOpenTroubleshooting
                     )
                 }
             }
@@ -403,9 +407,10 @@ private fun WifiHandoffCard(screen: TransmitScreen, onCopied: (String) -> Unit) 
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
                     .clickable(enabled = canCopy) {
-                        val clipboard = context.getSystemService(ClipboardManager::class.java)
-                        clipboard?.setPrimaryClip(ClipData.newPlainText("MicLink 本机地址", address))
-                        onCopied("已复制地址")
+                        val copied = copyPlainText(context, "MicLink 本机地址", address)
+                        onCopied(
+                            if (copied) "已复制地址" else "复制没有成功：系统剪贴板拒绝了这次写入"
+                        )
                     }
                     .padding(horizontal = 6.dp, vertical = 6.dp)
             )
@@ -505,9 +510,10 @@ private fun DirectHandoffCard(
                     onClick = {
                         val passphrase = handoff.passphrase ?: return@TextButton
                         val text = "组名：${handoff.groupName}\n口令：$passphrase"
-                        context.getSystemService(ClipboardManager::class.java)
-                            ?.setPrimaryClip(ClipData.newPlainText("MicLink 无线直连组信息", text))
-                        onCopied("已复制组名和口令")
+                        val copied = copyPlainText(context, "MicLink 无线直连组信息", text)
+                        onCopied(
+                            if (copied) "已复制组名和口令" else "复制没有成功：系统剪贴板拒绝了这次写入"
+                        )
                     },
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                 ) {
@@ -967,7 +973,7 @@ private fun MuteToggle(mute: TransmitMute, onMuteChanged: (Boolean) -> Unit) {
 // ------------------------------------------------------------------
 
 @Composable
-private fun ErrorCard(screen: TransmitScreen) {
+private fun ErrorCard(screen: TransmitScreen, onOpenTroubleshooting: () -> Unit) {
     val tokens = LocalMicLinkTokens.current
     val shape = RoundedCornerShape(12.dp)
     Column(
@@ -979,11 +985,29 @@ private fun ErrorCard(screen: TransmitScreen) {
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
+        // 事实：发生了什么。
         Text(
             text = screen.errorFact.orEmpty(),
             style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp, lineHeight = 23.sp),
             color = tokens.text1
         )
+        // 可能原因：明确标注「可能」，无法判断时不猜。
+        if (screen.errorCauses != null) {
+            Text(
+                text = "可能原因",
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                ),
+                color = tokens.text3
+            )
+            Text(
+                text = screen.errorCauses,
+                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp, lineHeight = 23.sp),
+                color = tokens.text2
+            )
+        }
+        // 下一步：轮到谁、做什么。
         Row(verticalAlignment = Alignment.Top) {
             TurnPill(screen.turn)
             Spacer(Modifier.width(8.dp))
@@ -992,6 +1016,23 @@ private fun ErrorCard(screen: TransmitScreen) {
                 style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp, lineHeight = 23.sp),
                 color = tokens.text2,
                 modifier = Modifier.weight(1f)
+            )
+        }
+        // 原始错误码与技术细节只在「排查」；这里是通往它的入口。
+        Box(
+            modifier = Modifier
+                .heightIn(min = 44.dp)
+                .clickable(role = Role.Button, onClick = onOpenTroubleshooting)
+                .padding(horizontal = 2.dp),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            Text(
+                text = "去「排查」看详情",
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold
+                ),
+                color = tokens.accent
             )
         }
     }

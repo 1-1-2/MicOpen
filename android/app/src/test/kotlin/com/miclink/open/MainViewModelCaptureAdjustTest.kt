@@ -148,9 +148,14 @@ class MainViewModelCaptureAdjustTest {
         )
         assertFalse(vm.uiState.adjustingCapture)
         assertEquals(TransmitPhase.ERROR, phase(vm))
+        // 原始服务错误保留在状态里仅供「排查」；主界面显示分类后的人话。
         assertTrue(vm.uiState.serviceError!!.contains("AudioRecord 重建失败"))
+        assertEquals(ErrorKind.AUDIO_REBUILD_FAILED, Troubleshooting.classify(vm.uiState.serviceError).kind)
         val screen = Transmit.screen(vm.uiState.transmitInput(0L))!!
-        assertTrue(screen.errorFact!!.contains("设备不支持所选输入"))
+        assertEquals("麦克风没能重新打开。", screen.title)
+        assertTrue(screen.errorFact!!.contains("调整采集设置后"))
+        assertTrue(screen.errorCauses!!.contains("输入设备"))
+        assertFalse(screen.errorFact!!.contains("AudioRecord"))
         assertFalse(screen.title.contains("正在发送"))
     }
 

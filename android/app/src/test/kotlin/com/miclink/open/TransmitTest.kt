@@ -259,8 +259,14 @@ class TransmitTest {
         )!!
         assertEquals(TransmitPhase.ERROR, screen.phase)
         assertEquals("没能继续", screen.eyebrowState)
-        assertEquals("采集没能继续。", screen.title)
+        // 错误屏按分类给出人话：麦克风被占用是用户能直接理解的事实。
+        assertEquals("麦克风被别的应用占用了。", screen.title)
         assertTrue(screen.errorFact!!.contains("麦克风被其他应用占用"))
+        assertTrue(screen.errorCauses!!.contains("录音"))
+        assertTrue(screen.nextText.contains("重新开始采集"))
+        // 原始错误码 / 技术细节只进「排查」。
+        val mainCopy = listOf(screen.title, screen.errorFact.orEmpty(), screen.errorCauses.orEmpty(), screen.nextText)
+        assertTrue(mainCopy.none { it.contains("AUDIO_DEVICE_BUSY") || it.contains("AudioRecord") })
         assertEquals("重新开始采集", screen.primaryLabel)
         assertTrue(screen.primaryEnabled)
         assertFalse(screen.primaryStops)

@@ -2,7 +2,8 @@ package com.miclink.open
 
 /** Shared sink for the UI and this application's existing logcat messages. */
 object AppLog {
-    private val buffer = EventLog()
+    /** 进程内唯一的日志环：界面与服务写同一份，「排查」读的就是它。 */
+    val buffer = EventLog()
     fun snapshot(): EventLog.Snapshot = buffer.snapshot()
     fun clear(): EventLog.Snapshot = buffer.clear()
     private fun write(priority: Int, level: String, tag: String, message: String, error: Throwable?): Int {

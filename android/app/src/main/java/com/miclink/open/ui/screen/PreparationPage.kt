@@ -88,6 +88,7 @@ fun PreparationPage(
     onReauthorizePermissions: () -> Unit,
     onRefreshEnvironment: () -> Unit,
     onOpenCaptureSettings: () -> Unit = {},
+    onOpenTroubleshooting: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -218,6 +219,20 @@ fun PreparationPage(
                 hint = screen.memoryHint,
                 onClear = { vm.clearRememberedMode() }
             )
+        }
+
+        // 「排查」不占首屏：准备态仅在底部给出一个轻入口；日志与错误细节都在抽屉里。
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End
+        ) {
+            TextButton(onClick = onOpenTroubleshooting) {
+                Text(
+                    text = "排查",
+                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
+                    color = tokens.text2
+                )
+            }
         }
 
         }

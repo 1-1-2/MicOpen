@@ -128,6 +128,8 @@ data class TransmitScreen(
     val primaryStops: Boolean,
     val dockNote: String?,
     val errorFact: String?,
+    /** 错误屏的「可能原因」：来自 [Troubleshooting] 的分类，不显示原始码。 */
+    val errorCauses: String?,
     /** 错误屏提供「回到准备，不重新开始」。 */
     val showReturnToPrepare: Boolean,
     /** 仅 Wi-Fi 等待电脑时：展示电脑要填的本机地址与端口。 */
@@ -173,8 +175,10 @@ object Transmit {
             phase != TransmitPhase.CHECKING
         val collect = collectMeter(input, phase)
         val send = sendMeter(input, phase, volume)
-        val errorFact = if (phase == TransmitPhase.ERROR) {
-            input.errorMessage?.takeIf { it.isNotBlank() } ?: "采集服务已经停止，没有给出具体原因。"
+        // 错误屏只展示分类后的事实 / 可能原因 / 下一步；原始错误码与技术细节
+        // 留给「排查」（见 Troubleshooting）——主界面绝不直接显示服务原文。
+        val errorStory = if (phase == TransmitPhase.ERROR) {
+            Troubleshooting.classify(input.errorMessage)
         } else {
             null
         }
@@ -195,9 +199,9 @@ object Transmit {
             eyebrowState = eyebrowState(phase),
             eyebrowMeta = eyebrowMeta(mode, debugTone),
             timerText = timerText,
-            title = relayTitle(phase, mode, debugTone, volume, input.sendMuted),
+            title = errorStory?.title ?: relayTitle(phase, mode, debugTone, volume, input.sendMuted),
             turn = turn(phase, input.sendMuted, volume),
-            nextText = relayNext(phase, mode, debugTone, volume, input.sendMuted, input.directGroup),
+            nextText = errorStory?.next ?: relayNext(phase, mode, debugTone, volume, input.sendMuted, input.directGroup),
             showMainBody = showMainBody,
             rail = rail,
             collect = collect,
@@ -212,7 +216,8 @@ object Transmit {
             primaryEnabled = primaryEnabled(phase),
             primaryStops = phase != TransmitPhase.ERROR && phase != TransmitPhase.CHECKING,
             dockNote = dockNote(phase, mode, debugTone, elapsedText),
-            errorFact = errorFact,
+            errorFact = errorStory?.fact,
+            errorCauses = errorStory?.causes,
             showReturnToPrepare = phase == TransmitPhase.ERROR,
             wifiAddress = wifi?.first,
             wifiPort = wifi?.second,

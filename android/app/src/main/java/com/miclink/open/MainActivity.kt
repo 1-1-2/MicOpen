@@ -175,6 +175,8 @@ class MainActivity : ComponentActivity() {
             clearRemembered = { TransportSelection.clearRemembered(this) }
         )
         vm.loadTheme(prefs)
+        // 「排查」复制走真实系统剪贴板：只有系统接受才反馈成功，被拒绝不假装复制。
+        vm.clipboardWriter = ClipboardWriter { label, text -> copyPlainText(this, label, text) }
         refreshEnvironment()
 
         // 通知「停止」经本 Activity 打开（singleTop）：冷启动走 onCreate 的

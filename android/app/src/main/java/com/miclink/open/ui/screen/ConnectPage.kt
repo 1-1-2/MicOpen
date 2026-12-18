@@ -39,6 +39,7 @@ fun ConnectPage(
 ) {
     val state = vm.uiState
     var showCaptureSettings by rememberSaveable { mutableStateOf(false) }
+    var showTroubleshooting by rememberSaveable { mutableStateOf(false) }
     // 推流中计时用：250ms 刷新只影响顶部小计时；电平原生 20Hz 回调已驱动重组。
     val nowElapsedMs = rememberStreamingClock(
         active = state.state == MicCaptureService.STATE_STREAMING,
@@ -54,6 +55,7 @@ fun ConnectPage(
             onReauthorizePermissions = onReauthorizePermissions,
             onRefreshEnvironment = onRefreshEnvironment,
             onOpenCaptureSettings = { showCaptureSettings = true },
+            onOpenTroubleshooting = { showTroubleshooting = true },
             modifier = modifier
         )
     } else {
@@ -64,6 +66,7 @@ fun ConnectPage(
             onStartClicked = onStartClicked,
             onStopRequested = { vm.requestStopConfirmation() },
             onOpenCaptureSettings = { showCaptureSettings = true },
+            onOpenTroubleshooting = { showTroubleshooting = true },
             modifier = modifier
         )
     }
@@ -71,6 +74,12 @@ fun ConnectPage(
         CaptureSettingsDrawer(
             vm = vm,
             onDismiss = { showCaptureSettings = false }
+        )
+    }
+    if (showTroubleshooting) {
+        TroubleshootingDrawer(
+            vm = vm,
+            onDismiss = { showTroubleshooting = false }
         )
     }
 }

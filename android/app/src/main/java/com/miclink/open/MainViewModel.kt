@@ -80,7 +80,14 @@ data class MainUiState(
     val pendingPermissionRequest: PendingPermissionRequest? = null,
     /** 手机建组后展示的组名 / 口令（无组时为 null）。 */
     val directGroup: DirectGroupCredential? = null,
+    /** 实时事件日志快照（后台记录一直更新，即使「排查」当前暂停展示）。 */
     val eventLog: EventLog.Snapshot = AppLog.snapshot(),
+    /** 「排查」是否暂停更新：暂停时展示 / 复制都用 [frozenLog]。 */
+    val logPaused: Boolean = false,
+    /** 按下暂停那一刻的冻结快照；未暂停为 null。清空会连它一起清掉。 */
+    val frozenLog: EventLog.Snapshot? = null,
+    /** 最近一次复制日志快照的可见反馈（成功或失败都如实显示）。 */
+    val logCopyFeedback: CopyFeedback? = null,
     /** 本回推流会话开始时刻（SystemClock.elapsedRealtime；0 = 无会话，时长显示「—」）。 */
     val sessionStartElapsedMs: Long = 0L,
     /** 网络传输方式（ConnectivityManager 实读；空 = 未知，UI 显示「—」）。 */
@@ -183,7 +190,9 @@ fun MainUiState.transmitInput(nowElapsedMs: Long): TransmitInput = TransmitInput
  * 用 Compose [mutableStateOf] 而非 StateFlow：单屏应用无需引入协程依赖。
  */
 class MainViewModel(
-    private val adjustScheduler: CaptureAdjustScheduler = MainThreadCaptureAdjustScheduler
+    private val adjustScheduler: CaptureAdjustScheduler = MainThreadCaptureAdjustScheduler,
+    /** 进程内事件日志环：应用里就是 [AppLog.buffer]；纯 JVM 测试可注入自己的。 */
+    private val log: EventLog = AppLog.buffer
 ) : ViewModel() {
     private var pendingDirectPeer: String? = null
     private var pendingDirectRefresh = false
@@ -264,11 +273,84 @@ class MainViewModel(
         )
     }
 
-    fun clearEventLog(): EventLog.Snapshot = AppLog.clear().also {
-        uiState = uiState.copy(eventLog = it)
+    /**
+     * 「排查」清空：清掉实时日志，也清掉暂停时的冻结快照（对应快照一起清），
+     * 并收起上一次的复制反馈。仍在暂停时，后台新事件不会让已清空的视图复活，
+     * 直到用户点「继续更新」。
+     */
+    fun clearEventLog(): EventLog.Snapshot {
+        val empty = log.clear()
+        uiState = uiState.copy(
+            eventLog = empty,
+            frozenLog = if (uiState.logPaused) empty else null,
+            logCopyFeedback = null
+        )
+        return empty
     }
 
-    var uiState: MainUiState by mutableStateOf(MainUiState())
+    /** 「排查」暂停 / 继续更新：暂停时冻结当前快照；后台记录不受影响。 */
+    fun toggleLogPause() {
+        if (uiState.logPaused) {
+            // 继续更新：立刻取一次最新实时快照，不用等下一次 500ms 轮询。
+            uiState = uiState.copy(
+                logPaused = false,
+                frozenLog = null,
+                eventLog = log.snapshot(),
+                logCopyFeedback = null
+            )
+        } else {
+            val snapshot = log.snapshot()
+            uiState = uiState.copy(
+                logPaused = true,
+                frozenLog = snapshot,
+                eventLog = snapshot,
+                logCopyFeedback = null
+            )
+        }
+    }
+
+    /**
+     * 「排查」复制当前快照：暂停时复制冻结快照，否则复制此刻的最新快照。
+     * 只有系统剪贴板接受写入才反馈「已复制」；被拒绝 / 抛错 / 没有通道都如实说失败。
+     * 空日志不写剪贴板、也不假装复制。
+     */
+    fun copyLogSnapshot(): CopyFeedback {
+        val paused = uiState.logPaused
+        val snapshot = if (paused) uiState.frozenLog ?: EventLog.Snapshot(0, "", 0, 0) else log.snapshot()
+        if (snapshot.count == 0 || snapshot.text.isBlank()) {
+            val feedback = CopyFeedback(success = false, message = "还没有记录可以复制。")
+            uiState = uiState.copy(
+                eventLog = if (paused) uiState.eventLog else snapshot,
+                logCopyFeedback = feedback
+            )
+            return feedback
+        }
+        val accepted = try {
+            clipboardWriter?.write("MicLink 排查日志", snapshot.text) == true
+        } catch (t: Throwable) {
+            false
+        }
+        val feedback = if (accepted) {
+            val message = if (paused) {
+                "已复制暂停时的 ${snapshot.count} 条记录。"
+            } else {
+                "已复制 ${snapshot.count} 条记录。"
+            }
+            CopyFeedback(success = true, message = message)
+        } else {
+            CopyFeedback(
+                success = false,
+                message = "复制没有成功：系统剪贴板拒绝了这次写入。记录还在，可以长按文字手动复制。"
+            )
+        }
+        uiState = uiState.copy(
+            eventLog = if (paused) uiState.eventLog else snapshot,
+            logCopyFeedback = feedback
+        )
+        return feedback
+    }
+
+    var uiState: MainUiState by mutableStateOf(MainUiState(eventLog = log.snapshot()))
         private set
 
     /**
@@ -296,6 +378,9 @@ class MainViewModel(
 
     /** 调试音在运行中改变（服务需要重建或释放采集链路，改变音频来源）。 */
     private var debugTonePushPending = false
+
+    /** Activity 注入的真实系统剪贴板通道；未注入 / 被拒绝时复制如实失败。 */
+    var clipboardWriter: ClipboardWriter? = null
 
     /**
      * Activity 在服务绑定期间注入的即时控制通道：音量 / 发送静音一改就推给服务，
@@ -721,6 +806,8 @@ class MainViewModel(
         if (uiState.state == MicCaptureService.STATE_ERROR || uiState.serviceError != null) {
             uiState = uiState.copy(serviceError = message)
         } else {
+            // 状态回调没赶上错误时，也按同一个分类把原始码写进「排查」日志。
+            logError(message)
             uiState = uiState.copy(error = message)
         }
     }
@@ -760,7 +847,8 @@ class MainViewModel(
 
     /** 轮询统计（Activity 的 500ms 刷新循环调用）。 */
     fun pollStats(service: MicCaptureService?) {
-        val snapshot = AppLog.snapshot()
+        // 实时事件日志一直刷新（即使「排查」当前暂停，后台也继续记录）。
+        val snapshot = log.snapshot()
         if (uiState.eventLog.version != snapshot.version) uiState = uiState.copy(eventLog = snapshot)
         val svc = service
         pendingDirectPeer?.let { id -> pendingDirectPeer = null; svc?.connectDirectPeer(id) }
@@ -905,6 +993,10 @@ class MainViewModel(
             return
         }
         val streaming = state == MicCaptureService.STATE_STREAMING
+        if (state == MicCaptureService.STATE_ERROR && previous != MicCaptureService.STATE_ERROR) {
+            // 一次错误只记一条带原始码的排查日志；随后的 onServiceError 只更新详情。
+            logError(detail.ifBlank { uiState.serviceError })
+        }
         var next = uiState.copy(
             state = state,
             detail = detail,
@@ -921,11 +1013,13 @@ class MainViewModel(
             peakDb = if (streaming) uiState.peakDb else LevelMeter.SILENCE_DB,
             sessionStartElapsedMs = if (streaming) uiState.sessionStartElapsedMs else 0L,
             routedDeviceLabel = if (streaming) uiState.routedDeviceLabel else null,
+            // 错误解除（服务回报任何非错误状态）：错误事实随之清掉，主界面恢复
+            // 当前真实状态，不长期停在错误；STOPPED / IDLE 的「错误保留到用户处理」
+            // 已在上面提前返回。
             serviceError = when (state) {
                 MicCaptureService.STATE_ERROR ->
                     detail.ifBlank { uiState.serviceError ?: "采集服务出错" }
-                MicCaptureService.STATE_STOPPED, MicCaptureService.STATE_IDLE -> null
-                else -> uiState.serviceError
+                else -> null
             }
         )
         if (state == MicCaptureService.STATE_STOPPED || state == MicCaptureService.STATE_IDLE) {
@@ -1057,8 +1151,18 @@ class MainViewModel(
         uiState = uiState.copy(stopConfirmPending = false)
     }
 
+    /**
+     * 把一条错误按分类写进「排查」日志：原始码 + 已遮盖敏感值的详情。
+     * 日志是这些技术细节的唯一落点；主界面只拿 [Troubleshooting.classify] 的人话部分。
+     */
+    private fun logError(raw: String?) {
+        val story = Troubleshooting.classify(raw)
+        log.append("ERROR", "故障", "${story.code} · ${story.technical}")
+    }
+
     /** 错误（服务会自行停止；UI 弹一次性对话框，见 [consumeMessage]）。 */
     fun onError(message: String) {
+        logError(message)
         uiState = uiState.copy(error = message)
     }
 

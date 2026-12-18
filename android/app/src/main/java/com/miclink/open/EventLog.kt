@@ -19,15 +19,11 @@ class EventLog(
     private var dropped = 0L
     private var cached = Snapshot(0, "", 0, 0)
     private val format = DateTimeFormatter.ofPattern("HH:mm:ss.SSS", Locale.ROOT).withZone(ZoneId.systemDefault())
-    private val privateValue = Regex("""(?i)\b(pin|password|secret|token|authorization)\s*[:=]\s*(?:"[^"]*"|'[^']*'|\S+)""")
-    private val authorization = Regex("""(?i)\bauthorization\s*[:=]\s*[^\r\n]+""")
-    private val credential = Regex("""(?:github_pat_|gh[pousr]_|tskey-)[A-Za-z0-9_-]{8,}""")
 
     init { require(maxEntries > 0 && maxCharacters >= 128) }
 
-    fun sanitize(value: String): String = credential.replace(privateValue.replace(authorization.replace(value, "Authorization=[已隐藏]")) {
-        "${it.groupValues[1]}=[已隐藏]"
-    }, "[已隐藏]")
+    /** 与「排查」错误详情共用同一份敏感值遮盖规则。 */
+    fun sanitize(value: String): String = SecretScrubber.sanitize(value)
 
     @Synchronized
     fun append(level: String, tag: String, message: String) {

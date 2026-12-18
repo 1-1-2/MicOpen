@@ -496,19 +496,28 @@ class CaptureSettingsSheetTest {
 
     @Test
     fun failedAdjustmentShowsTheRealServiceErrorInsteadOfStillSending() {
+        val raw = "应用新采集选项时 AudioRecord 重建失败：设备不支持所选输入"
         val screen = Transmit.screen(
             TransmitInput(
                 state = MicCaptureService.STATE_ERROR,
                 mode = ConnectionMode.WIFI,
                 adjusting = false,
-                errorMessage = "应用新采集选项时 AudioRecord 重建失败：设备不支持所选输入",
+                errorMessage = raw,
                 rmsDb = -15f,
                 peakDb = -5f
             )
         )!!
         assertEquals(TransmitPhase.ERROR, screen.phase)
-        assertTrue(screen.errorFact!!.contains("AudioRecord 重建失败"))
-        assertTrue(screen.errorFact!!.contains("设备不支持所选输入"))
+        // 真实的调整失败被归为「麦克风没能重新打开」；主界面说的是人话，
+        // 原始技术细节仍在错误分类里，留给「排查」展示。
+        val story = Troubleshooting.classify(raw)
+        assertEquals(ErrorKind.AUDIO_REBUILD_FAILED, story.kind)
+        assertEquals("麦克风没能重新打开。", screen.title)
+        assertTrue(screen.errorFact!!.contains("调整采集设置后"))
+        assertTrue(screen.errorCauses!!.contains("输入设备"))
+        assertTrue(story.technical.contains("AudioRecord 重建失败"))
+        assertTrue(story.technical.contains("设备不支持所选输入"))
+        assertFalse(screen.errorFact!!.contains("AudioRecord"))
         assertFalse(screen.title.contains("正在发送"))
         assertFalse(screen.eyebrowState.contains("正在发送"))
         assertEquals("—", screen.collect.valueText)

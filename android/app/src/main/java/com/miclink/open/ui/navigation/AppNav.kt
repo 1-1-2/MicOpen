@@ -5,7 +5,9 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -52,6 +54,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.miclink.open.MainViewModel
 import com.miclink.open.R
+import com.miclink.open.Troubleshooting
 import com.miclink.open.ui.screen.AboutScreen
 import com.miclink.open.ui.screen.AdvancedPage
 import com.miclink.open.ui.screen.AppearanceScreen
@@ -376,10 +379,10 @@ private fun StopConfirmDialog(vm: MainViewModel, onConfirm: () -> Unit) {
 }
 
 /**
- * 错误弹窗（服务停止类）。
+ * 一次性错误弹窗（服务启动失败 / 端口非法等）。
  *
- * 区分对待：错误（服务已停）必须被明确看到 → 对话框；
- * 设置变更类提示 → Snackbar（R-05，不打断）。
+ * 与错误屏同一套分类：只显示事实、可能原因与下一步；原始错误码与技术细节
+ * 只进「排查」，不在弹窗里直接抛出服务原文。确认后回到正常界面。
  */
 @Composable
 private fun ErrorDialog(vm: MainViewModel) {
@@ -387,10 +390,27 @@ private fun ErrorDialog(vm: MainViewModel) {
     if (error == null) {
         return
     }
+    val story = Troubleshooting.classify(error)
     AlertDialog(
         onDismissRequest = { vm.consumeMessage() },
-        title = { Text(stringResource(R.string.app_name)) },
-        text = { Text(error) },
+        title = { Text(story.title) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(story.fact)
+                Text(
+                    text = "可能原因",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(story.causes)
+                Text(
+                    text = "下一步",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(story.next)
+            }
+        },
         confirmButton = {
             TextButton(onClick = { vm.consumeMessage() }) {
                 Text("知道了")
