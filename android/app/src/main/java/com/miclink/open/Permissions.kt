@@ -29,15 +29,23 @@ object Permissions {
         LocalNetworkPermission.NAME
     )
 
-    /** 纯函数：选择 + SDK 决定的必需权限（顺序稳定）。 */
+    /**
+     * 纯函数：选择 + 调试音设置 + SDK 决定的完整权限规划（唯一规划入口）。
+     * 运行时按 blocking/optional 判断；[required]/[missing]/[allGranted] 是保留给
+     * 既有选择/权限测试与旧调用方的历史严格集合（含通知、不感知调试音）。
+     */
+    fun plan(selection: TransportSelection, debugTone: Boolean, sdk: Int = Build.VERSION.SDK_INT): PermissionPlan =
+        PermissionPlanner.plan(selection, debugTone, sdk)
+
+    /** 纯函数：选择 + SDK 决定的可申请权限（顺序稳定；历史严格集合）。 */
     fun required(selection: TransportSelection, sdk: Int = Build.VERSION.SDK_INT): List<String> =
-        selection.requiredPermissions(sdk)
+        PermissionPlanner.plan(selection, debugTone = false, sdk = sdk).all
 
-    /** 纯函数：选择 + SDK + 已授予集合 -> 尚未授予的权限。 */
+    /** 纯函数：选择 + SDK + 已授予集合 -> 尚未授予的权限（历史严格集合，含通知）。 */
     fun missing(selection: TransportSelection, sdk: Int = Build.VERSION.SDK_INT, granted: Set<String>): List<String> =
-        required(selection, sdk).filterNot { it in granted }
+        PermissionPlanner.plan(selection, debugTone = false, sdk = sdk).missingAll(granted)
 
-    /** 纯函数：是否全部已授予。 */
+    /** 纯函数：历史严格集合是否全部已授予（按需启动请用 [plan] 的 blocking）。 */
     fun allGranted(selection: TransportSelection, sdk: Int = Build.VERSION.SDK_INT, granted: Set<String>): Boolean =
         missing(selection, sdk, granted).isEmpty()
 

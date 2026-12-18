@@ -580,7 +580,7 @@ class MicCaptureService : Service() {
         //    Android 14+ 对 microphone 型前台服务有权限校验；拿不到麦克风权限时逐级降级，
         //    保证"调试音模式"在无麦克风权限的设备上仍可用。
         if (!startForegroundSafely()) {
-            fail("无法启动前台服务（请确认已授予通知权限）")
+            fail("无法启动前台服务，请稍后重试或检查系统限制")
             return
         }
 
@@ -601,9 +601,16 @@ class MicCaptureService : Service() {
         }
         connectionSelection = selection
         // 4) 权限兜底检查只看本次会话的服务内选择（与界面申请共用同一纯函数）。
-        val missingPermissions = Permissions.missing(selection, Build.VERSION.SDK_INT, Permissions.granted(this))
+        //    按当前调度设置（调试音不要求麦克风）分类：通知被拒、调试音不拿麦克风都不阻断。
+        val permissionPlan = PermissionPlanner.plan(
+            selection,
+            debugTone = debugTone,
+            sdk = Build.VERSION.SDK_INT
+        )
+        val missingPermissions = permissionPlan.missingBlocking(Permissions.granted(this))
         if (missingPermissions.isNotEmpty()) {
-            fail("${Permissions.describeMissing(missingPermissions)}，请返回连接页点击启动并授权")
+            val labels = missingPermissions.map { permissionPlan.requirement(it)?.label ?: it }
+            fail("缺少权限：${labels.joinToString("、")}，请返回连接页点击「开始采集」并授权")
             return
         }
 

@@ -3,6 +3,7 @@ package com.miclink.open
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.provider.Settings
 import android.widget.Toast
 
@@ -38,6 +39,32 @@ object ConnectionSettings {
             Toast.makeText(context, "此系统无法打开设置，请手动进入对应设置", Toast.LENGTH_LONG).show()
         } catch (_: SecurityException) {
             Toast.makeText(context, "系统限制了设置入口，请手动进入对应设置", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /**
+     * 打开本应用的系统设置页（权限被永久拒绝、系统不再弹窗时的重新授权路径）。
+     * 真实系统页由系统呈现；应用不模拟权限对话框。
+     */
+    fun openAppSettings(context: Context) {
+        val details = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:${context.packageName}")
+        )
+        try {
+            context.startActivity(details)
+            return
+        } catch (_: ActivityNotFoundException) {
+            // Fall through to the generic settings list.
+        } catch (_: SecurityException) {
+            // Some OEMs restrict the details action; try the generic list.
+        }
+        try {
+            context.startActivity(Intent(Settings.ACTION_SETTINGS))
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(context, "此系统无法打开设置，请手动进入应用权限设置", Toast.LENGTH_LONG).show()
+        } catch (_: SecurityException) {
+            Toast.makeText(context, "系统限制了设置入口，请手动进入应用权限设置", Toast.LENGTH_LONG).show()
         }
     }
 }

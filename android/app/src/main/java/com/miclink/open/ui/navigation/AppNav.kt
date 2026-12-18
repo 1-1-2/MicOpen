@@ -89,7 +89,9 @@ private const val TAB_SLIDE_MS: Int = 180
 fun AppNav(
     vm: MainViewModel,
     onStartClicked: () -> Unit,
-    onStopClicked: () -> Unit
+    onStopClicked: () -> Unit,
+    onReauthorizePermissions: () -> Unit = {},
+    onRefreshEnvironment: () -> Unit = {}
 ) {
     val navController = rememberNavController()
 
@@ -102,6 +104,8 @@ fun AppNav(
             HomeShell(
                 vm = vm,
                 onStartClicked = onStartClicked,
+                onReauthorizePermissions = onReauthorizePermissions,
+                onRefreshEnvironment = onRefreshEnvironment,
                 onOpenAppearance = { navController.navigate(ROUTE_APPEARANCE) },
                 onOpenAbout = { navController.navigate(ROUTE_ABOUT) }
             )
@@ -125,6 +129,8 @@ fun AppNav(
 private fun HomeShell(
     vm: MainViewModel,
     onStartClicked: () -> Unit,
+    onReauthorizePermissions: () -> Unit,
+    onRefreshEnvironment: () -> Unit,
     onOpenAppearance: () -> Unit,
     onOpenAbout: () -> Unit
 ) {
@@ -268,7 +274,9 @@ private fun HomeShell(
                         HomeTab.CONNECT -> ConnectPage(
                             vm = vm,
                             scrollState = connectScroll,
-                            onStartClicked = onStartClicked
+                            onStartClicked = onStartClicked,
+                            onReauthorizePermissions = onReauthorizePermissions,
+                            onRefreshEnvironment = onRefreshEnvironment
                         )
                         HomeTab.SOURCE -> SourcePage(
                             vm = vm,

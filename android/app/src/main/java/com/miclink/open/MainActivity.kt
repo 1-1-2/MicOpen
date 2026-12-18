@@ -57,25 +57,38 @@ class MainActivity : ComponentActivity() {
 
     private val vm: MainViewModel by viewModels()
 
+    /** 系统准备条件的只读读取器（WLAN / 蓝牙 / USB 数据线与调试）。 */
+    private val conditionsReader by lazy { PreparationConditionsReader(this) }
+
     /**
-     * 运行时权限申请（Activity Result API）。
+     * 按需权限申请（Activity Result API）：只在点击“开始采集”或拒绝提示里的
+     * “重新授权”时发起，进入页面不预先申请。
      *
-     * 回调里**重新检查实际权限状态**而不是信任回调 Map：用户直接划掉对话框时
-     * 部分 ROM 会回传空 Map（`all {}` 对空集合恒为 true，会误判为全部授予）。
+     * 回调里重新读取实际权限状态，不信任回调 Map（用户直接划掉对话框时部分
+     * ROM 会回传空 Map）。点“开始采集”触发的申请在阻断项满足后继续启动；
+     * 通知被拒不影响阻断判断；点“重新授权”只刷新状态，不擅自开始采集。
      */
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
-        val selection = vm.uiState.selection
-        if (Permissions.allGranted(selection, Build.VERSION.SDK_INT, Permissions.granted(this))) {
-            startCaptureService()
-        } else {
-            vm.onError(
-                getString(
-                    R.string.permission_denied,
-                    Permissions.describeMissing(selection, Build.VERSION.SDK_INT, Permissions.granted(this))
-                )
-            )
+        val pending = vm.consumePendingPermissionRequest()
+        val granted = Permissions.granted(this)
+        refreshEnvironment(granted)
+        vm.onPermissionResult(pending?.permissions.orEmpty(), granted)
+        if (pending?.startAfterGrant != true) return@registerForActivityResult
+
+        val config = vm.readConfig()
+        if (config == null) {
+            vm.onError(getString(R.string.error_invalid_port))
+            return@registerForActivityResult
+        }
+        when (val decision = Preparation.decide(vm.uiState.preparationInput(Build.VERSION.SDK_INT))) {
+            is StartDecision.Ready -> {
+                Prefs(this).save(config)
+                startCaptureService()
+            }
+            is StartDecision.Blocked -> vm.onMessage("还不能开始：${decision.reason}")
+            is StartDecision.NeedsPermissions -> Unit // 拒绝提示已就地显示，等待重新授权或改用调试音。
         }
     }
 
@@ -144,8 +157,14 @@ class MainActivity : ComponentActivity() {
         // 主题默认值与预置表自洽，否则直接崩在启动阶段，而不是静默丢设置。
         Prefs.verifyDefaults()
         val prefs = Prefs(this)
-        vm.loadConfig(prefs, TransportSelection.read(this)) { TransportSelection.save(this, it) }
+        vm.loadConfig(
+            prefs = prefs,
+            selection = TransportSelection.readRemembered(this),
+            persistSelection = { TransportSelection.saveRemembered(this, it) },
+            clearRemembered = { TransportSelection.clearRemembered(this) }
+        )
         vm.loadTheme(prefs)
+        refreshEnvironment()
 
         // 通知「停止」经本 Activity 打开（singleTop）：冷启动走 onCreate 的
         // intent，热启动走 onNewIntent；均只置确认标志，不直接停服务（C-05）。
@@ -164,7 +183,9 @@ class MainActivity : ComponentActivity() {
                     AppNav(
                         vm = vm,
                         onStartClicked = { onStartClicked() },
-                        onStopClicked = { onStopClicked() }
+                        onStopClicked = { onStopClicked() },
+                        onReauthorizePermissions = { onReauthorizePermissions() },
+                        onRefreshEnvironment = { refreshEnvironment() }
                     )
                 }
             }
@@ -196,6 +217,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        // 从系统设置页返回后重新读取条件/权限，让已处理的检查通过、拒绝提示消失。
+        refreshEnvironment()
         mainHandler.post(uiRefreshRunnable)
     }
 
@@ -225,30 +248,67 @@ class MainActivity : ComponentActivity() {
     // 动作
     // ------------------------------------------------------------------
 
+    /** 实读系统条件与已授予权限，灌入主界面状态（不改任何系统设置）。 */
+    private fun refreshEnvironment(granted: Set<String> = Permissions.granted(this)) {
+        vm.onEnvironment(granted, conditionsReader.read())
+    }
+
+    /**
+     * “开始采集”的唯一入口：先按当前选择/设置/系统条件决定。
+     * 未选方式或条件缺失时明确说明还不能开始；需要权限时按需申请；就绪才启动服务。
+     */
     private fun onStartClicked() {
         val config = vm.readConfig()
         if (config == null) {
             vm.onError(getString(R.string.error_invalid_port))
             return
         }
-        Prefs(this).save(config)
-        val selection = vm.uiState.selection
-        val missing = Permissions.missing(selection, Build.VERSION.SDK_INT, Permissions.granted(this))
-        if (missing.isNotEmpty()) {
-            permissionLauncher.launch(missing.toTypedArray())
+        // 每次点击都按当前真实系统状态重算（用户可能刚在快捷设置里改了开关）。
+        refreshEnvironment()
+        when (val decision = Preparation.decide(vm.uiState.preparationInput(Build.VERSION.SDK_INT))) {
+            is StartDecision.Blocked -> vm.onMessage("还不能开始：${decision.reason}")
+            is StartDecision.NeedsPermissions -> {
+                val request = (decision.blocking + decision.optional).toSet()
+                if (request.isEmpty()) return
+                vm.onPermissionsRequested(request, startAfterGrant = true)
+                permissionLauncher.launch(request.toTypedArray())
+            }
+            StartDecision.Ready -> {
+                Prefs(this).save(config)
+                startCaptureService()
+            }
+        }
+    }
+
+    /**
+     * 拒绝提示里的“重新授权”：系统还愿意弹窗就再次申请；已被永久拒绝时打开
+     * 本应用的系统设置页让用户允许。只刷新状态，不自动开始采集。
+     */
+    private fun onReauthorizePermissions() {
+        val selection = vm.uiState.selection ?: return
+        val granted = Permissions.granted(this)
+        refreshEnvironment(granted)
+        val plan = Permissions.plan(selection, vm.uiState.debugTone, Build.VERSION.SDK_INT)
+        val missing = plan.missingAll(granted)
+        if (missing.isEmpty()) return
+        val canAskAgain = missing.any { shouldShowRequestPermissionRationale(it) }
+        if (!canAskAgain && vm.uiState.deniedPermissions.any { it in missing }) {
+            ConnectionSettings.openAppSettings(this)
             return
         }
-        startCaptureService()
+        vm.onPermissionsRequested(missing.toSet(), startAfterGrant = false)
+        permissionLauncher.launch(missing.toTypedArray())
     }
 
     private fun startCaptureService() {
         val config = vm.readConfig() ?: return
+        val selection = vm.uiState.selection ?: return
         // 落盘用「静音前档位」（muted 是瞬态不持久化）；START Intent 带
         // 当前生效音量（静音中启动 = 0），避免"界面静音、服务却有声"的窗口。
         val intent = MicCaptureService.buildStartIntent(
             this,
             config.copy(volume = vm.effectiveVolume()),
-            vm.uiState.selection
+            selection
         )
         try {
             ContextCompat.startForegroundService(this, intent)

@@ -50,8 +50,18 @@ data class MainUiState(
     val directSearching: Boolean = false,
     val directPeers: List<DirectPeer> = emptyList(),
     val directConnecting: Boolean = false,
-    /** 连接选择（方式 + 直连方向）；界面、权限、启动请求共用这一份。 */
-    val selection: TransportSelection = TransportSelection(ConnectionMode.WIFI),
+    /** 连接选择（方式 + 直连方向）；没有记住也未被选择时为 null，绝不预选 Wi-Fi。 */
+    val selection: TransportSelection? = null,
+    /** 已记住的偏好方式（只用于“上次用…”提示；不是运行状态）。 */
+    val rememberedMode: ConnectionMode? = null,
+    /** 系统准备条件（WLAN/蓝牙/USB 等；未知为 null）。 */
+    val conditions: PreparationConditions = PreparationConditions(),
+    /** 系统当前已授予的权限（Activity 每次刷新实读）。 */
+    val grantedPermissions: Set<String> = emptySet(),
+    /** 已尝试申请但仍被拒的权限；授予后自动移出，不落盘。 */
+    val deniedPermissions: Set<String> = emptySet(),
+    /** 等待系统权限回调的申请（权限列表 + 获批后是否继续开始采集）。 */
+    val pendingPermissionRequest: PendingPermissionRequest? = null,
     /** 手机建组后展示的组名 / 口令（无组时为 null）。 */
     val directGroup: DirectGroupCredential? = null,
     val eventLog: EventLog.Snapshot = AppLog.snapshot(),
@@ -88,10 +98,28 @@ data class MainUiState(
     val stopConfirmPending: Boolean = false
 ) {
     /** DIRECT 方向：true = 手机建组（GO，默认），false = 手机加入电脑组（旧对照路径）。 */
-    val directPhoneGo: Boolean get() = selection.directPhoneGo
+    val directPhoneGo: Boolean get() = selection?.directPhoneGo == true
     val isRunning: Boolean get() = MicCaptureService.isRunning
     val isStreaming: Boolean get() = MicCaptureService.isStreaming
 }
+
+/** 一次按需权限申请：记下当时申请了什么，回调后据此说明被拒项。 */
+data class PendingPermissionRequest(
+    val permissions: Set<String>,
+    val startAfterGrant: Boolean
+)
+
+/** 把主界面状态折成 04 准备态的纯输入（界面、权限申请、启动决定共用）。 */
+fun MainUiState.preparationInput(sdk: Int): PreparationInput = PreparationInput(
+    selection = selection,
+    debugTone = debugTone,
+    capture = capture,
+    sdk = sdk,
+    granted = grantedPermissions,
+    denied = deniedPermissions,
+    conditions = conditions,
+    rememberedMode = rememberedMode
+)
 
 /**
  * MainViewModel -- 主界面的唯一状态容器。
@@ -104,33 +132,76 @@ class MainViewModel : ViewModel() {
     private var pendingDirectPeer: String? = null
     private var pendingDirectRefresh = false
     private var selectionStore: ((TransportSelection) -> Unit)? = null
+    private var clearSelectionStore: (() -> Unit)? = null
     fun connectDirectPeer(id: String) { pendingDirectPeer = id }
     fun refreshDirectPeers() { pendingDirectRefresh = true }
 
     /**
-     * 直连方向切换（仅 DIRECT 且未运行时）：落盘 + 立即反映到 UI。
-     * 启动请求携带这份选择，运行中不可切换。
+     * 连接方式切换（未运行时）：落盘并更新界面选择。
+     * 直连方向固定为“手机建组、电脑加入”，普通界面不再提供旧方向切换。
      */
-    fun onDirectDirectionChanged(phoneGo: Boolean) {
-        if (uiState.isRunning) return
-        applySelection(uiState.selection.copy(directPhoneGo = phoneGo), clearGroup = true)
-    }
-
-    /** 连接方式切换（未运行时）：落盘并更新界面选择。 */
     fun onTransportModeChanged(mode: ConnectionMode) {
         if (uiState.isRunning) return
-        applySelection(
-            uiState.selection.copy(mode = mode),
-            clearGroup = uiState.selection.mode != mode
+        if (uiState.selection?.mode == mode) return
+        val selection = TransportSelection(mode = mode, directPhoneGo = true)
+        applySelection(selection, clearGroup = true)
+        uiState = uiState.copy(rememberedMode = mode)
+        selectionStore?.invoke(selection)
+    }
+
+    /** 手动清空记住的连接方式：回到未选状态，不预选 Wi-Fi，也不自动开始。 */
+    fun clearRememberedMode() {
+        if (uiState.isRunning) return
+        uiState = uiState.copy(
+            selection = null,
+            rememberedMode = null,
+            directGroup = null,
+            deniedPermissions = emptySet(),
+            pendingPermissionRequest = null
         )
+        clearSelectionStore?.invoke()
     }
 
     private fun applySelection(selection: TransportSelection, clearGroup: Boolean) {
         uiState = uiState.copy(
             selection = selection,
-            directGroup = if (clearGroup) null else uiState.directGroup
+            directGroup = if (clearGroup) null else uiState.directGroup,
+            pendingPermissionRequest = null
         )
-        selectionStore?.invoke(selection)
+    }
+
+    /** Activity 实读的系统条件与已授予权限（返回设置页或授权结果后刷新）。 */
+    fun onEnvironment(granted: Set<String>, conditions: PreparationConditions) {
+        uiState = uiState.copy(
+            grantedPermissions = granted,
+            deniedPermissions = uiState.deniedPermissions - granted,
+            conditions = conditions
+        )
+    }
+
+    /** 记录本次按需申请了哪些权限（系统回调后用来归因被拒项）。 */
+    fun onPermissionsRequested(permissions: Set<String>, startAfterGrant: Boolean) {
+        uiState = uiState.copy(
+            pendingPermissionRequest = PendingPermissionRequest(permissions, startAfterGrant)
+        )
+    }
+
+    /** 取出并清掉等待中的权限申请（Activity Result 回调消费）。 */
+    fun consumePendingPermissionRequest(): PendingPermissionRequest? {
+        val pending = uiState.pendingPermissionRequest
+        if (pending != null) uiState = uiState.copy(pendingPermissionRequest = null)
+        return pending
+    }
+
+    /**
+     * 权限回调后的真实结果：记录被拒项；之后某次授权/去设置允许，
+     * [onEnvironment] 会把新授予的权限从拒绝集合里移除，提示随之消失。
+     */
+    fun onPermissionResult(attempted: Set<String>, granted: Set<String>) {
+        uiState = uiState.copy(
+            grantedPermissions = granted,
+            deniedPermissions = (uiState.deniedPermissions + attempted) - granted
+        )
     }
 
     fun clearEventLog(): EventLog.Snapshot = AppLog.clear().also {
@@ -207,18 +278,21 @@ class MainViewModel : ViewModel() {
     /** Activity 创建时从 Prefs 灌入可编辑配置。 */
     fun loadConfig(
         prefs: Prefs,
-        selection: TransportSelection = TransportSelection(ConnectionMode.WIFI),
-        persistSelection: (TransportSelection) -> Unit = {}
+        selection: TransportSelection? = null,
+        persistSelection: (TransportSelection) -> Unit = {},
+        clearRemembered: () -> Unit = {}
     ) {
         configStore = prefs
         selectionStore = persistSelection
+        clearSelectionStore = clearRemembered
         val config = prefs.load()
         uiState = uiState.copy(
             controlPortText = config.controlPort.toString(),
             volume = config.volume,
             debugTone = config.debugTone,
             capture = config.capture,
-            selection = selection
+            selection = selection,
+            rememberedMode = selection?.mode
         )
     }
 

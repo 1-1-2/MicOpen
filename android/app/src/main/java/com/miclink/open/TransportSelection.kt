@@ -1,8 +1,6 @@
 package com.miclink.open
 
-import android.Manifest
 import android.content.Context
-import android.os.Build
 
 /**
  * 连接选择（连接方式 + 无线直连方向）的唯一 owner。
@@ -51,27 +49,14 @@ data class TransportSelection(
             "2. 准备完成后点击下方“启动”，等待 Windows 连接。"
     }
 
-    /** 当前选择所需的运行时权限（按系统版本；与已授予集合无关）。 */
-    fun requiredPermissions(sdk: Int): List<String> {
-        val required = mutableListOf<String>()
-        required.add(Manifest.permission.RECORD_AUDIO)
-        if (sdk >= Build.VERSION_CODES.TIRAMISU) {
-            required.add(Manifest.permission.POST_NOTIFICATIONS)
-        }
-        if (LocalNetworkPermission.required(sdk, mode == ConnectionMode.WIFI || mode == ConnectionMode.DIRECT)) {
-            required.add(LocalNetworkPermission.NAME)
-        }
-        if (sdk >= Build.VERSION_CODES.S && mode == ConnectionMode.BLUETOOTH) {
-            required.add(Manifest.permission.BLUETOOTH_CONNECT)
-        }
-        if (mode == ConnectionMode.DIRECT) {
-            required.add(
-                if (sdk >= Build.VERSION_CODES.TIRAMISU) Manifest.permission.NEARBY_WIFI_DEVICES
-                else Manifest.permission.ACCESS_FINE_LOCATION
-            )
-        }
-        return required
-    }
+    /**
+     * 当前选择可申请的运行时权限（历史严格集合：含通知，不感知调试音）。
+     *
+     * 实际规则由 [PermissionPlanner.plan] 维护：运行时启动按 blocking/optional
+     * 分类判断，不再把通知当作阻断项。此方法保留给旧调用方与既有测试。
+     */
+    fun requiredPermissions(sdk: Int): List<String> =
+        PermissionPlanner.plan(this, debugTone = false, sdk = sdk).all
 
     /** 启动服务请求携带的完整选择（方式 + 方向）。 */
     fun startExtras(): Map<String, Any> = mapOf(
@@ -110,18 +95,37 @@ data class TransportSelection(
         fun save(context: Context, selection: TransportSelection) = selection.save(context)
 
         /**
+         * 普通界面使用的恢复规则：没有保存过的方式时返回 null（未选），绝不预选 Wi-Fi。
+         * 旧版真实存在的值继续兼容：`HOTSPOT` 归 Wi-Fi；无保存值但有旧蓝牙标记时归蓝牙。
+         * 未知脏值不猜成 Wi-Fi。
+         */
+        fun fromSavedOrNull(
+            savedMode: String?,
+            legacyBluetooth: Boolean = false,
+            directPhoneGo: Boolean = true
+        ): TransportSelection? {
+            val mode: ConnectionMode? = when (savedMode) {
+                null -> if (legacyBluetooth) ConnectionMode.BLUETOOTH else null
+                "HOTSPOT" -> ConnectionMode.WIFI
+                else -> ConnectionMode.entries.firstOrNull { it.name == savedMode }
+            }
+            return mode?.let { TransportSelection(it, directPhoneGo) }
+        }
+
+        /**
          * 旧设置兼容规则：旧 HOTSPOT 归 Wi-Fi（未知值亦归 Wi-Fi）；旧蓝牙标记只在
          * 无保存值时生效；直连方向默认手机建组。
+         *
+         * 保留给旧调用方（调试探针等）；普通界面改用 [ConnectionMemory.restore] 与
+         * [fromSavedOrNull]，没有记忆时保持未选。
          */
         fun fromSaved(
             savedMode: String?,
             legacyBluetooth: Boolean = false,
             directPhoneGo: Boolean = true
-        ): TransportSelection {
-            val mode = ConnectionMode.entries.firstOrNull { it.name == savedMode }
-                ?: if (savedMode == null && legacyBluetooth) ConnectionMode.BLUETOOTH else ConnectionMode.WIFI
-            return TransportSelection(mode, directPhoneGo)
-        }
+        ): TransportSelection =
+            fromSavedOrNull(savedMode, legacyBluetooth, directPhoneGo)
+                ?: TransportSelection(ConnectionMode.WIFI, directPhoneGo)
 
         /** 解析启动请求；缺少任一部分或方式未知时返回 null（不猜默认值）。 */
         fun fromStartExtras(extras: Map<String, Any?>): TransportSelection? {
@@ -140,5 +144,55 @@ data class TransportSelection(
                 .remove(KEY_LEGACY_BLUETOOTH)
                 .apply()
         }
+
+        /** 普通界面的记忆读取：没有记住的方式时返回 null，不预选 Wi-Fi。 */
+        fun readRemembered(context: Context): TransportSelection? {
+            val prefs = context.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
+            return ConnectionMemory(
+                savedMode = prefs.getString(KEY_MODE, null),
+                legacyBluetooth = prefs.getBoolean(KEY_LEGACY_BLUETOOTH, false)
+            ).restore()
+        }
+
+        /** 普通界面记住连接方式；直连方向固定为“手机建组、电脑加入”。 */
+        fun saveRemembered(context: Context, selection: TransportSelection) {
+            val memory = ConnectionMemory().remember(selection)
+            context.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE).edit()
+                .putString(KEY_MODE, memory.savedMode)
+                .remove(KEY_LEGACY_BLUETOOTH)
+                .putBoolean(KEY_PHONE_GO, true)
+                .apply()
+        }
+
+        /** 手动清空偏好：移除保存的方式与旧兼容键，下次打开回到未选状态。 */
+        fun clearRemembered(context: Context) {
+            context.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE).edit()
+                .remove(KEY_MODE)
+                .remove(KEY_LEGACY_BLUETOOTH)
+                .remove(KEY_PHONE_GO)
+                .apply()
+        }
     }
+}
+
+/**
+ * 连接方式偏好记忆（纯 JVM 值对象，SharedPreferences 的镜像）。
+ *
+ * 只记住“上次选的方式”；不记住是否运行、静音或正在采集。恢复只是偏好，
+ * 不会自动开始采集；清空后回到未选状态。
+ */
+data class ConnectionMemory(
+    val savedMode: String? = null,
+    val legacyBluetooth: Boolean = false
+) {
+    /** 恢复选择；没有记忆时为 null。普通界面只恢复正式的手机建组方向。 */
+    fun restore(): TransportSelection? =
+        TransportSelection.fromSavedOrNull(savedMode, legacyBluetooth, directPhoneGo = true)
+
+    /** 记住用户刚选择的方式；旧方向统一收敛为手机建组。 */
+    fun remember(selection: TransportSelection): ConnectionMemory =
+        ConnectionMemory(savedMode = selection.mode.name, legacyBluetooth = false)
+
+    /** 手动清空偏好。 */
+    fun clear(): ConnectionMemory = ConnectionMemory()
 }

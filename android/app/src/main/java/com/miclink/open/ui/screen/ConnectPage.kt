@@ -1,15 +1,6 @@
 package com.miclink.open.ui.screen
 
 import android.os.SystemClock
-import com.miclink.open.ConnectionSettings
-import com.miclink.open.ConnectionMode
-import androidx.compose.material3.RadioButton
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
-import androidx.compose.material3.TextButton
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -21,19 +12,15 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
-import kotlinx.coroutines.delay
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -49,51 +36,71 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.miclink.open.AudioSourceOption
 import com.miclink.open.CaptureSettings
-import com.miclink.open.ReconcileStatus
-import com.miclink.open.ReconcileText
+import com.miclink.open.ConnectionMode
 import com.miclink.open.MainUiState
 import com.miclink.open.MainViewModel
 import com.miclink.open.MicCaptureService
 import com.miclink.open.Prefs
 import com.miclink.open.R
+import com.miclink.open.ReconcileStatus
+import com.miclink.open.ReconcileText
 import com.miclink.open.theme.ThemeMode
+import com.miclink.open.ui.component.ConnectionLogCard
 import com.miclink.open.ui.component.DotTrack
 import com.miclink.open.ui.component.HintText
 import com.miclink.open.ui.component.LabeledSwitchRow
 import com.miclink.open.ui.component.LevelWaveform
 import com.miclink.open.ui.component.LocalMicLinkTokens
-import com.miclink.open.ui.component.ConnectionLogCard
 import com.miclink.open.ui.component.SectionCard
 import com.miclink.open.ui.component.StatusBadge
 import com.miclink.open.ui.theme.WomicTheme
 
 /**
- * ConnectPage -- 三段导航的「连接」页（R-12）。
+ * 「连接」页：
+ *  - 未运行时（准备态）绘制 04「安静助手」准备页 [PreparationPage]：未选方式不预选，
+ *    选择后只看当前方式的说明、准备检查与摘要，按需权限与唯一主按钮；
+ *  - 运行中沿用现有发射侧状态、停止、音量、采集摘要与日志，等待后续发射态票替换。
  *
- * 结构（自上而下）：
- *  ① 连接状态卡：大状态徽标 + 右端地址 + **两列并排**的字段（R-06）+ 1px 分隔线
- *     + 主按钮；
- *  ② 主按钮（D-15）：空闲「启动」accent 填充；运行「停止」err 描边 + err 呼吸
- *     外发光；「停止」走二次确认（C-05）；
- *  ③ 推流音量（D-18）：十档点轨 + 静音开关；
- *  ④ 参数摘要：音源 / 系统降噪 / 控制端口三行，点跳对应页（不退出本页栈）。
- *
- * 数据诚实性：字段只保留**有真实来源**的（传输方式 / 时长），延迟与丢包已删除
- * （R-20：app 侧无测量通道）。
- *
- * @param scrollState 由 AppNav 持有（切页不重置滚动，R-12）。
+ * 旧直连方向选择（手机加入电脑组）不再出现在普通界面；直连只保留手机建组。
  */
 @Composable
 fun ConnectPage(
     vm: MainViewModel,
     scrollState: ScrollState,
     onStartClicked: () -> Unit,
+    onReauthorizePermissions: () -> Unit = {},
+    onRefreshEnvironment: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    val context = LocalContext.current
     val state = vm.uiState
-    val selection = state.selection
-    val mode = selection.mode
+    if (!state.isRunning) {
+        PreparationPage(
+            vm = vm,
+            state = state,
+            scrollState = scrollState,
+            onStartClicked = onStartClicked,
+            onReauthorizePermissions = onReauthorizePermissions,
+            onRefreshEnvironment = onRefreshEnvironment,
+            modifier = modifier
+        )
+        return
+    }
+    RunningConnectPage(
+        vm = vm,
+        state = state,
+        scrollState = scrollState,
+        modifier = modifier
+    )
+}
+
+@Composable
+private fun RunningConnectPage(
+    vm: MainViewModel,
+    state: MainUiState,
+    scrollState: ScrollState,
+    modifier: Modifier = Modifier
+) {
+    val mode = state.selection?.mode
     val tokens = LocalMicLinkTokens.current
     // 波形无障碍标签（semantics lambda 不是 @Composable 上下文，组合层先取好）
     val waveformA11y = stringResource(R.string.waveform_caption)
@@ -105,57 +112,11 @@ fun ConnectPage(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        SectionCard {
-            Text("1. 选择连接方式", style = MaterialTheme.typography.titleSmall)
-            ConnectionMode.entries.chunked(2).forEach { pair ->
-                Row(Modifier.fillMaxWidth()) {
-                    pair.forEach { option ->
-                        Row(
-                            modifier = Modifier.weight(1f).selectable(
-                                selected = mode == option,
-                                enabled = !state.isRunning,
-                                role = Role.RadioButton,
-                                onClick = { vm.onTransportModeChanged(option) }
-                            ).padding(vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            RadioButton(selected = mode == option, onClick = null, enabled = !state.isRunning)
-                            Text(option.title, color = if (state.isRunning) tokens.text2 else tokens.text1)
-                        }
-                    }
-                }
-            }
-            Spacer(Modifier.height(4.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text("准备：${mode.title}", style = MaterialTheme.typography.labelLarge,
-                    modifier = Modifier.weight(1f))
-                TextButton(onClick = { ConnectionSettings.open(context, mode) }) {
-                    Text("打开对应设置")
-                }
-            }
-            HintText(selection.preparation())
-            HintText(if (state.isRunning) "当前使用${mode.title}。更换方式请先停止。"
-                else selection.stepHint())
-        }
-
         if (mode == ConnectionMode.DIRECT) {
             SectionCard {
-                Text("直连方向", style = MaterialTheme.typography.titleSmall)
-                DirectDirectionSelector(
-                    phoneGo = selection.directPhoneGo,
-                    enabled = !state.isRunning,
-                    // 立即反映并落盘，无需等待服务绑定：启动前方向就应可见。
-                    onSelect = vm::onDirectDirectionChanged
-                )
-                HintText(selection.directionHint())
+                Text("在电脑加入这个组", style = MaterialTheme.typography.titleSmall)
                 val group = state.directGroup
-                if (selection.directPhoneGo && state.isRunning && group != null) {
-                    Spacer(Modifier.height(8.dp))
-                    Text("在电脑加入这个组", style = MaterialTheme.typography.titleSmall)
+                if (group != null) {
                     GoField(label = "组名（SSID）", value = group.networkName)
                     val passphrase = group.passphrase
                     if (passphrase.isNullOrBlank()) {
@@ -165,32 +126,8 @@ fun ConnectPage(
                         GoField(label = "口令", value = passphrase)
                     }
                     HintText(group.bandHint)
-                } else if (selection.directPhoneGo && state.isRunning) {
-                    HintText("正在建立直连组，组名与口令就绪后显示…")
-                }
-            }
-        }
-
-        if (mode == ConnectionMode.DIRECT && !selection.directPhoneGo &&
-            state.isRunning && state.listeningAddress.isBlank()
-        ) {
-            SectionCard {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("选择电脑", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                    TextButton(enabled = !state.directConnecting, onClick = vm::refreshDirectPeers) { Text("重新搜索") }
-                }
-                if (state.directSearching && !state.directConnecting) {
-                    DirectSearchHint("正在搜索电脑，请在下面选择电脑")
                 } else {
-                    HintText(state.detail.ifBlank { "请选择 Windows 等待窗口显示的电脑名。" })
-                }
-                if (state.directPeers.isEmpty()) HintText("暂无设备。请确认电脑已开启 Wi-Fi 并点击“等待连接”。")
-                state.directPeers.forEach { peer ->
-                    TextButton(enabled = !state.directConnecting, onClick = { vm.connectDirectPeer(peer.id) },
-                        modifier = Modifier.fillMaxWidth()) {
-                        Text(peer.name, modifier = Modifier.weight(1f))
-                        if (peer.groupOwner) Text("可加入的直连组", style = MaterialTheme.typography.labelSmall)
-                    }
+                    HintText("正在建立直连组，组名与口令就绪后显示…")
                 }
             }
         }
@@ -205,8 +142,12 @@ fun ConnectPage(
                     container = badgeContainer
                 )
                 Spacer(Modifier.weight(1f))
-                val address = if (!mode.needsAddress) "无需填写 IP" else state.listeningAddress.ifBlank {
-                    stringResource(R.string.home_value_unknown)
+                val address = when {
+                    mode == null -> stringResource(R.string.home_value_unknown)
+                    !mode.needsAddress -> "无需填写 IP"
+                    else -> state.listeningAddress.ifBlank {
+                        stringResource(R.string.home_value_unknown)
+                    }
                 }
                 // 无障碍标签在组合层取（semantics lambda 不是 @Composable 上下文）
                 val addressLabel = stringResource(R.string.phone_address)
@@ -225,17 +166,16 @@ fun ConnectPage(
                 )
             }
 
-            // R-47：12dp（原 16）—— 徽标行与字段行同属"当前状态"，不必留大空档
             Spacer(Modifier.height(12.dp))
 
-            // ② 字段**两列并排**（R-06）：真实字段只有传输方式与时长，一行放得下
+            // ② 字段两列并排（R-06）：真实字段只有传输方式与时长，一行放得下
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 FieldCell(
                     label = "所选方式",
-                    value = mode.title,
+                    value = mode?.title ?: stringResource(R.string.home_value_unknown),
                     modifier = Modifier.weight(1f)
                 )
                 FieldCell(
@@ -250,7 +190,6 @@ fun ConnectPage(
 
             // ③ 「最近 10 秒」双层波形（R-14/R-15）：底层=采集电平（暗）、
             //    上层=实际推流电平（亮）；静音 / 0 档时上层归零
-            // R-47：8dp（原 12）—— 标题「最近 10 秒」与波形容器是一组
             Spacer(Modifier.height(8.dp))
             Text(
                 text = stringResource(R.string.waveform_caption),
@@ -259,10 +198,6 @@ fun ConnectPage(
             )
             Spacer(Modifier.height(4.dp))
             val wf = vm.waveform
-            // R-35：波形区**必须有自己的容器**——未连接时也是一块"区域"，
-            // 不再是空白断层（1dp border + surfaceVariant 低透明度底 + R2 圆角，
-            // 与卡片语言一致）。容器常驻，内部画一条极淡基线（见 LevelWaveform），
-            // 空态也有"这里是一条 0 电平线"的视觉交代。
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -282,19 +217,19 @@ fun ConnectPage(
                 )
             }
 
-            // R-47：波形与按钮之间的**分隔线已删除**（用户反馈：状态页被这根线
-            // 割成两块，显长）。原来这里是 16dp + 分隔线 + 16dp = 33dp 的断层，
-            // 现在压到 12dp 的连续留白 —— 波形容器与按钮同属"当前状态"这一件事，
-            // 中间不需要再画一道墙。
             Spacer(Modifier.height(12.dp))
             HintText(when (state.state) {
-                MicCaptureService.STATE_CONNECTED, MicCaptureService.STATE_STREAMING -> "电脑已连接。更换连接方式请先停止。"
-                else -> if (state.isRunning) "3. 在 Windows 选择${mode.title}，点击连接。"
-                    else "启动后只等待电脑接入，不会自动连接电脑。"
+                MicCaptureService.STATE_CONNECTED, MicCaptureService.STATE_STREAMING ->
+                    "电脑已连接。更换连接方式请先停止。"
+                else -> if (state.isRunning) {
+                    "3. 在 Windows 选择${mode?.title ?: "当前方式"}，点击连接。"
+                } else {
+                    "启动后只等待电脑接入，不会自动连接电脑。"
+                }
             })
             MainActionButton(
-                running = state.isRunning,
-                onStart = onStartClicked,
+                running = true,
+                onStart = {},
                 onStopRequest = { vm.requestStopConfirmation() }
             )
         }
@@ -306,23 +241,7 @@ fun ConnectPage(
             onMuteChanged = { vm.onMuteChanged(it) }
         )
 
-        // ---- ③ R-34 只读状态栏（无卡片 / 无分隔线 / 不可点）----
-        //
-        // 用户视角：这些行是"现在是什么配置"的**事实陈述**，不是入口——
-        // 所以全部不可点（没有 clickable、没有 ripple）。
-        //
-        // ⚠ R-47 布局改造（用户反馈：降噪 + 回声消除 + 自动增益都打开时，
-        //   那一行会超出文字长度范围）：
-        //   旧布局把三个效果**挤在同一格**里（"降噪 开 · 回声消除 开 · 自动增益
-        //   开"），右列给了 1.15 权重仍然放不下，超出的部分被硬裁掉。
-        //   现在改成 **2 列 × 4 行、每格只放一个「标签 + 值」**：
-        //     音源 / 输入设备   采样率 / 控制端口   降噪 / 回声消除   自动增益 / 已发送
-        //   · 每格只有一个数值 → 不再有三态挤一行的溢出；
-        //   · 行距压到 2dp（原 6dp）、字号 11sp 标签 / 12sp 值 —— 像文本清单一样密排；
-        //   · 标签列固定 52dp → 上下两行的值**左对齐成一条竖线**，扫读更快。
-        //
-        // 全部值都有真实来源：音源与效果来自 CaptureSettings（已落盘），采样率与
-        // 已发送来自服务（协商值 / 真实发包字节计数），没有就显示「—」。
+        // ---- ③ 只读状态栏（现有能力，后续票再替换）----
         val deviceText = when {
             state.capture.micDeviceId == CaptureSettings.MIC_DEVICE_AUTO ->
                 stringResource(R.string.capture_mic_auto)
@@ -404,17 +323,7 @@ fun ConnectPage(
 private fun onOff(value: Boolean): String =
     stringResource(if (value) R.string.home_value_on else R.string.home_value_off)
 
-/**
- * 只读状态行（R-34 / R-47）：一行两格，**每格只放一个「标签 + 值」**。
- *
- * 与旧 [StatusLine] 的差别：
- *  - 两格**等宽**（各 50%），不再给右格 1.15 的超额权重 —— 每格只有一个短值，
- *    不需要靠权重抢空间，也不会再有一格被撑破；
- *  - 标签列固定 52dp，于是上下两行的值**左对齐成一条竖线**；
- *  - 标签 11sp / 值 12sp，行距由调用方压到 2dp。
- *
- * 整行**没有任何 clickable / ripple**——它是事实陈述，不是入口。
- */
+/** 只读状态行（R-34 / R-47）：一行两格，每格只放一个「标签 + 值」。 */
 @Composable
 private fun StatusRow(
     leftLabel: String,
@@ -440,12 +349,6 @@ private fun StatusRow(
     }
 }
 
-/**
- * 状态栏的一格：标签（11sp text-2，固定 52dp 宽）+ 值（12sp text-1）。
- *
- * 值超长时**省略号**收尾（旧实现用 `softWrap = false` 硬裁，会把「已选设备」
- * 切成「已选设」这种半截词）。
- */
 @Composable
 private fun StatusItem(label: String, value: String, modifier: Modifier = Modifier) {
     val tokens = LocalMicLinkTokens.current
@@ -528,26 +431,9 @@ private fun formatSessionDuration(startElapsedMs: Long, nowElapsedMs: Long): Str
 }
 
 // ------------------------------------------------------------------
-// 主按钮（D-15；R-47 起不再有呼吸外发光）
+// 主按钮（运行中：停止；确认语义沿用现有路径）
 // ------------------------------------------------------------------
 
-/**
- * 主操作按钮：高 48、R2、整宽。
- *
- * - 空闲：accent 填充 + onAccent 文字「启动」；
- * - 运行：transparent 底 + err 1px 描边 + err 文字「停止」。
- *
- * ⚠ R-47：**呼吸外发光已关闭**。用户反馈"连接之后按钮一直闪"。
- *   原本的外发光（D-22，周期 1200ms、alpha 0→0.30→0、err 语义色）在采集运行期间
- *   持续呼吸，既是视觉噪音，也让「停止」按钮看起来像在待处理状态。
- *   「正在推流」这件事已经由**状态徽标 + 时长 + 波形 + 已发送字节**四处在陈述，
- *   不需要按钮再自己闪一遍。
- *
- *   容器高度保持 60dp 不变（R-16b 纪律）：外发光层退出组合时，容器会随它一起
- *   缩到 48dp，整页每隔 1.2s 跳一下——那是比"闪"更糟的抖动。
- *   所以这里保留常驻的 60dp 盒子，只是不再往里面放会动的东西。
- *   60 → 48 的 12dp 留白用于视觉呼吸，也让按钮在两态间不再跳动。
- */
 @Composable
 private fun MainActionButton(
     running: Boolean,
@@ -662,97 +548,14 @@ private fun audioSourceLabel(id: Int): String {
     return stringResource(res)
 }
 
-@Preview(showBackground = true)
-@Composable
-private fun ConnectPagePreview() {
-    WomicTheme(mode = ThemeMode.LIGHT) {
-        ConnectPage(
-            vm = MainViewModel(),
-            scrollState = ScrollState(0),
-            onStartClicked = {}
-        )
-    }
-}
-
-/** Animate only after the transport receives an actual listen/discovery ACK. */
-@Composable
-private fun DirectSearchHint(text: String) {
-    var step by remember { mutableStateOf(0) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(450)
-            step = (step + 1) % 4
-        }
-    }
-    val tokens = LocalMicLinkTokens.current
-    Row(verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.semantics(mergeDescendants = true) { contentDescription = text }) {
-        Text("●", color = tokens.accent, fontSize = 10.sp)
-        Spacer(Modifier.width(8.dp))
-        Text(text, style = MaterialTheme.typography.bodySmall, color = tokens.text2,
-            modifier = Modifier.weight(1f))
-        Text("·".repeat(step + 1).padEnd(4), fontFamily = FontFamily.Monospace,
-            color = tokens.text2)
-    }
-}
-
-/**
- * 直连方向选择（仅 DIRECT）：手机建组（默认）对手机加入电脑组（旧对照）。
- * 运行中禁用——方向在服务启动时锁定，运行期间不可切换。
- */
-@Composable
-private fun DirectDirectionSelector(
-    phoneGo: Boolean,
-    enabled: Boolean,
-    onSelect: (Boolean) -> Unit
-) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        DirectionChip("手机建组", selected = phoneGo, enabled = enabled,
-            modifier = Modifier.weight(1f)) { onSelect(true) }
-        DirectionChip("手机加入电脑组", selected = !phoneGo, enabled = enabled,
-            modifier = Modifier.weight(1f)) { onSelect(false) }
-    }
-}
-
-@Composable
-private fun DirectionChip(
-    label: String,
-    selected: Boolean,
-    enabled: Boolean,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit
-) {
-    val tokens = LocalMicLinkTokens.current
-    val shape = RoundedCornerShape(8.dp)
-    Box(
-        modifier = modifier
-            .heightIn(min = 44.dp)
-            .clip(shape)
-            .background(if (selected) tokens.accentContainer else tokens.bgSunken)
-            .border(1.dp, if (selected) tokens.accent else tokens.border, shape)
-            .clickable(enabled = enabled) { onClick() }
-            .padding(horizontal = 10.dp, vertical = 8.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
-            color = when {
-                !enabled -> tokens.text2
-                selected -> tokens.accent
-                else -> tokens.text1
-            },
-            maxLines = 1
-        )
-    }
-}
-
 /** 组名 / 口令只读展示（等宽字体，便于人工抄写到电脑）。 */
 @Composable
 private fun GoField(label: String, value: String) {
     val tokens = LocalMicLinkTokens.current
     Row(
-        modifier = Modifier.fillMaxWidth().heightIn(min = 24.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 24.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
@@ -768,6 +571,18 @@ private fun GoField(label: String, value: String) {
                 fontFamily = FontFamily.Monospace
             ),
             color = tokens.text1
+        )
+    }
+}
+
+@Preview(showBackground = true)
+@Composable
+private fun ConnectPagePreview() {
+    WomicTheme(mode = ThemeMode.LIGHT) {
+        ConnectPage(
+            vm = MainViewModel(),
+            scrollState = ScrollState(0),
+            onStartClicked = {}
         )
     }
 }
