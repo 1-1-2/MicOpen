@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
@@ -50,6 +51,7 @@ import com.miclink.open.MainViewModel
 import com.miclink.open.MicCaptureService
 import com.miclink.open.ui.component.LocalMicLinkTokens
 import com.miclink.open.ui.component.PortInputField
+import com.miclink.open.ui.component.calmFocusRing
 
 /**
  * 04「采集设置」底部抽屉：音源、输入设备（选择 vs 系统实际使用）、系统效果、
@@ -211,7 +213,7 @@ fun CaptureSettingsDrawer(
                         text = "控制端口",
                         style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
                         color = tokens.text1,
-                        modifier = Modifier.width(72.dp)
+                        modifier = Modifier.widthIn(min = 72.dp)
                     )
                     Spacer(Modifier.width(8.dp))
                     PortInputField(
@@ -318,6 +320,7 @@ private fun SourceRadioRow(row: CaptureSourceRow, onClick: () -> Unit) {
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 44.dp)
+            .calmFocusRing(10.dp, enabled = row.enabled)
             .selectable(
                 selected = row.selected,
                 enabled = row.enabled,
@@ -354,6 +357,7 @@ private fun DeviceRadioRow(choice: CaptureDeviceChoice, onClick: () -> Unit) {
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 44.dp)
+            .calmFocusRing(10.dp, enabled = choice.enabled)
             .selectable(
                 selected = choice.selected,
                 enabled = choice.enabled,
@@ -436,7 +440,16 @@ private fun FallbackNote(text: String) {
 private fun EffectRow(row: CaptureEffectRow, onCheckedChange: (Boolean) -> Unit) {
     val tokens = LocalMicLinkTokens.current
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .calmFocusRing(10.dp, enabled = row.enabled)
+            .toggleable(
+                value = row.checked,
+                enabled = row.enabled,
+                role = Role.Switch,
+                onValueChange = onCheckedChange
+            ),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(modifier = Modifier.weight(1f)) {
@@ -474,7 +487,7 @@ private fun EffectRow(row: CaptureEffectRow, onCheckedChange: (Boolean) -> Unit)
         Spacer(Modifier.width(8.dp))
         Switch(
             checked = row.checked,
-            onCheckedChange = onCheckedChange,
+            onCheckedChange = null,
             enabled = row.enabled
         )
     }
@@ -494,6 +507,7 @@ private fun DebugToneRow(
         modifier = modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp)
+            .calmFocusRing(10.dp, enabled = enabled)
             .toggleable(
                 value = checked,
                 enabled = enabled,

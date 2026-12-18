@@ -48,6 +48,12 @@ fun backTargetFrom(tab: HomeTab): HomeTab? =
     if (tab == HomeTab.CONNECT) null else HomeTab.CONNECT
 
 /**
+ * 系统「关闭动画」（设置 › 无障碍 › 移除动画，或开发者选项 animator_duration_scale = 0）时，
+ * 切页直接到位，不做 180ms 的位移/淡入过渡。读数来自 Android 的动画时长缩放。
+ */
+fun tabTransitionEnabled(animatorDurationScale: Float): Boolean = animatorDurationScale > 0f
+
+/**
  * R-33 三页常驻布局：页 [page] 相对**连续位置** [pos] 的横向位移（单位 = 页宽）。
  *
  * ⚠ 为什么用「连续位置」而不是「(当前页, 动画进度)」两个量：

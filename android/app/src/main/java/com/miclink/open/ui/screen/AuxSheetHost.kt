@@ -21,6 +21,7 @@ import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -77,6 +78,7 @@ import com.miclink.open.theme.buildColorScheme
 import com.miclink.open.theme.resolveForDevice
 import com.miclink.open.theme.supportsDynamicColor
 import com.miclink.open.ui.component.LocalMicLinkTokens
+import com.miclink.open.ui.component.calmFocusRing
 
 /**
  * 04 辅助底部抽屉的宿主：更多、本次连接、外观、帮助与关于，以及现有的采集设置。
@@ -137,6 +139,7 @@ private fun MoreSheetView(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .calmFocusRing(10.dp)
                         .clickable(role = Role.Button) { onOpen(row.sheet) }
                         .padding(vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -229,7 +232,8 @@ private fun ConnectionSheetView(
                         } else {
                             "复制没有成功：系统剪贴板不可用。"
                         }
-                    }
+                    },
+                    modifier = Modifier.calmFocusRing(8.dp)
                 ) {
                     Text(
                         text = screen.copyLabel,
@@ -237,7 +241,7 @@ private fun ConnectionSheetView(
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold
                         ),
-                        color = tokens.accent
+                        color = tokens.accentText
                     )
                 }
                 if (screen.rereadLabel != null) {
@@ -245,7 +249,8 @@ private fun ConnectionSheetView(
                         onClick = {
                             vm.requestDirectReread()
                             feedback = "已请求再读取一次；拿到后这里会更新。"
-                        }
+                        },
+                        modifier = Modifier.calmFocusRing(8.dp)
                     ) {
                         Text(
                             text = screen.rereadLabel,
@@ -253,13 +258,14 @@ private fun ConnectionSheetView(
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold
                             ),
-                            color = tokens.accent
+                            color = tokens.accentText
                         )
                     }
                 }
                 if (screen.helpLinkLabel != null) {
                     TextButton(
-                        onClick = { onOpenHelp(screen.helpTopic) }
+                        onClick = { onOpenHelp(screen.helpTopic) },
+                        modifier = Modifier.calmFocusRing(8.dp)
                     ) {
                         Text(
                             text = screen.helpLinkLabel,
@@ -267,7 +273,7 @@ private fun ConnectionSheetView(
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold
                             ),
-                            color = tokens.accent
+                            color = tokens.accentText
                         )
                     }
                 }
@@ -310,7 +316,7 @@ private fun ConnectionRow(row: ConnectionInfoRow) {
                 } else {
                     FontWeight.Normal
                 },
-                fontFamily = if (row.mono) FontFamily.Monospace else FontFamily.Default
+                fontFamily = FontFamily.SansSerif
             ),
             color = tokens.text1,
             modifier = Modifier.weight(1f)
@@ -397,6 +403,7 @@ private fun AppearanceSheetView(vm: MainViewModel, onClose: () -> Unit) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .calmFocusRing(10.dp)
                     .clickable(role = Role.Button) { legacyExpanded = !legacyExpanded }
                     .padding(vertical = 8.dp)
                     .semantics { stateDescription = if (legacyExpanded) "已展开" else "已收起" },
@@ -423,7 +430,7 @@ private fun AppearanceSheetView(vm: MainViewModel, onClose: () -> Unit) {
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold
                     ),
-                    color = tokens.accent
+                    color = tokens.accentText
                 )
             }
 
@@ -453,6 +460,7 @@ private fun AppearanceOptionRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .calmFocusRing(11.dp)
             .clip(shape)
             .background(if (selected) tokens.accentContainer else Color.Transparent)
             .border(1.dp, if (selected) tokens.accent else tokens.border, shape)
@@ -482,7 +490,7 @@ private fun AppearanceOptionRow(
             Icon(
                 imageVector = Icons.Outlined.Check,
                 contentDescription = null,
-                tint = tokens.accent,
+                tint = tokens.accentText,
                 modifier = Modifier.size(16.dp)
             )
         }
@@ -534,6 +542,7 @@ private fun LegacyAppearanceSection(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 44.dp)
+                        .calmFocusRing(10.dp)
                         .selectable(
                             selected = state.mode == mode,
                             role = Role.RadioButton,
@@ -562,6 +571,7 @@ private fun LegacyAppearanceSection(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 44.dp)
+                    .calmFocusRing(10.dp)
                     .selectable(
                         selected = state.palette == AppPalette.Dynamic,
                         role = Role.RadioButton,
@@ -610,7 +620,19 @@ private fun LegacyAppearanceSection(
             }
         }
 
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .calmFocusRing(10.dp, enabled = dark)
+                .toggleable(
+                    value = state.amoled,
+                    enabled = dark,
+                    role = Role.Switch,
+                    onValueChange = { vm.onThemeAmoledChanged(it) }
+                ),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = stringResource(R.string.theme_section_amoled),
@@ -629,7 +651,7 @@ private fun LegacyAppearanceSection(
             }
             Switch(
                 checked = state.amoled,
-                onCheckedChange = { vm.onThemeAmoledChanged(it) },
+                onCheckedChange = null,
                 enabled = dark
             )
         }
@@ -648,6 +670,7 @@ private fun PaletteTile(
     val shape = RoundedCornerShape(10.dp)
     Column(
         modifier = modifier
+            .calmFocusRing(10.dp)
             .clip(shape)
             .border(
                 width = if (selected) 1.5.dp else 1.dp,
@@ -877,7 +900,7 @@ private fun HelpValueRow(label: String, value: String) {
             style = MaterialTheme.typography.bodyMedium.copy(
                 fontSize = 14.sp,
                 lineHeight = 22.sp,
-                fontFamily = FontFamily.Monospace
+                fontFamily = FontFamily.SansSerif
             ),
             color = tokens.text1,
             modifier = Modifier.weight(1f)

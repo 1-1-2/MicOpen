@@ -1,5 +1,6 @@
 package com.miclink.open.ui.navigation
 
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -48,6 +49,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
@@ -62,6 +64,8 @@ import com.miclink.open.ui.screen.AdvancedPage
 import com.miclink.open.ui.screen.AuxSheetHost
 import com.miclink.open.ui.screen.ConnectPage
 import com.miclink.open.ui.screen.SourcePage
+import com.miclink.open.ui.component.LocalMicLinkTokens
+import com.miclink.open.ui.component.calmFocusRing
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -113,6 +117,7 @@ private fun HomeShell(
 ) {
     val tab = vm.homeTab
     val focus = vm.homeFocus
+    val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
 
     // 返回键（R-12）：非「连接」页 → 回「连接」页，不退出 App
@@ -191,7 +196,9 @@ private fun HomeShell(
                     // 顶部「外观」入口：直接打开 04 外观抽屉（暖纸 / 夜墨 / 跟随系统）。
                     IconButton(
                         onClick = { openSheet(AuxSheet.APPEARANCE, appearanceTrigger, null) },
-                        modifier = Modifier.focusRequester(appearanceTrigger)
+                        modifier = Modifier
+                            .focusRequester(appearanceTrigger)
+                            .calmFocusRing(24.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Outlined.Palette,
@@ -201,7 +208,9 @@ private fun HomeShell(
                     // 顶部「更多」入口：本次连接 / 采集设置 / 外观 / 帮助与关于。
                     IconButton(
                         onClick = { openSheet(AuxSheet.MORE, moreTrigger, null) },
-                        modifier = Modifier.focusRequester(moreTrigger)
+                        modifier = Modifier
+                            .focusRequester(moreTrigger)
+                            .calmFocusRing(24.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Outlined.MoreHoriz,
@@ -220,10 +229,22 @@ private fun HomeShell(
             // ---- R-33：三页常驻组合，切页只做绘制层位移 ----
             val posAnim = remember { Animatable(tab.index.toFloat()) }
             LaunchedEffect(tab) {
-                posAnim.animateTo(
-                    targetValue = tab.index.toFloat(),
-                    animationSpec = tween(TAB_SLIDE_MS, easing = FastOutSlowInEasing)
-                )
+                // 系统「移除动画」/ animator_duration_scale = 0：直接到位，不播 180ms 过渡。
+                val animatorScale = runCatching {
+                    Settings.Global.getFloat(
+                        context.contentResolver,
+                        Settings.Global.ANIMATOR_DURATION_SCALE,
+                        1f
+                    )
+                }.getOrDefault(1f)
+                if (tabTransitionEnabled(animatorScale)) {
+                    posAnim.animateTo(
+                        targetValue = tab.index.toFloat(),
+                        animationSpec = tween(TAB_SLIDE_MS, easing = FastOutSlowInEasing)
+                    )
+                } else {
+                    posAnim.snapTo(tab.index.toFloat())
+                }
             }
 
             HomeTab.entries.forEach { page ->
@@ -328,12 +349,14 @@ private fun HomeTabRow(tab: HomeTab, onSelect: (HomeTab) -> Unit, modifier: Modi
                         index = index,
                         count = HOME_TAB_ORDER.size
                     ),
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .calmFocusRing(10.dp),
                     label = {
                         Text(
                             text = stringResource(tabLabelRes(item)),
                             style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Medium,
+                            fontWeight = if (item == tab) FontWeight.SemiBold else FontWeight.Normal,
                             maxLines = 1
                         )
                     }
@@ -359,6 +382,7 @@ private fun tabLabelRes(tab: HomeTab): Int = when (tab) {
 @Composable
 private fun StopConfirmDialog(vm: MainViewModel, onConfirm: () -> Unit) {
     val state = vm.uiState
+    val tokens = LocalMicLinkTokens.current
     if (!state.stopConfirmPending) {
         return
     }
@@ -371,7 +395,8 @@ private fun StopConfirmDialog(vm: MainViewModel, onConfirm: () -> Unit) {
                 onClick = {
                     vm.consumeStopConfirmation()
                     onConfirm()
-                }
+                },
+                modifier = Modifier.calmFocusRing(8.dp)
             ) {
                 Text(
                     text = stringResource(R.string.home_stop_confirm_ok),
@@ -380,8 +405,14 @@ private fun StopConfirmDialog(vm: MainViewModel, onConfirm: () -> Unit) {
             }
         },
         dismissButton = {
-            TextButton(onClick = { vm.consumeStopConfirmation() }) {
-                Text(stringResource(R.string.home_stop_confirm_cancel))
+            TextButton(
+                onClick = { vm.consumeStopConfirmation() },
+                modifier = Modifier.calmFocusRing(8.dp)
+            ) {
+                Text(
+                    text = stringResource(R.string.home_stop_confirm_cancel),
+                    color = tokens.accentText
+                )
             }
         }
     )
@@ -399,6 +430,7 @@ private fun ErrorDialog(vm: MainViewModel) {
     if (error == null) {
         return
     }
+    val tokens = LocalMicLinkTokens.current
     val story = Troubleshooting.classify(error)
     AlertDialog(
         onDismissRequest = { vm.consumeMessage() },
@@ -421,8 +453,11 @@ private fun ErrorDialog(vm: MainViewModel) {
             }
         },
         confirmButton = {
-            TextButton(onClick = { vm.consumeMessage() }) {
-                Text("知道了")
+            TextButton(
+                onClick = { vm.consumeMessage() },
+                modifier = Modifier.calmFocusRing(8.dp)
+            ) {
+                Text(text = "知道了", color = tokens.accentText)
             }
         }
     )

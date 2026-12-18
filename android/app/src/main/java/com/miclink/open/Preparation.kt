@@ -118,6 +118,16 @@ object Preparation {
         ConnectionMode.USB
     )
 
+    /**
+     * 方式块方向键：按 2×2 的固定顺序（Wi-Fi / 无线直连 / 蓝牙 / USB）循环前进或后退。
+     * 界面层在方式块聚焦时用方向键直接切换选择，并把焦点移到新方式块上。
+     */
+    fun modeAfterArrow(current: ConnectionMode, forward: Boolean): ConnectionMode {
+        val index = MODE_ORDER.indexOf(current).let { if (it < 0) 0 else it }
+        val delta = if (forward) 1 else -1
+        return MODE_ORDER[(index + delta + MODE_ORDER.size) % MODE_ORDER.size]
+    }
+
     fun screen(input: PreparationInput): PreparationScreen {
         val selection = input.selection
         val modes = MODE_ORDER.map {

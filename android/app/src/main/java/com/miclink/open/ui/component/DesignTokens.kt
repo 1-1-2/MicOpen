@@ -23,6 +23,10 @@ import com.miclink.open.theme.CalmColors
 data class MicLinkTokens(
     /** 「可操作 / 当前选中」：primary 底、选中 chip / 档位点、进行中状态。 */
     val accent: Color,
+    /** 强调色作为「文字」时的颜色（04 的 clay-ink）；保证在纸面与浅色容器上达到 4.5:1。 */
+    val accentText: Color,
+    /** 键盘焦点边界（04 的 focus 色）；在纸面与深色底上均达到非文本 3:1。 */
+    val focus: Color,
     /** accent 上的文字（白）。 */
     val onAccent: Color,
     /** 已连接 / 就绪 / 健康区间。 */
@@ -68,6 +72,8 @@ fun lightMicLinkTokens(
     onAccent: Color = Color.White
 ): MicLinkTokens = MicLinkTokens(
     accent = accent,
+    accentText = accent,
+    focus = accent,
     onAccent = onAccent,
     ok = Color(0xFF0E7C3A),
     warn = Color(0xFFC2520C),
@@ -91,6 +97,8 @@ fun darkMicLinkTokens(
     onAccent: Color = Color(0xFF0A1930)
 ): MicLinkTokens = MicLinkTokens(
     accent = accent,
+    accentText = accent,
+    focus = accent,
     onAccent = onAccent,
     ok = Color(0xFF54CE7F),
     warn = Color(0xFFFFB067),
@@ -106,13 +114,18 @@ fun darkMicLinkTokens(
 /** 04 暖纸令牌：米白纸面、墨字、柿子色强调、苔绿健康色。 */
 fun paperMicLinkTokens(): MicLinkTokens = MicLinkTokens(
     accent = CalmColors.persimmon,
+    // 04 原型：--clay 用于填充，--clay-ink 用于文字；--focus 单独定义焦点边界。
+    accentText = Color(0xFF8D3D20),
+    focus = Color(0xFFA84925),
     onAccent = Color(0xFFFFF9F2),
     ok = CalmColors.moss,
-    warn = Color(0xFFA8550F),
+    // 在纸面与下沉底（交接卡里的「系统未提供口令」）上都达到 4.5:1。
+    warn = Color(0xFFA04F0C),
     err = Color(0xFFB3261E),
     text1 = CalmColors.ink,
     text2 = CalmColors.ink2,
-    text3 = CalmColors.ink3,
+    // 辅助文字同样承载信息（刻度、单位、时间），对纸面与下沉底均保持 >= 4.5:1。
+    text3 = Color(0xFF5D6960),
     bgCard = CalmColors.paper,
     bgSunken = CalmColors.paperSunken,
     border = CalmColors.line
@@ -121,6 +134,8 @@ fun paperMicLinkTokens(): MicLinkTokens = MicLinkTokens(
 /** 04 夜墨令牌：深色纸面、暖白字、提亮后的柿子色与苔绿。 */
 fun nightMicLinkTokens(): MicLinkTokens = MicLinkTokens(
     accent = CalmColors.persimmonNight,
+    accentText = Color(0xFFF1AE8D),
+    focus = Color(0xFFF2B68F),
     onAccent = Color(0xFF2B1208),
     ok = CalmColors.mossNight,
     warn = Color(0xFFE7B56C),

@@ -2,7 +2,6 @@ package com.miclink.open.ui.component
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -21,6 +20,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -47,6 +49,10 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -172,7 +178,7 @@ fun StatusBadge(
             text = text,
             style = MaterialTheme.typography.titleSmall.copy(
                 fontSize = 16.sp,
-                fontWeight = FontWeight.Medium
+                fontWeight = FontWeight.SemiBold
             ),
             color = color
         )
@@ -265,7 +271,7 @@ fun DotTrack(
             }
             val labelColor = when {
                 !enabled -> tokens.text3
-                selected -> tokens.accent
+                selected -> tokens.accentText
                 else -> tokens.text2
             }
             Column(
@@ -302,8 +308,8 @@ fun DotTrack(
                     } else {
                         index.toString()
                     },
-                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-                    fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 12.sp),
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                     color = labelColor,
                     maxLines = 1
                 )
@@ -340,13 +346,20 @@ fun IconChip(
 
     Row(
         modifier = modifier
-            .height(32.dp)
+            // 长设备名在 130% 系统字号下可能换行：允许 chip 长高，不截断、不横向溢出。
+            .heightIn(min = 32.dp)
+            .calmFocusRing(8.dp, enabled = enabled)
             .clip(shape)
             .background(container)
             .then(
                 if (showBorder) Modifier.border(1.dp, tokens.border, shape) else Modifier
             )
-            .clickable(enabled = enabled, onClick = onClick)
+            .selectable(
+                selected = selected,
+                enabled = enabled,
+                role = Role.RadioButton,
+                onClick = onClick
+            )
             .padding(horizontal = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center
@@ -360,9 +373,8 @@ fun IconChip(
         Spacer(Modifier.width(6.dp))
         Text(
             text = label,
-            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-            color = content,
-            maxLines = 1
+            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+            color = content
         )
     }
 }
@@ -379,7 +391,7 @@ fun ChipGroup(
     content: @Composable FlowRowScope.() -> Unit
 ) {
     FlowRow(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().selectableGroup(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
         content = content
@@ -404,7 +416,13 @@ fun LabeledSwitchRow(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clickable(enabled = enabled) { onCheckedChange(!checked) },
+            .calmFocusRing(12.dp, enabled = enabled)
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                onValueChange = onCheckedChange
+            ),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(modifier = Modifier.weight(1f)) {
@@ -423,7 +441,7 @@ fun LabeledSwitchRow(
         }
         Switch(
             checked = checked,
-            onCheckedChange = onCheckedChange,
+            onCheckedChange = null,
             enabled = enabled
         )
     }
@@ -455,7 +473,7 @@ fun ReadOnlyValueRow(
         )
         Text(
             text = value,
-            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
+            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
             color = tokens.text1
         )
     }
@@ -481,7 +499,7 @@ fun PortInputField(
     val shape = RoundedCornerShape(8.dp)
     val borderColor = when {
         !enabled -> tokens.border
-        focused -> tokens.accent
+        focused -> tokens.focus
         isError -> tokens.err
         else -> tokens.border
     }
@@ -493,7 +511,7 @@ fun PortInputField(
         enabled = enabled,
         singleLine = true,
         textStyle = TextStyle(
-            fontFamily = FontFamily.Monospace,
+            fontFamily = FontFamily.SansSerif,
             fontSize = 16.sp,
             textAlign = TextAlign.End,
             color = if (enabled) tokens.text1 else tokens.text3
@@ -506,6 +524,10 @@ fun PortInputField(
             .background(tokens.bgSunken)
             .border(borderWidth, borderColor, shape)
             .onFocusChanged { focused = it.isFocused }
+            .semantics(mergeDescendants = true) {
+                contentDescription = "控制端口"
+                if (!enabled) stateDescription = "停止后可改"
+            }
             .padding(horizontal = 16.dp),
         decorationBox = { innerTextField ->
             Box(

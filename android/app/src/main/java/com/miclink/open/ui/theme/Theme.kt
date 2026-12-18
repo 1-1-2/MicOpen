@@ -3,7 +3,6 @@ package com.miclink.open.ui.theme
 import android.app.Activity
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Typography
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
@@ -15,6 +14,7 @@ import androidx.core.view.WindowCompat
 import com.miclink.open.theme.AppPalette
 import com.miclink.open.theme.ThemeMode
 import com.miclink.open.theme.buildColorScheme
+import com.miclink.open.theme.calmTypography
 import com.miclink.open.ui.component.LocalMicLinkTokens
 import com.miclink.open.ui.component.darkMicLinkTokens
 import com.miclink.open.ui.component.lightMicLinkTokens
@@ -98,6 +98,6 @@ fun WomicTheme(
     }
 
     CompositionLocalProvider(LocalMicLinkTokens provides tokens) {
-        MaterialTheme(colorScheme = colorScheme, typography = Typography(), content = content)
+        MaterialTheme(colorScheme = colorScheme, typography = calmTypography(), content = content)
     }
 }

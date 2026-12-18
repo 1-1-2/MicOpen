@@ -39,6 +39,7 @@ import com.miclink.open.TroubleshootingInput
 import com.miclink.open.TroubleshootingScreen
 import com.miclink.open.TroubleshootingSheet
 import com.miclink.open.ui.component.LocalMicLinkTokens
+import com.miclink.open.ui.component.calmFocusRing
 
 /**
  * 04「排查」底部抽屉：最新在上的事件、暂停（冻结快照，后台继续记录）、
@@ -172,7 +173,7 @@ fun TroubleshootingDrawer(
                                 style = MaterialTheme.typography.bodySmall.copy(
                                     fontSize = 12.sp,
                                     lineHeight = 19.sp,
-                                    fontFamily = FontFamily.Monospace
+                                    fontFamily = FontFamily.SansSerif
                                 ),
                                 color = lineColor
                             )
@@ -213,6 +214,7 @@ private fun ToolButton(
     Box(
         modifier = modifier
             .heightIn(min = 44.dp)
+            .calmFocusRing(9.dp, enabled = enabled)
             .clip(shape)
             .background(background)
             .border(1.dp, if (enabled) tokens.border else tokens.border.copy(alpha = 0.5f), shape)
@@ -259,7 +261,7 @@ private fun ErrorDetailSection(detail: TroubleshootingErrorDetail) {
                     style = MaterialTheme.typography.bodySmall.copy(
                         fontSize = 12.sp,
                         lineHeight = 19.sp,
-                        fontFamily = FontFamily.Monospace
+                        fontFamily = FontFamily.SansSerif
                     ),
                     color = tokens.text1
                 )
@@ -268,7 +270,7 @@ private fun ErrorDetailSection(detail: TroubleshootingErrorDetail) {
                     style = MaterialTheme.typography.bodySmall.copy(
                         fontSize = 12.sp,
                         lineHeight = 19.sp,
-                        fontFamily = FontFamily.Monospace
+                        fontFamily = FontFamily.SansSerif
                     ),
                     color = tokens.text3
                 )

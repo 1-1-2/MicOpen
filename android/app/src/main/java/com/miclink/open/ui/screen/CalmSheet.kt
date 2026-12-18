@@ -1,5 +1,6 @@
 package com.miclink.open.ui.screen
 
+import android.provider.Settings
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -34,12 +35,14 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.miclink.open.ui.component.LocalMicLinkTokens
+import com.miclink.open.ui.component.calmFocusRing
 import kotlinx.coroutines.delay
 
 /**
@@ -65,6 +68,7 @@ fun CalmSheet(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val tokens = LocalMicLinkTokens.current
+    val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val closeFocus = remember { FocusRequester() }
 
@@ -120,7 +124,16 @@ fun CalmSheet(
 
     LaunchedEffect(Unit) {
         // 抽屉有展开动画；等窗口与内容稳定后再把焦点放到关闭按钮上。
-        delay(450)
+        // 系统关闭动画（animator_duration_scale = 0）时抽屉立即到位，不再空等 450ms。
+        val animatorScale = runCatching {
+            Settings.Global.getFloat(
+                context.contentResolver,
+                Settings.Global.ANIMATOR_DURATION_SCALE,
+                1f
+            )
+        }.getOrDefault(1f)
+        val waitMs = if (animatorScale > 0f) 450L else 0L
+        if (waitMs > 0L) delay(waitMs)
         runCatching { closeFocus.requestFocus() }
     }
 }
@@ -163,7 +176,7 @@ fun CalmSheetHeader(
                 )
             }
         }
-        IconButton(onClick = onDismiss, modifier = closeModifier) {
+        IconButton(onClick = onDismiss, modifier = closeModifier.calmFocusRing(24.dp)) {
             Icon(
                 imageVector = Icons.Outlined.Close,
                 contentDescription = closeDescription,

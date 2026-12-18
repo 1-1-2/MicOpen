@@ -8,10 +8,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
@@ -30,6 +33,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.miclink.open.AudioDeviceManager
@@ -44,6 +48,7 @@ import com.miclink.open.ui.component.LocalMicLinkTokens
 import com.miclink.open.ui.component.PortInputField
 import com.miclink.open.ui.component.ReadOnlyValueRow
 import com.miclink.open.ui.component.SectionCard
+import com.miclink.open.ui.component.calmFocusRing
 import com.miclink.open.ui.navigation.HomeFocus
 import com.miclink.open.ui.theme.WomicTheme
 
@@ -157,7 +162,7 @@ fun AdvancedPage(
                     text = stringResource(R.string.label_control_port),
                     style = MaterialTheme.typography.bodyMedium,
                     color = LocalMicLinkTokens.current.text1,
-                    modifier = Modifier.width(72.dp)
+                    modifier = Modifier.widthIn(min = 72.dp)
                 )
                 Spacer(Modifier.width(8.dp))
                 PortInputField(
@@ -211,8 +216,12 @@ fun AdvancedPage(
             modifier = Modifier
                 .fillMaxWidth()
                 .focusRequester(aboutTrigger)
+                .calmFocusRing(10.dp)
         ) {
-            Text(text = stringResource(R.string.nav_about))
+            Text(
+                text = stringResource(R.string.nav_about),
+                color = LocalMicLinkTokens.current.accentText
+            )
         }
     }
 }
@@ -231,7 +240,16 @@ private fun EffectSwitchRow(
 ) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .calmFocusRing(10.dp, enabled = available)
+            .toggleable(
+                value = checked,
+                enabled = available,
+                role = Role.Switch,
+                onValueChange = onCheckedChange
+            )
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Text(
@@ -251,7 +269,7 @@ private fun EffectSwitchRow(
         }
         Switch(
             checked = checked,
-            onCheckedChange = onCheckedChange,
+            onCheckedChange = null,
             enabled = available
         )
     }

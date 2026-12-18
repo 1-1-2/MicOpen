@@ -1,6 +1,12 @@
 package com.miclink.open
 
 /**
+ * 推流音量滑杆的键盘步进：方向键一档（±1），PageUp/PageDown 两档（±2），夹在 0..9。
+ * 纯 JVM 规则，界面与单元测试共用。
+ */
+fun stepVolume(current: Int, delta: Int): Int = (current + delta).coerceIn(0, 9)
+
+/**
  * 04 发射态（纯展示派生，不保存任何连接事实）。
  *
  * 输入是服务真实状态、停止/调整/核对标记、推流音量与发送静音、采集电平；

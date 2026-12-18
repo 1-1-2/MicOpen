@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Input
@@ -55,6 +57,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
@@ -72,6 +75,7 @@ import com.miclink.open.ui.component.HintText
 import com.miclink.open.ui.component.IconChip
 import com.miclink.open.ui.component.LocalMicLinkTokens
 import com.miclink.open.ui.component.SectionCard
+import com.miclink.open.ui.component.calmFocusRing
 import com.miclink.open.ui.navigation.HomeFocus
 import com.miclink.open.ui.theme.WomicTheme
 
@@ -157,7 +161,10 @@ fun SourcePage(
             // 特性说明（灰字 12sp，右对齐）——用户不用点开"关于"就知道差别。
             // 选中态沿用（accent 底 + accent 描边 + onAccent 文字）；
             // 禁用项（设备不支持 UNPROCESSED）保持可见不可点，原因见下方 HintText。
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier.selectableGroup(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 AudioSourceOption.entries.forEach { option ->
                     val enabled = option.id != AudioSourceIds.UNPROCESSED || unprocessedSupported
                     SourceOptionRow(
@@ -263,10 +270,16 @@ private fun SourceOptionRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .calmFocusRing(8.dp, enabled = enabled)
             .clip(shape)
             .background(bg)
             .border(1.dp, borderColor, shape)
-            .clickable(enabled = enabled, onClick = onClick)
+            .selectable(
+                selected = selected,
+                enabled = enabled,
+                role = Role.RadioButton,
+                onClick = onClick
+            )
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -281,10 +294,9 @@ private fun SourceOptionRow(
             text = label,
             style = MaterialTheme.typography.bodyMedium.copy(
                 fontSize = 14.sp,
-                fontWeight = FontWeight.Medium
+                fontWeight = FontWeight.SemiBold
             ),
-            color = labelColor,
-            maxLines = 1
+            color = labelColor
         )
         Spacer(Modifier.width(8.dp))
         Text(
@@ -292,7 +304,6 @@ private fun SourceOptionRow(
             style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
             color = descColor,
             textAlign = TextAlign.End,
-            maxLines = 1,
             modifier = Modifier.weight(1f)
         )
     }
@@ -303,7 +314,7 @@ private fun SourceOptionRow(
 private fun GroupLabel(text: String) {
     Text(
         text = text,
-        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
         color = LocalMicLinkTokens.current.text2
     )
 }

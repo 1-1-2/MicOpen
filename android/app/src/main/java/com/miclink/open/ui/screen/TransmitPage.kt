@@ -5,9 +5,13 @@ import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -46,10 +50,17 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
@@ -69,6 +80,9 @@ import com.miclink.open.TransmitTurn
 import com.miclink.open.TransmitVolume
 import com.miclink.open.copyPlainText
 import com.miclink.open.ui.component.LocalMicLinkTokens
+import com.miclink.open.ui.component.calmFocusRing
+import com.miclink.open.ui.component.calmFocusRingVisual
+import com.miclink.open.stepVolume
 import kotlin.math.roundToInt
 
 /**
@@ -111,7 +125,10 @@ fun TransmitPage(
                     fontWeight = FontWeight.SemiBold
                 ),
                 color = tokens.text1,
-                modifier = Modifier.semantics { heading() }
+                modifier = Modifier.semantics {
+                    heading()
+                    liveRegion = LiveRegionMode.Polite
+                }
             )
             if (screen.phase == TransmitPhase.ERROR) {
                 ErrorCard(screen = screen, onOpenTroubleshooting = onOpenTroubleshooting)
@@ -198,7 +215,7 @@ private fun EyebrowRow(screen: TransmitScreen) {
                 text = screen.timerText,
                 style = MaterialTheme.typography.bodySmall.copy(
                     fontSize = 12.sp,
-                    fontFamily = FontFamily.Monospace
+                    fontFamily = FontFamily.SansSerif
                 ),
                 color = tokens.text3
             )
@@ -228,7 +245,7 @@ private fun RelayNextRow(screen: TransmitScreen) {
 private fun TurnPill(turn: TransmitTurn) {
     val tokens = LocalMicLinkTokens.current
     val bg = if (turn.neutral) tokens.bgSunken else tokens.accentContainer
-    val fg = if (turn.neutral) tokens.text2 else tokens.accent
+    val fg = if (turn.neutral) tokens.text2 else tokens.accentText
     Row(
         modifier = Modifier
             .clip(RoundedCornerShape(50))
@@ -380,7 +397,7 @@ private fun WifiHandoffCard(screen: TransmitScreen, onCopied: (String) -> Unit) 
                 fontSize = 24.sp,
                 lineHeight = 31.sp,
                 fontWeight = FontWeight.SemiBold,
-                fontFamily = FontFamily.Monospace
+                fontFamily = FontFamily.SansSerif
             ),
             color = tokens.text1
         )
@@ -399,7 +416,7 @@ private fun WifiHandoffCard(screen: TransmitScreen, onCopied: (String) -> Unit) 
                 style = MaterialTheme.typography.bodyMedium.copy(
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
-                    fontFamily = FontFamily.Monospace
+                    fontFamily = FontFamily.SansSerif
                 ),
                 color = tokens.text1
             )
@@ -411,8 +428,9 @@ private fun WifiHandoffCard(screen: TransmitScreen, onCopied: (String) -> Unit) 
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold
                 ),
-                color = if (canCopy) tokens.accent else tokens.text3,
+                color = if (canCopy) tokens.accentText else tokens.text3,
                 modifier = Modifier
+                    .calmFocusRing(8.dp, enabled = canCopy)
                     .clip(RoundedCornerShape(8.dp))
                     .clickable(enabled = canCopy) {
                         val copied = copyPlainText(context, "MicLink 本机地址", address)
@@ -478,7 +496,7 @@ private fun DirectHandoffCard(
                         fontSize = 20.sp,
                         lineHeight = 27.sp,
                         fontWeight = FontWeight.SemiBold,
-                        fontFamily = FontFamily.Monospace
+                        fontFamily = FontFamily.SansSerif
                     ),
                     color = tokens.text1,
                     modifier = Modifier.weight(1f)
@@ -486,9 +504,11 @@ private fun DirectHandoffCard(
                 TextButton(
                     onClick = { passphraseVisible = !passphraseVisible },
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                    modifier = Modifier.semantics {
-                        stateDescription = if (passphraseVisible) "口令已显示" else "口令已隐藏"
-                    }
+                    modifier = Modifier
+                        .calmFocusRing(8.dp)
+                        .semantics {
+                            stateDescription = if (passphraseVisible) "口令已显示" else "口令已隐藏"
+                        }
                 ) {
                     Text(
                         text = if (passphraseVisible) "隐藏" else "显示",
@@ -496,7 +516,7 @@ private fun DirectHandoffCard(
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold
                         ),
-                        color = tokens.accent,
+                        color = tokens.accentText,
                         modifier = Modifier.semantics {
                             contentDescription = if (passphraseVisible) "隐藏口令" else "显示口令"
                         }
@@ -523,6 +543,7 @@ private fun DirectHandoffCard(
                             if (copied) "已复制组名和口令" else "复制没有成功：系统剪贴板拒绝了这次写入"
                         )
                     },
+                    modifier = Modifier.calmFocusRing(8.dp),
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                 ) {
                     Text(
@@ -531,7 +552,7 @@ private fun DirectHandoffCard(
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold
                         ),
-                        color = tokens.accent
+                        color = tokens.accentText
                     )
                 }
             }
@@ -572,6 +593,7 @@ private fun DirectHandoffCard(
                 )
                 TextButton(
                     onClick = onReread,
+                    modifier = Modifier.calmFocusRing(8.dp),
                     contentPadding = PaddingValues(horizontal = 0.dp, vertical = 0.dp)
                 ) {
                     Text(
@@ -580,7 +602,7 @@ private fun DirectHandoffCard(
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold
                         ),
-                        color = tokens.accent
+                        color = tokens.accentText
                     )
                 }
             }
@@ -612,7 +634,7 @@ private fun DirectHandoffValueRow(label: String, value: String) {
                 fontSize = 20.sp,
                 lineHeight = 27.sp,
                 fontWeight = FontWeight.SemiBold,
-                fontFamily = FontFamily.Monospace
+                fontFamily = FontFamily.SansSerif
             ),
             color = tokens.text1,
             modifier = Modifier.weight(1f)
@@ -703,7 +725,7 @@ private fun MeterBlock(meter: TransmitMeter, primary: Boolean) {
                     fontSize = if (primary) 24.sp else 16.sp,
                     lineHeight = if (primary) 27.sp else 22.sp,
                     fontWeight = FontWeight.SemiBold,
-                    fontFamily = FontFamily.Monospace
+                    fontFamily = FontFamily.SansSerif
                 ),
                 color = tokens.text1
             )
@@ -712,7 +734,7 @@ private fun MeterBlock(meter: TransmitMeter, primary: Boolean) {
                 text = meter.unit,
                 style = MaterialTheme.typography.bodySmall.copy(
                     fontSize = 12.sp,
-                    fontFamily = FontFamily.Monospace
+                    fontFamily = FontFamily.SansSerif
                 ),
                 color = if (meter.valueText == "—") tokens.text3.copy(alpha = 0.6f) else tokens.text3
             )
@@ -724,7 +746,7 @@ private fun MeterBlock(meter: TransmitMeter, primary: Boolean) {
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold
                     ),
-                    color = tokens.accent,
+                    color = tokens.accentText,
                     modifier = Modifier
                         .clip(RoundedCornerShape(4.dp))
                         .background(tokens.accentContainer)
@@ -745,7 +767,7 @@ private fun MeterBlock(meter: TransmitMeter, primary: Boolean) {
                 style = MaterialTheme.typography.bodySmall.copy(
                     fontSize = 12.sp,
                     lineHeight = 18.sp,
-                    fontFamily = FontFamily.Monospace
+                    fontFamily = FontFamily.SansSerif
                 ),
                 color = tokens.text3,
                 textAlign = TextAlign.End
@@ -828,6 +850,8 @@ private fun VolumeControl(
     onMuteChanged: (Boolean) -> Unit
 ) {
     val tokens = LocalMicLinkTokens.current
+    val sliderInteraction = remember { MutableInteractionSource() }
+    val sliderFocused by sliderInteraction.collectIsFocusedAsState()
     Column(modifier = Modifier.fillMaxWidth()) {
         HorizontalDivider(color = tokens.border)
         Spacer(Modifier.height(10.dp))
@@ -854,7 +878,7 @@ private fun VolumeControl(
                 text = volume.label,
                 style = MaterialTheme.typography.bodyMedium.copy(
                     fontSize = 14.sp,
-                    fontFamily = FontFamily.Monospace
+                    fontFamily = FontFamily.SansSerif
                 ),
                 color = tokens.text2
             )
@@ -865,10 +889,31 @@ private fun VolumeControl(
             valueRange = 0f..9f,
             steps = 8,
             enabled = volume.enabled,
+            interactionSource = sliderInteraction,
             modifier = Modifier
                 .fillMaxWidth()
-                .semantics {
-                    contentDescription = "推流音量"
+                .calmFocusRingVisual(sliderFocused, 24.dp)
+                .onPreviewKeyEvent { event ->
+                    if (!volume.enabled || event.type != KeyEventType.KeyDown) {
+                        return@onPreviewKeyEvent false
+                    }
+                    val delta = when (event.key) {
+                        Key.DirectionLeft, Key.DirectionDown -> -1
+                        Key.DirectionRight, Key.DirectionUp -> 1
+                        Key.PageDown -> -2
+                        Key.PageUp -> 2
+                        else -> 0
+                    }
+                    if (delta == 0) {
+                        false
+                    } else {
+                        onVolumeChanged(stepVolume(volume.value, delta))
+                        true
+                    }
+                }
+                .semantics(mergeDescendants = true) {
+                    // 读屏名称里带当前档位与增益；stateDescription 同时供读屏作为状态播报。
+                    contentDescription = "推流音量，${volume.label}"
                     stateDescription = volume.label
                 },
             colors = SliderDefaults.colors(
@@ -930,13 +975,14 @@ private fun MuteToggle(mute: TransmitMute, onMuteChanged: (Boolean) -> Unit) {
     }
     val contentColor = when {
         !mute.enabled -> tokens.text3
-        active -> tokens.accent
+        active -> tokens.accentText
         else -> tokens.text1
     }
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 44.dp)
+            .calmFocusRing(12.dp, enabled = mute.enabled)
             .clip(shape)
             .background(if (active) tokens.accentContainer else Color.Transparent)
             .border(1.dp, borderColor, shape)
@@ -998,7 +1044,8 @@ private fun ErrorCard(screen: TransmitScreen, onOpenTroubleshooting: (FocusReque
         Text(
             text = screen.errorFact.orEmpty(),
             style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp, lineHeight = 23.sp),
-            color = tokens.text1
+            color = tokens.text1,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
         )
         // 可能原因：明确标注「可能」，无法判断时不猜。
         if (screen.errorCauses != null) {
@@ -1032,6 +1079,7 @@ private fun ErrorCard(screen: TransmitScreen, onOpenTroubleshooting: (FocusReque
             modifier = Modifier
                 .heightIn(min = 44.dp)
                 .focusRequester(troubleshootTrigger)
+                .calmFocusRing(10.dp)
                 .clickable(role = Role.Button) { onOpenTroubleshooting(troubleshootTrigger) }
                 .padding(horizontal = 2.dp),
             contentAlignment = Alignment.CenterStart
@@ -1042,7 +1090,7 @@ private fun ErrorCard(screen: TransmitScreen, onOpenTroubleshooting: (FocusReque
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold
                 ),
-                color = tokens.accent
+                color = tokens.accentText
             )
         }
     }
@@ -1052,12 +1100,13 @@ private fun ErrorCard(screen: TransmitScreen, onOpenTroubleshooting: (FocusReque
  * 页面底部的轻量辅助入口（采集设置 / 本次连接 / 帮助）。
  * 每个入口各自持有触发焦点：关闭抽屉后焦点回到点开的那个入口。
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AuxEntryRow(entries: List<Pair<String, (FocusRequester) -> Unit>>) {
-    Row(
+    FlowRow(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         entries.forEach { (label, onOpen) ->
             val trigger = remember(label) { FocusRequester() }
@@ -1065,7 +1114,6 @@ private fun AuxEntryRow(entries: List<Pair<String, (FocusRequester) -> Unit>>) {
                 label = label,
                 onClick = { onOpen(trigger) },
                 modifier = Modifier
-                    .weight(1f)
                     .focusRequester(trigger)
             )
         }
@@ -1079,6 +1127,7 @@ private fun QuietButton(label: String, onClick: () -> Unit, modifier: Modifier =
     Box(
         modifier = modifier
             .heightIn(min = 46.dp)
+            .calmFocusRing(12.dp)
             .clip(shape)
             .background(Color.Transparent)
             .border(1.dp, tokens.border, shape)
@@ -1135,6 +1184,7 @@ private fun TransmitDock(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = 50.dp)
+                .calmFocusRing(14.dp, enabled = enabled)
                 .clip(shape)
                 .background(background)
                 .border(
