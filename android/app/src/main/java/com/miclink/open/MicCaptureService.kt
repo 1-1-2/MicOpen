@@ -38,6 +38,7 @@ import java.net.Socket
 import java.net.SocketException
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
 import kotlin.math.sin
 
@@ -72,20 +73,23 @@ class MicCaptureService : Service() {
 
     /** UI 侧状态回调（全部在主线程执行）。 */
     interface CaptureStatusListener {
-        /** 状态变化：state 见 [STATE_IDLE] / [STATE_LISTENING] / [STATE_CONNECTED] / [STATE_STREAMING] 等。 */
-        fun onState(state: String, detail: String)
+        /**
+         * 状态变化：state 见 [STATE_IDLE] / [STATE_LISTENING] / [STATE_CONNECTED] / [STATE_STREAMING] 等。
+         * sessionToken 是这次会话的代次（由 START Intent 带入），用于丢弃旧会话的迟到回调。
+         */
+        fun onState(sessionToken: Long, state: String, detail: String)
 
         /** 电平更新（约 20 次/秒）。 */
-        fun onLevel(rmsDb: Float, peakDb: Float)
+        fun onLevel(sessionToken: Long, rmsDb: Float, peakDb: Float)
 
         /** 出错（服务会自行停止）。 */
-        fun onError(message: String)
+        fun onError(sessionToken: Long, message: String)
 
         /**
          * 非致命提示（服务继续运行）：如"无法切换到所选麦克风，已回退系统默认设备"。
          * 与 [onError] 的区别：本通道不停止服务，UI 弹出一次性对话框即可。
          */
-        fun onMessage(message: String)
+        fun onMessage(sessionToken: Long, message: String)
     }
 
     companion object {
@@ -104,6 +108,13 @@ class MicCaptureService : Service() {
         const val EXTRA_NOISE_SUPPRESSOR = "extra.noise_suppressor"
         const val EXTRA_ECHO_CANCELER = "extra.echo_canceler"
         const val EXTRA_GAIN_CONTROL = "extra.gain_control"
+        /** 本次会话代次：UI 每次「开始采集」申请一个唯一非零值，回调原样带回。 */
+        const val EXTRA_SESSION_TOKEN = "extra.session_token"
+
+        private val sessionTokens = AtomicLong(0L)
+
+        /** 为一次新的「开始采集」申请会话代次（进程内单调递增，永不为 0）。 */
+        fun allocateSessionToken(): Long = sessionTokens.incrementAndGet()
 
         const val CHANNEL_ID = "womic_capture"
         const val CHANNEL_NAME = "WO Mic 麦克风采集"
@@ -177,10 +188,12 @@ class MicCaptureService : Service() {
         fun buildStartIntent(
             context: Context,
             config: Prefs.Config,
-            selection: TransportSelection
+            selection: TransportSelection,
+            sessionToken: Long = allocateSessionToken()
         ): Intent {
             val intent = Intent(context, MicCaptureService::class.java).apply {
                 action = ACTION_START
+                putExtra(EXTRA_SESSION_TOKEN, sessionToken)
                 putExtra(EXTRA_CONTROL_PORT, config.controlPort)
                 putExtra(EXTRA_VOLUME, config.volume)
                 putExtra(EXTRA_DEBUG_TONE, config.debugTone)
@@ -217,12 +230,12 @@ class MicCaptureService : Service() {
          * 的**唯一事实来源**——两端逐字一致，不允许各写一份。
          */
         fun stateWord(state: String): String = when (state) {
-            STATE_STREAMING -> "正在采集"
-            STATE_CONNECTED -> "已连接"
-            STATE_LISTENING -> "等待连接"
+            STATE_STREAMING -> "正在发送"
+            STATE_CONNECTED -> "电脑已连上"
+            STATE_LISTENING -> "等待电脑"
             STATE_STARTING -> "启动中"
             STATE_STOPPED -> "已停止"
-            STATE_ERROR -> "错误"
+            STATE_ERROR -> "没能继续"
             else -> "未启动"
         }
     }
@@ -235,6 +248,23 @@ class MicCaptureService : Service() {
 
     @Volatile
     private var listener: CaptureStatusListener? = null
+
+    /**
+     * 当前会话代次（0 = 本次服务实例还没开始过任何会话）。
+     * 所有回调与通知更新都带代次：旧代次的迟到回调不交付给新会话。
+     */
+    @Volatile
+    private var activeSessionToken: Long = 0L
+
+    /** 当前代次是否仍是一次进行中的会话（停止 / 出错后为 false，旧线程的回调随之失效）。 */
+    @Volatile
+    private var sessionLive: Boolean = false
+
+    /** 当前（或最后一次）会话代次；UI 重新绑定时据此判断服务真实状态。 */
+    fun activeSessionToken(): Long = activeSessionToken
+
+    private fun isCurrentSession(token: Long): Boolean =
+        sessionLive && token != 0L && token == activeSessionToken
 
     // TCP server（服务级）
     @Volatile
@@ -370,11 +400,13 @@ class MicCaptureService : Service() {
                 volume = intent.getIntExtra(EXTRA_VOLUME, Prefs.DEFAULT_VOLUME)
                 debugTone = intent.getBooleanExtra(EXTRA_DEBUG_TONE, false)
                 captureSettings = readCaptureSettings(intent)
+                val requestedToken = intent.getLongExtra(EXTRA_SESSION_TOKEN, 0L)
+                val sessionToken = if (requestedToken > 0L) requestedToken else allocateSessionToken()
                 val extras = intent.extras
                 val values: Map<String, Any?> = extras?.let { bundle ->
                     bundle.keySet().associateWith { key -> bundle.get(key) }
                 } ?: emptyMap()
-                startCapture(TransportSelection.fromStartExtras(values))
+                startCapture(TransportSelection.fromStartExtras(values), sessionToken)
             }
             else -> {
                 // 系统重启服务（START_STICKY 场景）时没有参数：直接停止，避免空跑。
@@ -409,7 +441,7 @@ class MicCaptureService : Service() {
     fun setStatusListener(l: CaptureStatusListener?) {
         listener = l
         // 注册时立刻回灌一次当前状态，避免 UI 与后台状态不一致
-        l?.onState(currentState(), currentDetail())
+        l?.onState(activeSessionToken, currentState(), currentDetail())
     }
 
     /** 当前状态的中文描述。 */
@@ -568,13 +600,17 @@ class MicCaptureService : Service() {
     // ------------------------------------------------------------------
 
     /** 启动服务：上前台通知，打开 TCP 控制端口，进入监听。 */
-    private fun startCapture(selection: TransportSelection?) {
+    private fun startCapture(selection: TransportSelection?, sessionToken: Long) {
         if (isRunning) {
             return
         }
+        activeSessionToken = sessionToken
+        sessionLive = true
+        // 尽早把本次选择交给轮询读取；若选择缺失，下面的校验会明确失败。
+        if (selection != null) connectionSelection = selection
         lastError = null
         actualSampleRate = 0
-        notifyState(STATE_STARTING, "正在启动…")
+        notifyState(STATE_STARTING, "正在启动…", sessionToken)
 
         // 1) 前台通知：必须在 startForegroundService 之后尽快调用，否则会被系统判为 ANR/崩溃。
         //    Android 14+ 对 microphone 型前台服务有权限校验；拿不到麦克风权限时逐级降级，
@@ -624,14 +660,16 @@ class MicCaptureService : Service() {
             val session = DirectSession(
                 platform = AndroidDirectPlatform(this),
                 phoneGo = selection.directPhoneGo,
-                ready = { address -> openServer(address) },
+                ready = { address -> if (isCurrentSession(sessionToken)) openServer(address, sessionToken) },
                 message = { text ->
-                    directHint = text
-                    if (!isConnected()) notifyState(STATE_LISTENING, text)
-                    if (!isConnected()) updateNotification(text)
+                    if (isCurrentSession(sessionToken)) {
+                        directHint = text
+                        if (!isConnected()) notifyState(STATE_LISTENING, text, sessionToken)
+                        if (!isConnected()) updateNotification(text, sessionToken)
+                    }
                 },
-                failed = { text -> fail(text) },
-                groupInfo = { credential -> directGroupInfo = credential },
+                failed = { text -> if (isCurrentSession(sessionToken)) fail(text, sessionToken) },
+                groupInfo = { credential -> if (isCurrentSession(sessionToken)) directGroupInfo = credential },
                 logSink = { text -> AppLog.i("DirectSession", text) }
             )
             directSession = session
@@ -647,38 +685,46 @@ class MicCaptureService : Service() {
                 return
             }
         }
-        openServer(null)
+        openServer(null, sessionToken)
     }
 
     /** Direct binds to the phone's group interface, even while Windows is GO. */
-    private fun openServer(directAddress: InetAddress?) {
+    private fun openServer(directAddress: InetAddress?, sessionToken: Long = activeSessionToken) {
+        if (!isCurrentSession(sessionToken)) return
         val sock = try {
             if (directAddress != null) ServerSocket(controlPort, 1, directAddress)
             else
             if (connectionMode.localOnly) ServerSocket(controlPort, 1, java.net.InetAddress.getByName("127.0.0.1"))
             else ServerSocket(controlPort)
         } catch (e: IOException) {
-            fail("无法监听控制端口 $controlPort：${e.message}（可能被其他应用占用）")
+            fail("无法监听控制端口 $controlPort：${e.message}（可能被其他应用占用）", sessionToken)
             releaseWakeLock()
             return
         }
         serverSocket = sock
         if (connectionMode == ConnectionMode.BLUETOOTH) {
-            bluetoothTransport = BluetoothTransport(this, controlPort) { message -> mainHandler.post { listener?.onMessage(message) } }.also { it.start() }
+            bluetoothTransport = BluetoothTransport(this, controlPort) { message ->
+                mainHandler.post {
+                    if (isCurrentSession(sessionToken)) listener?.onMessage(sessionToken, message)
+                }
+            }.also { it.start() }
         }
 
         // 5) accept 循环
         isRunning = true
-        val thread = Thread({ serverLoop(sock) }, "womic-tcp-server")
+        val thread = Thread({ serverLoop(sock, sessionToken) }, "womic-tcp-server")
         serverThread = thread
         thread.start()
 
-        notifyState(STATE_LISTENING, "${connectionMode.title} · 等待 Windows 连接")
-        updateNotification("等待 PC 连接 · ${listeningAddress()}")
+        notifyState(STATE_LISTENING, "${connectionMode.title} · 等待电脑连接", sessionToken)
+        updateNotification("等待电脑连接 · ${listeningAddress()}", sessionToken)
     }
 
     /** 停止服务并释放全部资源（可重复调用）。 */
     private fun stopCapture(state: String, reason: String) {
+        // 先关闭会话代次的“仍然有效”：旧线程 / 迟到的 Direct、采集、蓝牙回调随之失效，
+        // 只允许下面的终端状态通知交付给当前会话。
+        sessionLive = false
         // 采集链路
         directSession?.close()
         directSession = null
@@ -722,14 +768,16 @@ class MicCaptureService : Service() {
         } else {
             lastError = null
         }
-        notifyState(state, reason)
+        notifyTerminalState(state, reason)
     }
 
     /** 出错停止：把原因回传给 UI。 */
-    private fun fail(message: String) {
+    private fun fail(message: String, token: Long = activeSessionToken) {
+        // 旧会话线程 / 迟到任务不得把已经重新开始的会话打停。
+        if (!isCurrentSession(token)) return
         AppLog.e(TAG, message)
         stopCapture(STATE_ERROR, message)
-        mainHandler.post { listener?.onError(message) }
+        mainHandler.post { if (token == activeSessionToken) listener?.onError(token, message) }
         try {
             stopSelf()
         } catch (t: Throwable) {
@@ -742,17 +790,31 @@ class MicCaptureService : Service() {
     // ------------------------------------------------------------------
 
     /** accept 循环：一次只服务一个客户端，断开后继续等下一个。 */
-    private fun serverLoop(sock: ServerSocket) {
+    private fun serverLoop(sock: ServerSocket, sessionToken: Long) {
         AppLog.i(TAG, "TCP 控制服务器已监听 :$controlPort")
-        while (!Thread.currentThread().isInterrupted && !sock.isClosed) {
+        while (!Thread.currentThread().isInterrupted && !sock.isClosed && isCurrentSession(sessionToken)) {
             try {
                 val client = sock.accept()
+                if (!isCurrentSession(sessionToken)) {
+                    try {
+                        client.close()
+                    } catch (_: IOException) {
+                    }
+                    break
+                }
                 if (connectionMode == ConnectionMode.BLUETOOTH && bluetoothTransport?.owns(client) != true) {
                     AppLog.w(TAG, "拒绝非蓝牙转接连接：内部来源端口=${client.port}")
                     client.close()
                     continue
                 }
                 synchronized(this) {
+                    if (!isCurrentSession(sessionToken)) {
+                        try {
+                            client.close()
+                        } catch (_: IOException) {
+                        }
+                        return
+                    }
                     // 已有连接：礼貌拒绝（官方 app 同样只服务一个客户端）
                     val existing = connection
                     if (existing != null && !existing.isClosed) {
@@ -764,7 +826,7 @@ class MicCaptureService : Service() {
                     }
                     connection = client
                     peerDescription = client.inetAddress.hostAddress ?: "?"
-                    val thread = Thread({ connectionLoop(client) }, "womic-conn")
+                    val thread = Thread({ connectionLoop(client, sessionToken) }, "womic-conn")
                     connThread = thread
                     thread.start()
                     // 上一会话的推流可能还没收尾（看门狗只关了 TCP，采集线程由旧
@@ -772,12 +834,14 @@ class MicCaptureService : Service() {
                     // stopStreaming）——这里补一手，交主线程收尾，避免新会话
                     // startStreaming 被 `if (isStreaming) return` 顶掉。
                     if (isStreaming) {
-                        mainHandler.post { stopStreaming("上一会话遗留推流，新会话接管") }
+                        mainHandler.post {
+                            if (isCurrentSession(sessionToken)) stopStreaming("上一会话遗留推流，新会话接管")
+                        }
                     }
                 }
-                AppLog.i(TAG, "PC 客户端已连接：${peerDescription}")
-                notifyState(STATE_CONNECTED, "PC 已连接：${peerDescription}")
-                updateNotification("已连接 ${peerDescription}，等待协商…")
+                AppLog.i(TAG, "电脑客户端已连接：${peerDescription}")
+                notifyState(STATE_CONNECTED, "电脑已连上：${peerDescription}", sessionToken)
+                updateNotification("电脑已连上，还没开始接收声音", sessionToken)
             } catch (e: IOException) {
                 if (!sock.isClosed) {
                     AppLog.w(TAG, "accept 失败：${e.message}")
@@ -792,10 +856,14 @@ class MicCaptureService : Service() {
      * 单连接驱动：阻塞读 -> FrameDecoder -> [WomicSession] -> 写回应答 -> 分派事件。
      * 返回即连接结束（对端关闭/异常/看门狗超时）。
      */
-    private fun connectionLoop(client: Socket) {
+    private fun connectionLoop(client: Socket, sessionToken: Long) {
         var closeReason = "连接结束"
         var watchdog: Thread? = null
         try {
+            if (!isCurrentSession(sessionToken)) {
+                client.close()
+                return
+            }
             client.tcpNoDelay = true
             val input = client.getInputStream()
             val output = client.getOutputStream()
@@ -836,7 +904,7 @@ class MicCaptureService : Service() {
                     // 再分派副作用事件（start/stop/disconnect）
                     val events = sess.drainEvents()
                     for (event in events) {
-                        dispatchEvent(event, peerDescription, client)
+                        dispatchEvent(event, peerDescription, client, sessionToken)
                     }
                 }
             }
@@ -847,25 +915,32 @@ class MicCaptureService : Service() {
             watchdog?.interrupt()
             // 带上本条连接自己的 socket：清理只允许作用于自己的连接（见 teardownConnection）
             if (streamConnection === client) { streamConnection = null; streamWriter = null }
-            teardownConnection(closeReason, client)
+            teardownConnection(closeReason, client, sessionToken = sessionToken)
         }
     }
 
     /** 会话事件 -> 主线程执行（start/stop 触摸编码器与采集线程，只允许主线程）。 */
-    private fun dispatchEvent(event: SessionEvent, peer: String, client: Socket) {
+    private fun dispatchEvent(event: SessionEvent, peer: String, client: Socket, sessionToken: Long) {
         mainHandler.post {
+            if (!isCurrentSession(sessionToken)) return@post
             when (event) {
                 is SessionEvent.StartStreaming -> {
                     negotiatedMediaPort = event.mediaPort
                     negotiatedSampleRate = session?.sampleRate ?: SampleRates.TABLE[SampleRates.DEFAULT_INDEX]
                     framesPerPacket = OpusEncoder.framesOf(negotiatedSampleRate, Defaults.FRAME_MS)
-                    startStreaming(peer)
+                    startStreaming(peer, sessionToken)
                 }
                 SessionEvent.StopStreaming -> {
                     stopStreaming("PC 客户端请求停止")
+                    // 媒体停了但控制连接还在：回到「电脑已连上，还没听到声音」，
+                    // 不能继续显示「正在发送」这种过期的成功状态。
+                    if (isConnected()) {
+                        notifyState(STATE_CONNECTED, "电脑已连上：$peerDescription", sessionToken)
+                        updateNotification("电脑已连上，还没开始接收声音", sessionToken)
+                    }
                 }
                 is SessionEvent.Disconnected -> {
-                    teardownConnection("连接断开（reason ${event.reason}）", client)
+                    teardownConnection("连接断开（reason ${event.reason}）", client, sessionToken = sessionToken)
                 }
             }
         }
@@ -918,7 +993,24 @@ class MicCaptureService : Service() {
      * 因此：只有"我仍是当前连接"时才清共享状态、打断看门狗/连接线程引用；
      * 否则只关自己的 socket，不去动新会话的任何状态。
      */
-    private fun teardownConnection(reason: String, owner: Socket? = null, notify: Boolean = true) {
+    private fun teardownConnection(
+        reason: String,
+        owner: Socket? = null,
+        notify: Boolean = true,
+        sessionToken: Long = activeSessionToken
+    ) {
+        // 旧会话的清理线程不能碰新会话的共享状态，只关它自己的 socket。
+        if (sessionToken != activeSessionToken) {
+            val stale = owner
+            if (stale != null && !stale.isClosed) {
+                try {
+                    stale.close()
+                } catch (_: Throwable) {
+                }
+            }
+            AppLog.i(TAG, "过期会话清理已忽略（不动当前会话状态）：$reason")
+            return
+        }
         var owned = false
         var toClose: Socket? = null
         synchronized(this) {
@@ -961,9 +1053,9 @@ class MicCaptureService : Service() {
             if (owned) "连接已清理：$reason" else "过期连接清理（新会话已接管，不动其状态）：$reason"
         )
 
-        if (owned && notify && isRunning) {
-            notifyState(STATE_LISTENING, "${connectionMode.title} · 等待 Windows 连接")
-            updateNotification("等待 PC 连接 · ${listeningAddress()}")
+        if (owned && notify && isRunning && isCurrentSession(sessionToken)) {
+            notifyState(STATE_LISTENING, "${connectionMode.title} · 等待电脑连接", sessionToken)
+            updateNotification("等待电脑连接 · ${listeningAddress()}", sessionToken)
         }
     }
 
@@ -972,23 +1064,26 @@ class MicCaptureService : Service() {
     // ------------------------------------------------------------------
 
     /** PC 发来 START：开 UDP（协商媒体端口）-> 编码器 -> 采集线程。 */
-    private fun startStreaming(peer: String) {
+    private fun startStreaming(peer: String, sessionToken: Long = activeSessionToken) {
+        if (sessionToken != activeSessionToken) return
         if (isStreaming) {
             return
         }
         val rate = negotiatedSampleRate
         if (rate !in SampleRates.TABLE) {
-            fail("协商采样率非法：$rate（协议表 ${SampleRates.TABLE.toList()}）")
+            fail("协商采样率非法：$rate（协议表 ${SampleRates.TABLE.toList()}）", sessionToken)
             return
         }
         val port = negotiatedMediaPort
         if (port !in 1..65535) {
-            fail("协商媒体端口非法：$port")
+            fail("协商媒体端口非法：$port", sessionToken)
             return
         }
 
         lastError = null
-        notifyState(STATE_STARTING, "正在启动推流…")
+        // 注意：这里不回到 STATE_STARTING。控制连接已经建立，四站进度不能从
+        //「已连上」倒退；在采集线程真正开跑前保持「电脑已连上，还没听到声音」。
+        AppLog.i(TAG, "电脑已请求开始接收，正在启动采集…")
 
         // 1) UDP：目标 = PC 客户端地址 + CONFIG 协商的媒体端口
         val writer = streamWriter
@@ -997,7 +1092,7 @@ class MicCaptureService : Service() {
             StreamMediaSender(writer) { try { owner?.close() } catch (_: IOException) {} }
         else UdpSender()
         if (!sender.open(peer, port)) {
-            fail(sender.lastError ?: "UDP 打开失败")
+            fail(sender.lastError ?: "UDP 打开失败", sessionToken)
             return
         }
         udpSender = sender
@@ -1014,7 +1109,7 @@ class MicCaptureService : Service() {
                 inbandFec = false
             )
         ) {
-            fail("Opus 编码器创建失败：" + (OpusEncoder.loadErrorMessage() ?: "未知原因"))
+            fail("Opus 编码器创建失败：" + (OpusEncoder.loadErrorMessage() ?: "未知原因"), sessionToken)
             return
         }
         encoder = enc
@@ -1024,7 +1119,10 @@ class MicCaptureService : Service() {
         if (!debugTone) {
             val rec = openRecorder(rate, frames)
             if (rec == null) {
-                fail(lastError ?: "AudioRecord 初始化失败（麦克风可能被其他应用独占，或权限未授予）")
+                fail(
+                    lastError ?: "AudioRecord 初始化失败（麦克风可能被其他应用独占，或权限未授予）",
+                    sessionToken
+                )
                 return
             }
             recorder = rec
@@ -1058,7 +1156,7 @@ class MicCaptureService : Service() {
 
         // 4) 采集线程
         hardwareChanged.set(false)
-        val thread = Thread({ captureLoop() }, "womic-capture")
+        val thread = Thread({ captureLoop(sessionToken) }, "womic-capture")
         captureThread = thread
         thread.start()
         isStreaming = true
@@ -1066,9 +1164,10 @@ class MicCaptureService : Service() {
 
         notifyState(
             STATE_STREAMING,
-            "→ ${peerDescription} · ${sender.targetDescription()} · ${actualSampleRate}Hz"
+            "→ ${peerDescription} · ${sender.targetDescription()} · ${actualSampleRate}Hz",
+            sessionToken
         )
-        updateNotification("正在推流 → ${sender.targetDescription()}")
+        updateNotification("正在发送 → ${sender.targetDescription()}", sessionToken)
     }
 
     /** 停推流：停采集线程、释放 recorder/编码器/UDP；TCP 连接保持。 */
@@ -1107,7 +1206,7 @@ class MicCaptureService : Service() {
     // ------------------------------------------------------------------
 
     /** 采集线程主体：阻塞读 -> 编码 -> 封包（格式 C）-> 发送。 */
-    private fun captureLoop() {
+    private fun captureLoop(sessionToken: Long) {
         val pcm = ShortArray(OpusEncoder.MAX_FRAME)
         val payload = ByteArray(OpusEncoder.MAX_PAYLOAD)
 
@@ -1127,7 +1226,7 @@ class MicCaptureService : Service() {
         )
         val pacer = FramePacer(frameMs = Defaults.FRAME_MS.toLong())
 
-        while (!Thread.currentThread().isInterrupted) {
+        while (!Thread.currentThread().isInterrupted && isCurrentSession(sessionToken)) {
             // 硬件变化（插拔耳机/USB 声卡/蓝牙）或采集选项变更（UI 推送）：
             // 重建 AudioRecord（调试音模式没有 AudioRecord，无需处理）
             val deviceChanged = hardwareChanged.getAndSet(false)
@@ -1150,7 +1249,7 @@ class MicCaptureService : Service() {
                     } else {
                         "音频设备变化后无法重新初始化 AudioRecord"
                     }
-                    mainHandler.post { fail(reason) }
+                    mainHandler.post { fail(reason, sessionToken) }
                     return
                 }
                 recorder = rec
@@ -1179,7 +1278,11 @@ class MicCaptureService : Service() {
                 if (now - lastLevelPostMs >= LEVEL_INTERVAL_MS) {
                     lastLevelPostMs = now
                     val level = LevelMeter.analyze(pcm, 0, framesPerPacket)
-                    mainHandler.post { listener?.onLevel(level.rmsDb, level.peakDb) }
+                    mainHandler.post {
+                        if (isCurrentSession(sessionToken)) {
+                            listener?.onLevel(sessionToken, level.rmsDb, level.peakDb)
+                        }
+                    }
                 }
 
                 // 编码
@@ -1200,7 +1303,7 @@ class MicCaptureService : Service() {
                 // 发送
                 val sender = udpSender
                 if (sender == null) {
-                    mainHandler.post { fail("UDP sender 为空") }
+                    mainHandler.post { fail("UDP sender 为空", sessionToken) }
                     return
                 }
                 // 发送（逻辑不变：仍只调一次 send，仅把返回值留给下面的埋点分支）
@@ -1208,7 +1311,10 @@ class MicCaptureService : Service() {
                 if (!sent) {
                     if (sender.failureStreak >= MAX_SEND_FAILURES) {
                         mainHandler.post {
-                            fail("连续 ${sender.failureStreak} 次发送失败，已停止：${sender.lastError}")
+                            fail(
+                                "连续 ${sender.failureStreak} 次发送失败，已停止：${sender.lastError}",
+                                sessionToken
+                            )
                         }
                         return
                     }
@@ -1225,7 +1331,7 @@ class MicCaptureService : Service() {
 
                 if (now - lastNotifyMs >= NOTIFY_INTERVAL_MS) {
                     lastNotifyMs = now
-                    updateNotification("正在推流 → ${sender.targetDescription()} · ${sender.packetsSent} 包")
+                    updateNotification("正在发送 → ${sender.targetDescription()} · ${sender.packetsSent} 包", sessionToken)
                 }
                 continue
             }
@@ -1236,11 +1342,13 @@ class MicCaptureService : Service() {
 
             when (read) {
                 AudioRecord.ERROR_INVALID_OPERATION -> {
-                    mainHandler.post { fail("AudioRecord 状态错误（ERROR_INVALID_OPERATION）：录音被系统回收") }
+                    mainHandler.post {
+                        fail("AudioRecord 状态错误（ERROR_INVALID_OPERATION）：录音被系统回收", sessionToken)
+                    }
                     return
                 }
                 AudioRecord.ERROR_BAD_VALUE -> {
-                    mainHandler.post { fail("AudioRecord 参数错误（ERROR_BAD_VALUE）") }
+                    mainHandler.post { fail("AudioRecord 参数错误（ERROR_BAD_VALUE）", sessionToken) }
                     return
                 }
                 AudioRecord.ERROR_DEAD_OBJECT -> {
@@ -1248,14 +1356,16 @@ class MicCaptureService : Service() {
                     restarts++
                     AppLog.w(TAG, "ERROR_DEAD_OBJECT，重建 AudioRecord（第 $restarts 次）")
                     if (restarts > MAX_RESTARTS) {
-                        mainHandler.post { fail("AudioRecord 连续 $restarts 次失效（麦克风可能被其他应用独占）") }
+                        mainHandler.post {
+                            fail("AudioRecord 连续 $restarts 次失效（麦克风可能被其他应用独占）", sessionToken)
+                        }
                         return
                     }
                     releaseRecorder()
                     SystemClock.sleep(RESTART_BACKOFF_MS * restarts)
                     val newRec = openRecorder(negotiatedSampleRate, framesPerPacket)
                     if (newRec == null) {
-                        mainHandler.post { fail("重建 AudioRecord 失败") }
+                        mainHandler.post { fail("重建 AudioRecord 失败", sessionToken) }
                         return
                     }
                     recorder = newRec
@@ -1501,8 +1611,8 @@ class MicCaptureService : Service() {
     }
 
     /** 非致命提示 -> 主线程 listener（服务继续运行）。 */
-    private fun postMessage(message: String) {
-        mainHandler.post { listener?.onMessage(message) }
+    private fun postMessage(message: String, token: Long = activeSessionToken) {
+        mainHandler.post { if (isCurrentSession(token)) listener?.onMessage(token, message) }
     }
 
     private fun releaseRecorder() {
@@ -1652,7 +1762,8 @@ class MicCaptureService : Service() {
             .build()
     }
 
-    private fun updateNotification(text: String) {
+    private fun updateNotification(text: String, token: Long = activeSessionToken) {
+        if (!isCurrentSession(token)) return
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
         try {
             manager.notify(NOTIFICATION_ID, buildNotification(stateWord(currentState()), text))
@@ -1672,10 +1783,30 @@ class MicCaptureService : Service() {
     // ------------------------------------------------------------------
     // 回调
     // ------------------------------------------------------------------
-    private fun notifyState(state: String, detail: String) {
+    private fun notifyState(state: String, detail: String, token: Long = activeSessionToken) {
+        if (!isCurrentSession(token)) {
+            AppLog.i(TAG, "$state · $detail（已属于过期会话，不再通知界面）")
+            return
+        }
         AppLog.i(TAG, "$state · $detail")
         mainHandler.post {
-            listener?.onState(state, detail)
+            // 服务侧也按代次兜底：已经进入别的会话（或重新开始 / 会话已结束）后，
+            // 旧回调不再交付。
+            if (!isCurrentSession(token)) return@post
+            listener?.onState(token, state, detail)
+        }
+    }
+
+    /**
+     * 会话的终端状态（已停止 / 错误 / 服务销毁）：此刻 [sessionLive] 已经为 false，
+     * 只校验代次没有改成新会话，保证「正在停止…」能收到结束，而旧停止不会盖住新会话。
+     */
+    private fun notifyTerminalState(state: String, detail: String) {
+        val token = activeSessionToken
+        AppLog.i(TAG, "$state · $detail")
+        mainHandler.post {
+            if (token != activeSessionToken) return@post
+            listener?.onState(token, state, detail)
         }
     }
 }

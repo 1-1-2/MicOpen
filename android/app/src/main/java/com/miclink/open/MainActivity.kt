@@ -101,35 +101,44 @@ class MainActivity : ComponentActivity() {
             val svc = (binder as? MicCaptureService.LocalBinder)?.getService()
             service = svc
             bound = svc != null
-            svc?.setStatusListener(statusListener)
             svc?.let {
-                vm.onServiceState(it.currentState(), it.currentDetail())
+                // 重新绑定后的服务快照是权威事实（后台期间可能已停止或重建）。
+                vm.onServiceBound(it.activeSessionToken(), it.currentState(), it.currentDetail())
                 vm.onListeningAddress(it.listeningAddress())
+                vm.pollStats(it)
+                // 音量 / 发送静音一改即推给服务，不等 500ms 轮询；onStop 清空。
+                vm.immediateVolumeSink = { value -> service?.updateVolume(value) }
+                it.setStatusListener(statusListener)
             }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
             service = null
             bound = false
+            // 服务进程被杀 / 崩溃：不保留界面里的旧成功状态。
+            vm.onServiceLost()
         }
     }
 
     private val statusListener = object : MicCaptureService.CaptureStatusListener {
-        override fun onState(state: String, detail: String) {
-            vm.onServiceState(state, detail)
-            service?.let { vm.onListeningAddress(it.listeningAddress()) }
+        override fun onState(sessionToken: Long, state: String, detail: String) {
+            vm.onServiceState(sessionToken, state, detail)
+            service?.let {
+                vm.onListeningAddress(it.listeningAddress())
+                vm.pollStats(it)
+            }
         }
 
-        override fun onLevel(rmsDb: Float, peakDb: Float) {
-            vm.onLevel(rmsDb, peakDb)
+        override fun onLevel(sessionToken: Long, rmsDb: Float, peakDb: Float) {
+            vm.onLevel(sessionToken, rmsDb, peakDb)
         }
 
-        override fun onError(message: String) {
-            vm.onError(message)
+        override fun onError(sessionToken: Long, message: String) {
+            vm.onServiceError(sessionToken, message)
         }
 
-        override fun onMessage(message: String) {
-            vm.onMessage(message)
+        override fun onMessage(sessionToken: Long, message: String) {
+            vm.onServiceMessage(sessionToken, message)
         }
     }
 
@@ -208,6 +217,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        // 重新绑定前先标记正在核对：拿到服务权威状态前不展示旧的成功现场。
+        vm.onServiceRebinding()
         bindService(
             Intent(this, MicCaptureService::class.java),
             serviceConnection,
@@ -228,6 +239,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        vm.immediateVolumeSink = null
         service?.setStatusListener(null)
         if (bound) {
             try {
@@ -303,17 +315,22 @@ class MainActivity : ComponentActivity() {
     private fun startCaptureService() {
         val config = vm.readConfig() ?: return
         val selection = vm.uiState.selection ?: return
+        // 每次「开始采集」申请新的会话代次；界面先登记，服务回调都带这个代次。
+        val sessionToken = MicCaptureService.allocateSessionToken()
+        vm.onStartRequested(sessionToken)
         // 落盘用「静音前档位」（muted 是瞬态不持久化）；START Intent 带
         // 当前生效音量（静音中启动 = 0），避免"界面静音、服务却有声"的窗口。
         val intent = MicCaptureService.buildStartIntent(
             this,
             config.copy(volume = vm.effectiveVolume()),
-            selection
+            selection,
+            sessionToken
         )
         try {
             ContextCompat.startForegroundService(this, intent)
         } catch (t: Throwable) {
             Log.e(TAG, "启动服务失败", t)
+            vm.onStartFailed(sessionToken)
             vm.onError(getString(R.string.error_start_service, t.message ?: ""))
             return
         }
@@ -327,10 +344,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun onStopClicked() {
+        // 确认后立即进入「正在停止…」；已过期的确认不再发停止 Intent。
+        if (!vm.beginStopping()) return
         try {
             startService(MicCaptureService.buildStopIntent(this))
         } catch (t: Throwable) {
             Log.w(TAG, "停止服务失败：${t.message}")
+            vm.onStopFailed()
         }
     }
 }

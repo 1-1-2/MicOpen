@@ -12,7 +12,6 @@ import com.miclink.open.ui.navigation.HomeFocus
 import com.miclink.open.ui.navigation.HomeTab
 import com.miclink.open.ui.navigation.backTargetFrom
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -37,7 +36,10 @@ data class MainUiState(
     val controlPortDropped: Int = 0,
     val volume: Int = Prefs.DEFAULT_VOLUME,
     val debugTone: Boolean = false,
-    /** 静音开关（瞬态 UI 状态，不落盘；协议层以音量 0 实现真静音）。 */
+    /**
+     * 发送静音开关（瞬态 UI 状态，不落盘；只停发送，不停采集与连接）。
+     * 静音时保留所选档位，只把实际送给协议的音量压成 0；取消静音恢复所选档位。
+     */
     val muted: Boolean = false,
     // 采集选项（音源 / 麦克风 / 系统效果）：与端口不同，录音中也可改，即时生效
     val capture: CaptureSettings = CaptureSettings(),
@@ -95,12 +97,29 @@ data class MainUiState(
     // 非致命提示（一次性事件，服务仍在运行；与 error 共用同一弹窗，error 优先）
     val message: String? = null,
     // 「停止」二次确认待决（C-05：主页按钮与通知停止共用同一确认路径）
-    val stopConfirmPending: Boolean = false
+    val stopConfirmPending: Boolean = false,
+    /** 用户已确认停止，等待服务回报结束；这期间显示「正在停止…」。 */
+    val stopping: Boolean = false,
+    /** 运行中采集设置正在重建（约 1.5 秒）：表归零、不再写「正在发送」。 */
+    val adjustingCapture: Boolean = false,
+    /** 从后台返回 / 重新绑定服务，尚未拿到服务的当前真实状态：不展示旧成功。 */
+    val revalidating: Boolean = false,
+    /** 本次会话的服务错误事实（发射态错误屏展示；与一次性 error 弹窗分开）。 */
+    val serviceError: String? = null
 ) {
     /** DIRECT 方向：true = 手机建组（GO，默认），false = 手机加入电脑组（旧对照路径）。 */
     val directPhoneGo: Boolean get() = selection?.directPhoneGo == true
-    val isRunning: Boolean get() = MicCaptureService.isRunning
-    val isStreaming: Boolean get() = MicCaptureService.isStreaming
+
+    /**
+     * 是否处于一次采集会话中（含错误屏与停止中）。
+     * 只从本状态派生，保证 Compose 能观察到变化；不再直接读服务的全局布尔。
+     */
+    val isRunning: Boolean
+        get() = Transmit.isLiveState(state) || stopping || state == MicCaptureService.STATE_ERROR
+
+    /** 媒体是否真的在发送（调整采集期间为 false，避免把重建当成发送中）。 */
+    val isStreaming: Boolean
+        get() = state == MicCaptureService.STATE_STREAMING && !adjustingCapture
 }
 
 /** 一次按需权限申请：记下当时申请了什么，回调后据此说明被拒项。 */
@@ -119,6 +138,26 @@ fun MainUiState.preparationInput(sdk: Int): PreparationInput = PreparationInput(
     denied = deniedPermissions,
     conditions = conditions,
     rememberedMode = rememberedMode
+)
+
+/** 把主界面状态折成 04 发射态的纯输入（界面只绘制 [Transmit.screen] 的结果）。 */
+fun MainUiState.transmitInput(nowElapsedMs: Long): TransmitInput = TransmitInput(
+    state = state,
+    detail = detail,
+    mode = selection?.mode,
+    debugTone = debugTone,
+    stopping = stopping,
+    adjusting = adjustingCapture,
+    revalidating = revalidating,
+    errorMessage = serviceError,
+    volume = volume,
+    sendMuted = muted,
+    rmsDb = rmsDb,
+    peakDb = peakDb,
+    sessionStartElapsedMs = sessionStartElapsedMs,
+    nowElapsedMs = nowElapsedMs,
+    listeningAddress = listeningAddress,
+    controlPortText = controlPortText
 )
 
 /**
@@ -234,46 +273,20 @@ class MainViewModel : ViewModel() {
     /** 有待推送给运行中服务的协议音量（主页点轨 / 静音开关变更后置位）。 */
     private var volumePushPending = false
 
-    /** 静音前的音量档位（取消静音时恢复；前值为 0 时恢复 [Prefs.DEFAULT_VOLUME]）。 */
-    private var volumeBeforeMute: Int = Prefs.DEFAULT_VOLUME
+    /**
+     * Activity 在服务绑定期间注入的即时控制通道：音量 / 发送静音一改就推给服务，
+     * 不等 500ms 轮询；Activity 在 onStop 清空，不长期持有服务引用。
+     */
+    var immediateVolumeSink: ((Int) -> Unit)? = null
 
-    // ------------------------------------------------------------------
-    // 「最近 10 秒」双层波形（R-14/R-15）：连接页状态卡消费
-    // ------------------------------------------------------------------
+    /** 通知栏「停止」冷启动时先于服务绑定到达：拿到真实服务状态后再弹同一个确认框。 */
+    private var stopConfirmAfterBind = false
 
-    /** 10 秒环形缓冲（50 柱 × 200ms）。 */
-    private val levelHistory = LevelHistory()
+    /** 服务回调的会话代次过滤：迟到 / 重复的旧会话回调不能写进新会话。 */
+    private val sessionFilter = SessionCallbackFilter()
 
-    /** 灌数版本号：每采样 +1，渲染层据此左移一格并重置平移相位。 */
-    private var waveformVersion = 0L
-
-    /** onLevel 回调（50ms 粒度）里的最新采集电平；采样器按 200ms 取用。 */
-    private var latestRmsDb: Double = LevelMeter.SILENCE_DB.toDouble()
-
-    /** 连接页状态卡的波形快照（每次采样即更新，5 次/秒）。 */
-    var waveform: WaveformData by mutableStateOf(WaveformData(emptyList(), 0L))
-        private set
-
-    init {
-        // 200ms 采样器：把 onLevel 回调按采样粒度灌进环形缓冲（渲染每帧重画，
-        // 数据只按 200ms 进——R-17）。数据链对调试音模式同样成立（440Hz 恒定
-        // → 平线，属正确行为）；未推流时灌数字静音（灰、高度 0）。
-        viewModelScope.launch {
-            while (isActive) {
-                delay(WAVEFORM_SAMPLE_MS)
-                val streaming = MicCaptureService.isStreaming
-                val collected = if (streaming) latestRmsDb else LevelMeter.SILENCE_DB.toDouble()
-                levelHistory.push(
-                    collectedDb = collected,
-                    // 增益取**当前**音量档位 / 静音态：拖点轨时上层柱即时变化，
-                    // 正好可视化"音量字节链路"（R-15）
-                    streamDb = LevelHistory.streamDbFor(collected, uiState.volume, uiState.muted)
-                )
-                waveformVersion++
-                waveform = WaveformData(levelHistory.snapshot(), waveformVersion)
-            }
-        }
-    }
+    /** 采集设置调整瞬态的计时代次：连续调整时只有最后一次到点会结束「正在调整」。 */
+    private var captureAdjustToken = 0
 
     /** Activity 创建时从 Prefs 灌入可编辑配置。 */
     fun loadConfig(
@@ -350,17 +363,18 @@ class MainViewModel : ViewModel() {
             return
         }
         uiState = uiState.copy(volume = level)
-        if (level > 0) {
-            volumeBeforeMute = level
-        }
         volumePushPending = true
         configStore?.saveVolume(level)
+        immediateVolumeSink?.let {
+            it(effectiveVolume())
+            volumePushPending = false
+        }
     }
 
     /**
      * 静音开关（D-18 联动）：
-     *  - 开：记住当前档位，协议音量置 0（真静音，推流不中断）；
-     *  - 关：恢复静音前档位（前值为 0 时恢复默认档 5）。
+     *  - 开：只把实际送给协议的音量压成 0（真静音，推流/采集/连接不中断）；
+     *  - 关：恢复所选档位（档位本身在静音期间保持可读可调）。
      *
      * [muted] 是瞬态 UI 状态（不落盘）：重启后回到已保存的档位。
      */
@@ -368,21 +382,20 @@ class MainViewModel : ViewModel() {
         if (value == uiState.muted) {
             return
         }
-        if (value) {
-            volumeBeforeMute = uiState.volume
-            uiState = uiState.copy(muted = true)
-        } else {
-            val restore = if (volumeBeforeMute in 1..9) volumeBeforeMute else Prefs.DEFAULT_VOLUME
-            uiState = uiState.copy(muted = false, volume = restore)
-            configStore?.saveVolume(restore)
-        }
+        uiState = uiState.copy(muted = value)
         volumePushPending = true
+        immediateVolumeSink?.let {
+            it(effectiveVolume())
+            volumePushPending = false
+        }
     }
 
     /** 当前生效的协议音量（静音时 0；START Intent 与推送共用）。 */
-    fun effectiveVolume(): Int = if (uiState.muted) 0 else uiState.volume
+    fun effectiveVolume(): Int = AudioScale.effectiveVolume(uiState.volume, uiState.muted)
 
     fun onDebugToneChanged(value: Boolean) {
+        // 采集会话中调试音不能切换（服务启动时已固定输入来源）；准备态才可改。
+        if (uiState.isRunning) return
         uiState = uiState.copy(debugTone = value)
     }
 
@@ -423,9 +436,31 @@ class MainViewModel : ViewModel() {
         if (capture == uiState.capture) {
             return
         }
+        val liveStreaming = uiState.state == MicCaptureService.STATE_STREAMING && !uiState.stopping
         uiState = uiState.copy(capture = capture)
         configStore?.saveCaptureSettings(capture)
         capturePushPending = true
+        // 运行中改采集类设置：服务会重建 AudioRecord；真实进入约 1.5 秒
+        //「正在调整采集…」，期间表归零、不再写「正在发送」（提醒文案与抽屉在后续票）。
+        if (liveStreaming) beginCaptureAdjustment()
+    }
+
+    /** 采集设置调整瞬态：约 1.5 秒后自动回到调整前的发送状态。 */
+    private fun beginCaptureAdjustment() {
+        captureAdjustToken++
+        val token = captureAdjustToken
+        uiState = uiState.copy(
+            adjustingCapture = true,
+            routedDeviceLabel = null,
+            rmsDb = LevelMeter.SILENCE_DB,
+            peakDb = LevelMeter.SILENCE_DB
+        )
+        viewModelScope.launch {
+            delay(CAPTURE_ADJUST_MS)
+            if (token == captureAdjustToken && uiState.adjustingCapture) {
+                uiState = uiState.copy(adjustingCapture = false)
+            }
+        }
     }
 
     /**
@@ -480,20 +515,150 @@ class MainViewModel : ViewModel() {
     /**
      * 服务状态回调（主线程）。
      *
-     * 会话时长诚实性：非推流态一律清零（服务记录的 [sessionStartElapsedMs]
-     * 才是唯一事实来源，这里只兜"服务已断开但绑定还没断"的窗口）。
+     * 回调带会话代次（token），由 [SessionCallbackFilter] 丢弃旧会话的迟到 /
+     * 重复回调；服务绑定快照走 [onServiceBound]，作为权威事实采纳。
      */
-    fun onServiceState(state: String, detail: String) {
+    fun onServiceState(token: Long, state: String, detail: String) {
+        if (!sessionFilter.accept(token)) return
+        applyServiceState(state, detail)
+    }
+
+    /**
+     * 重新绑定服务时的权威快照：采纳服务当前代次与状态。
+     * 后台期间服务可能已停止/重建，或仍在运行；不沿用界面里的旧成功。
+     */
+    fun onServiceBound(token: Long, state: String, detail: String) {
+        if (!sessionFilter.adoptBound(token)) return
+        applyServiceState(state, detail)
+    }
+
+    /** Activity 即将重新绑定服务：拿不到权威状态前不展示旧成功（显示「正在确认…」）。 */
+    fun onServiceRebinding() {
+        if (!uiState.isRunning) return
+        if (uiState.stopConfirmPending) {
+            // 确认框还没答就切了后台：先收起，等绑定快照确认会话是否仍然存在再弹出。
+            stopConfirmAfterBind = true
+            uiState = uiState.copy(revalidating = true, stopConfirmPending = false)
+        } else {
+            uiState = uiState.copy(revalidating = true)
+        }
+    }
+
+    /** 服务意外断开（进程被杀/崩溃）：清掉会话成功状态，回到准备并明确说明。 */
+    fun onServiceLost() {
+        val previous = uiState.state
+        val wasStopping = uiState.stopping
+        stopConfirmAfterBind = false
+        if (previous == MicCaptureService.STATE_ERROR) {
+            // 错误事实保留到用户处理（重新开始或回到准备），不因服务销毁而消失。
+            uiState = uiState.copy(revalidating = false, stopConfirmPending = false, stopping = false)
+            return
+        }
+        sessionFilter.finish()
+        captureAdjustToken++
         uiState = uiState.copy(
-            state = state,
-            detail = detail,
-            sessionStartElapsedMs =
-                if (state == MicCaptureService.STATE_STREAMING) {
-                    uiState.sessionStartElapsedMs
-                } else {
-                    0L
-                }
+            state = MicCaptureService.STATE_IDLE,
+            detail = "",
+            stopping = false,
+            revalidating = false,
+            adjustingCapture = false,
+            stopConfirmPending = false,
+            serviceError = null,
+            muted = false,
+            rmsDb = LevelMeter.SILENCE_DB,
+            peakDb = LevelMeter.SILENCE_DB,
+            sessionStartElapsedMs = 0L,
+            routedDeviceLabel = null,
+            directGroup = null,
+            directSearching = false,
+            directPeers = emptyList(),
+            directConnecting = false,
+            listeningAddress = "",
+            negotiatedSampleRate = 0,
+            reconcileStatus = ReconcileStatus.IDLE,
+            reconcileLossPermille = null,
+            packets = 0L,
+            bytes = 0L,
+            failures = 0,
+            message = when {
+                wasStopping -> "已停止采集"
+                Transmit.isLiveState(previous) -> "采集服务已结束"
+                else -> uiState.message
+            }
         )
+    }
+
+    /**
+     * 用户点击「开始采集」且已获准启动：登记新会话代次并乐观进入「启动中」。
+     * 旧代次的回调与新会话无关，不能被交付给这次开始。
+     */
+    fun onStartRequested(token: Long) {
+        sessionFilter.beginStart(token)
+        captureAdjustToken++
+        stopConfirmAfterBind = false
+        uiState = uiState.copy(
+            state = MicCaptureService.STATE_STARTING,
+            detail = "正在启动…",
+            stopping = false,
+            revalidating = false,
+            adjustingCapture = false,
+            serviceError = null,
+            error = null,
+            stopConfirmPending = false,
+            // 新会话不恢复上次的发送静音；档位是保存的偏好，继续沿用。
+            muted = false,
+            rmsDb = LevelMeter.SILENCE_DB,
+            peakDb = LevelMeter.SILENCE_DB,
+            sessionStartElapsedMs = 0L,
+            routedDeviceLabel = null,
+            directGroup = null,
+            directSearching = false,
+            directPeers = emptyList(),
+            directConnecting = false,
+            listeningAddress = "",
+            negotiatedSampleRate = 0,
+            reconcileStatus = ReconcileStatus.IDLE,
+            reconcileLossPermille = null,
+            packets = 0L,
+            bytes = 0L,
+            failures = 0
+        )
+    }
+
+    /** 前台服务启动调用抛错：撤回乐观的启动中状态，不留下假会话。 */
+    fun onStartFailed(token: Long) {
+        if (sessionFilter.currentToken != token) return
+        sessionFilter.finish()
+        uiState = uiState.copy(
+            state = MicCaptureService.STATE_IDLE,
+            detail = "",
+            stopping = false,
+            revalidating = false,
+            adjustingCapture = false,
+            rmsDb = LevelMeter.SILENCE_DB,
+            peakDb = LevelMeter.SILENCE_DB,
+            sessionStartElapsedMs = 0L
+        )
+    }
+
+    /**
+     * 服务级错误事实：由发射态错误屏就地展示（标题 / 事实 / 下一步 / 重新开始或回准备），
+     * 不再走会打断操作的一次性弹窗；旧会话的迟到错误按代次丢弃。
+     */
+    fun onServiceError(token: Long, message: String) {
+        if (!sessionFilter.accept(token)) return
+        if (uiState.stopping) return
+        if (uiState.state == MicCaptureService.STATE_ERROR || uiState.serviceError != null) {
+            uiState = uiState.copy(serviceError = message)
+        } else {
+            uiState = uiState.copy(error = message)
+        }
+    }
+
+    /** 服务非致命提示（同会话才采纳）。 */
+    fun onServiceMessage(token: Long, message: String) {
+        if (!sessionFilter.accept(token)) return
+        uiState = uiState.copy(message = message)
     }
 
     /** 服务监听地址变化（启动成功后刷新）。 */
@@ -510,16 +675,17 @@ class MainViewModel : ViewModel() {
     }
 
     /**
-     * 电平回调（主线程，约 20 次/秒）。
-     *
-     * 保留说明：定稿主页不渲染电平表（D-16 字段行不含电平），但服务->UI 的
-     * 电平回调链路**保持不动**——删它会改变服务侧既有行为（遥测埋点依赖它），
-     * 且 uiState 上的 rmsDb/peakDb 仍可供后续功能使用，不是死代码。
+     * 电平回调（主线程，约 20 次/秒），只接受当前会话在真实推流时（非调整中）的读数。
+     * 旧会话 / 非推流态的回调不写入，避免把上一轮的旧电平画到新屏幕上。
      */
-    fun onLevel(rmsDb: Float, peakDb: Float) {
+    fun onLevel(token: Long, rmsDb: Float, peakDb: Float) {
+        if (!sessionFilter.accept(token)) return
+        if (uiState.state != MicCaptureService.STATE_STREAMING ||
+            uiState.adjustingCapture || uiState.stopping
+        ) {
+            return
+        }
         uiState = uiState.copy(rmsDb = rmsDb, peakDb = peakDb)
-        // R-14：电平从此有了 UI 消费者——灌进「最近 10 秒」波形的数据链
-        latestRmsDb = rmsDb.toDouble()
     }
 
     /** 轮询统计（Activity 的 500ms 刷新循环调用）。 */
@@ -531,26 +697,15 @@ class MainViewModel : ViewModel() {
         if (pendingDirectRefresh) { pendingDirectRefresh = false; svc?.refreshDirectPeers() }
         if (svc == null) {
             // 服务断开（停止/崩溃）：清会话时长与协商采样率，不显示上一会话的残留值
-            if (uiState.sessionStartElapsedMs != 0L || uiState.negotiatedSampleRate != 0 ||
-                uiState.reconcileStatus != ReconcileStatus.IDLE || uiState.directSearching ||
-                uiState.directPeers.isNotEmpty() || uiState.directConnecting ||
-                uiState.directGroup != null
-            ) {
-                uiState = uiState.copy(
-                    sessionStartElapsedMs = 0L,
-                    negotiatedSampleRate = 0,
-                    reconcileStatus = ReconcileStatus.IDLE,
-                    reconcileLossPermille = null,
-                    directSearching = false,
-                    directPeers = emptyList(), directConnecting = false,
-                    directGroup = null
-                )
-            }
+            clearSessionTelemetry()
             return
         }
+        // 只读取属于当前会话代次的服务快照；旧代次不覆盖新会话 / 停止后的界面。
+        if (svc.activeSessionToken() != sessionFilter.currentToken) return
+        val liveRunning = Transmit.isLiveState(uiState.state)
         uiState = uiState.copy(
             // 运行中的界面选择与本次会话实际使用的选择保持一致（启动前由界面持有）。
-            selection = if (MicCaptureService.isRunning) svc.sessionSelection() ?: uiState.selection else uiState.selection,
+            selection = if (liveRunning) svc.sessionSelection() ?: uiState.selection else uiState.selection,
             directSearching = svc.directSearching(),
             directPeers = svc.directPeers(),
             directConnecting = svc.directConnecting(),
@@ -572,9 +727,207 @@ class MainViewModel : ViewModel() {
     /**
      * 「停止」二次确认待决（C-05）：主页按钮与前台服务通知的「停止」
      * 共用本标志 + AppNav 的统一 AlertDialog，不各有实现。
+     * 只有真实在进行的会话才需要确认；错误 / 停止中 / 已结束 / 正在核对时忽略。
      */
     fun requestStopConfirmation() {
-        uiState = uiState.copy(stopConfirmPending = true)
+        if (uiState.revalidating) {
+            if (uiState.state != MicCaptureService.STATE_ERROR &&
+                uiState.state != MicCaptureService.STATE_IDLE &&
+                uiState.state != MicCaptureService.STATE_STOPPED
+            ) {
+                stopConfirmAfterBind = true
+            }
+            return
+        }
+        if (Transmit.canRequestStop(uiState.state, uiState.stopping)) {
+            uiState = uiState.copy(stopConfirmPending = true)
+        } else if (uiState.state == MicCaptureService.STATE_IDLE ||
+            uiState.state == MicCaptureService.STATE_STOPPED
+        ) {
+            // 冷启动时通知栏的「停止」会先于服务绑定到达：等绑定快照确认会话真实存在。
+            // 会话不存在（过期通知）则什么都不弹，绝不停止已经结束的会话。
+            stopConfirmAfterBind = true
+        }
+    }
+
+    /**
+     * 用户在确认框里确认停止：立即进入「正在停止…」，等服务回报结束后再回准备。
+     * 返回 false 表示这次确认已过期（会话已结束），调用方不应再发停止 Intent。
+     */
+    fun beginStopping(): Boolean {
+        uiState = uiState.copy(stopConfirmPending = false)
+        stopConfirmAfterBind = false
+        if (!Transmit.canRequestStop(uiState.state, uiState.stopping)) return false
+        captureAdjustToken++
+        uiState = uiState.copy(
+            stopping = true,
+            revalidating = false,
+            adjustingCapture = false,
+            rmsDb = LevelMeter.SILENCE_DB,
+            peakDb = LevelMeter.SILENCE_DB
+        )
+        return true
+    }
+
+    /** 停止 Intent 未能发出：撤回「正在停止…」，让用户可以再点一次。 */
+    fun onStopFailed() {
+        if (!uiState.stopping) return
+        uiState = uiState.copy(stopping = false, message = "停止服务失败，请重试")
+    }
+
+    /** 错误屏的「回到准备，不重新开始」：清掉本次会话错误与残留，回到准备态。 */
+    fun returnToPreparation() {
+        sessionFilter.finish()
+        captureAdjustToken++
+        stopConfirmAfterBind = false
+        uiState = uiState.copy(
+            state = MicCaptureService.STATE_IDLE,
+            detail = "",
+            stopping = false,
+            revalidating = false,
+            adjustingCapture = false,
+            stopConfirmPending = false,
+            serviceError = null,
+            error = null,
+            muted = false,
+            rmsDb = LevelMeter.SILENCE_DB,
+            peakDb = LevelMeter.SILENCE_DB,
+            sessionStartElapsedMs = 0L,
+            routedDeviceLabel = null,
+            directGroup = null,
+            directSearching = false,
+            directPeers = emptyList(),
+            directConnecting = false,
+            listeningAddress = "",
+            negotiatedSampleRate = 0,
+            reconcileStatus = ReconcileStatus.IDLE,
+            reconcileLossPermille = null,
+            packets = 0L,
+            bytes = 0L,
+            failures = 0
+        )
+    }
+
+    /** 服务回报的状态落地（只从已通过代次校验的回调调用）。 */
+    private fun applyServiceState(state: String, detail: String) {
+        val previous = uiState.state
+        if (uiState.stopping) {
+            // 停止意图已确认：等终端状态（或并发错误）就收尾，回准备并给出「已停止采集」。
+            if (state == MicCaptureService.STATE_STOPPED ||
+                state == MicCaptureService.STATE_IDLE ||
+                state == MicCaptureService.STATE_ERROR
+            ) {
+                finishStop()
+                return
+            }
+        }
+        if ((state == MicCaptureService.STATE_STOPPED || state == MicCaptureService.STATE_IDLE) &&
+            previous == MicCaptureService.STATE_ERROR && uiState.serviceError != null
+        ) {
+            // 错误之后服务被销毁 / 重建为空闲：错误事实保留到用户处理。
+            stopConfirmAfterBind = false
+            uiState = uiState.copy(revalidating = false, stopConfirmPending = false, adjustingCapture = false)
+            return
+        }
+        val streaming = state == MicCaptureService.STATE_STREAMING
+        var next = uiState.copy(
+            state = state,
+            detail = detail,
+            revalidating = false,
+            // 已经确认停止后，迟到的非终端状态（重复的推流/已连上回调）不能把
+            //「正在停止…」打回发送中；只有终端状态会走上面的 finishStop。
+            stopping = uiState.stopping,
+            stopConfirmPending = if (Transmit.isLiveState(state)) uiState.stopConfirmPending else false,
+            adjustingCapture = if (streaming) uiState.adjustingCapture else false,
+            rmsDb = if (streaming) uiState.rmsDb else LevelMeter.SILENCE_DB,
+            peakDb = if (streaming) uiState.peakDb else LevelMeter.SILENCE_DB,
+            sessionStartElapsedMs = if (streaming) uiState.sessionStartElapsedMs else 0L,
+            routedDeviceLabel = if (streaming) uiState.routedDeviceLabel else null,
+            serviceError = when (state) {
+                MicCaptureService.STATE_ERROR ->
+                    detail.ifBlank { uiState.serviceError ?: "采集服务出错" }
+                MicCaptureService.STATE_STOPPED, MicCaptureService.STATE_IDLE -> null
+                else -> uiState.serviceError
+            }
+        )
+        if (state == MicCaptureService.STATE_STOPPED || state == MicCaptureService.STATE_IDLE) {
+            next = next.copy(muted = false)
+            if (Transmit.isLiveState(previous)) {
+                next = next.copy(message = "采集已结束")
+            }
+        }
+        if (state == MicCaptureService.STATE_ERROR) {
+            next = next.copy(
+                rmsDb = LevelMeter.SILENCE_DB,
+                peakDb = LevelMeter.SILENCE_DB,
+                sessionStartElapsedMs = 0L
+            )
+        }
+        if (stopConfirmAfterBind) {
+            stopConfirmAfterBind = false
+            if (Transmit.canRequestStop(next.state, next.stopping) && !next.revalidating) {
+                next = next.copy(stopConfirmPending = true)
+            }
+        }
+        uiState = next
+    }
+
+    /** 停止收尾：会话代次作废、回到准备、清残留，并给出「已停止采集」反馈。 */
+    private fun finishStop() {
+        sessionFilter.finish()
+        captureAdjustToken++
+        stopConfirmAfterBind = false
+        uiState = uiState.copy(
+            state = MicCaptureService.STATE_STOPPED,
+            detail = "用户停止",
+            stopping = false,
+            revalidating = false,
+            adjustingCapture = false,
+            stopConfirmPending = false,
+            serviceError = null,
+            muted = false,
+            rmsDb = LevelMeter.SILENCE_DB,
+            peakDb = LevelMeter.SILENCE_DB,
+            sessionStartElapsedMs = 0L,
+            routedDeviceLabel = null,
+            directGroup = null,
+            directSearching = false,
+            directPeers = emptyList(),
+            directConnecting = false,
+            listeningAddress = "",
+            negotiatedSampleRate = 0,
+            reconcileStatus = ReconcileStatus.IDLE,
+            reconcileLossPermille = null,
+            packets = 0L,
+            bytes = 0L,
+            failures = 0,
+            message = "已停止采集"
+        )
+    }
+
+    /** 没有可用服务时清掉会话遥测 / 电平残留（不动已由权威快照决定的状态）。 */
+    private fun clearSessionTelemetry() {
+        if (uiState.sessionStartElapsedMs == 0L && uiState.negotiatedSampleRate == 0 &&
+            uiState.reconcileStatus == ReconcileStatus.IDLE && !uiState.directSearching &&
+            uiState.directPeers.isEmpty() && !uiState.directConnecting &&
+            uiState.directGroup == null && uiState.rmsDb == LevelMeter.SILENCE_DB &&
+            uiState.peakDb == LevelMeter.SILENCE_DB && !uiState.adjustingCapture
+        ) {
+            return
+        }
+        uiState = uiState.copy(
+            sessionStartElapsedMs = 0L,
+            negotiatedSampleRate = 0,
+            reconcileStatus = ReconcileStatus.IDLE,
+            reconcileLossPermille = null,
+            directSearching = false,
+            directPeers = emptyList(),
+            directConnecting = false,
+            directGroup = null,
+            rmsDb = LevelMeter.SILENCE_DB,
+            peakDb = LevelMeter.SILENCE_DB,
+            adjustingCapture = false
+        )
     }
 
     // ------------------------------------------------------------------
@@ -637,5 +990,10 @@ class MainViewModel : ViewModel() {
     /** 消费一次性提示（错误优先展示；两者一起清掉）。 */
     fun consumeMessage() {
         uiState = uiState.copy(error = null, message = null)
+    }
+
+    private companion object {
+        /** 运行中调整采集设置的短暂中断（约 1.5 秒）。 */
+        const val CAPTURE_ADJUST_MS: Long = 1500L
     }
 }
