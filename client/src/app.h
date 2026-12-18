@@ -193,6 +193,7 @@ typedef struct {
     int      buffer_ms;       /* 环形缓冲档位 26/60/120 */
     int      gain_db10;       /* 本地增益，单位 0.1 dB（-600..+60）；% 只在 UI 反算显示 */
     uint64_t frames;          /* 收到帧数 */
+    uint64_t last_frame_ms;   /* 最近一帧媒体到达时刻（GetTickCount64）；0 = 尚未收到 */
     uint64_t bytes;           /* 收到字节 */
     int      media_port;      /* 102 里上报的 UDP 媒体端口（0 = 尚未绑定） */
     int      media_fixed;     /* 1 = --media-port 指定；0 = 系统随机分配 */
@@ -215,6 +216,7 @@ typedef struct {
      * 以前标成「延迟」是错名，UI 一律显示「抖动」。 */
     int      jitter_ms;
     uint64_t injected;        /* 已注入驱动的 PCM 字节 */
+    uint64_t last_inject_ms;  /* 最近一次成功写入驱动的时刻（GetTickCount64）；0 = 尚未写入 */
     int      device_ok;       /* 虚拟麦克风可写（复用同一句柄，不额外 CreateFile） */
     int      dev_handshake_ok;/* 驱动握手成功 */
     int      silent_frames;   /* 连续静音帧计数（VoiceMeter 转“无信号”用） */
@@ -499,6 +501,7 @@ int  ui_hit_test(int x, int y);
 void ui_on_click(int id, int x, int y);
 void ui_on_release(void);
 void ui_toggle_theme(void);
+void ui_mark_dirty(void);
 void ui_show_help(HINSTANCE hInst, HWND parent);
 int  ui_help_handle_key(WPARAM vk);
 

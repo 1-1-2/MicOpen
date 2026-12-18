@@ -4,7 +4,7 @@
     ADB_SERIAL=<序列号> python3 verify/appearance_a11y_ui.py
 
 覆盖（对应票 16 的系统字体/字号/焦点/读屏/减弱动效/主题验收）：
-  - 系统字号从原值（通常 100%）调到 130% 后，顶栏文字实际变宽（证明系统字体缩放生效）；
+  - 系统字号从原值（通常 100%）调到 130% 后，准备页顶部说明文字实际变宽（证明系统字体缩放生效）；
   - 130% 下准备态、发射态（调试音等待电脑）以及外观/采集设置抽屉：
       所有可见节点横向不越过屏幕，关键标签（无线直连/开始采集/停止采集/推流音量/发送静音等）
       保持完整单行，不出现按字拆词或截断；同时扫描无原型演示/模拟系统控件文案；
@@ -40,7 +40,7 @@ FOCUS_PAPER = (0xA8, 0x49, 0x25)
 PAPER_BG = (0xF6, 0xF1, 0xE7)
 NIGHT_BG = (0x17, 0x1D, 0x19)
 KEY_LABELS = [
-    "连接", "音源", "高级", "外观", "更多", "Wi-Fi", "无线直连", "蓝牙", "USB",
+    "MicLink", "外观", "更多", "Wi-Fi", "无线直连", "蓝牙", "USB",
     "开始采集", "停止采集", "推流音量", "发送静音", "采集设置", "本次连接", "排查",
 ]
 
@@ -488,11 +488,11 @@ def main():
         base = dump("scale-before")
         before_width = None
         for n in nodes(base):
-            if n.get("text") == "连接":
+            if n.get("text") == "准备 · 从手机开始":
                 b = bounds(n)
                 before_width = b[2] - b[0]
                 break
-        assert before_width and before_width > 20, "top tab text not found for scale baseline"
+        assert before_width and before_width > 20, "preparation label not found for scale baseline"
 
         # ---------- 1. 系统字号 130% + 关闭过渡动画 ----------
         shell("settings", "put", "system", "font_scale", "1.3")
@@ -503,13 +503,15 @@ def main():
         r = dump("prep-130")
         after_width = None
         for n in nodes(r):
-            if n.get("text") == "连接":
+            if n.get("text") == "准备 · 从手机开始":
                 b = bounds(n)
                 after_width = b[2] - b[0]
                 break
         assert after_width and after_width > before_width * 1.15, (
-            f"system font scale did not enlarge tab label: {before_width} -> {after_width}")
-        print(f"PASS system font scale applied: 连接 label width {before_width}px -> {after_width}px")
+            f"system font scale did not enlarge preparation label: {before_width} -> {after_width}")
+        print(f"PASS system font scale applied: 准备 · 从手机开始 label width {before_width}px -> {after_width}px")
+        for old_tab in ("连接", "音源", "高级"):
+            assert old_tab not in texts(r), f"old three-tab entry still visible: {old_tab!r}"
         assert_no_horizontal_overflow(r, width, "prep-130")
         assert_key_labels_intact(r, "prep-130")
 
@@ -523,21 +525,21 @@ def main():
             for _ in range(3):
                 shell("input", "swipe", "540", "800", "540", "1850", "300")
                 time.sleep(0.3)
-        # 恢复/清理状态后焦点可能停在别处；Tab 直到顶栏「连接」被聚焦（最多绕一圈）。
+        # 恢复/清理状态后焦点可能停在别处；Tab 直到顶栏「外观」入口被聚焦（最多绕一圈）。
         f = focused(dump("focus-tab"))
         for _ in range(25):
-            if f is not None and blob(f) == "连接":
+            if f is not None and "外观" in blob(f):
                 break
             key("KEYCODE_TAB")
             time.sleep(0.25)
             f = focused(dump("focus-tab"))
-        assert f is not None and blob(f) == "连接", f"Tab never focused top tab: {blob(f) if f is not None else None}"
+        assert f is not None and "外观" in blob(f), f"Tab never focused top appearance entry: {blob(f) if f is not None else None}"
         r = dump("focus-tab")
         focus_shot = screenshot("focus-tab-130.png")
         ring_pixels = count_close_pixels(focus_shot, bounds(f), FOCUS_PAPER)
-        print("  focus border pixels around top tab:", ring_pixels)
+        print("  focus border pixels around top appearance entry:", ring_pixels)
         if ring_pixels is not None:
-            assert ring_pixels >= 30, f"focus ring not visibly painted around top tab ({ring_pixels})"
+            assert ring_pixels >= 30, f"focus ring not visibly painted around top appearance entry ({ring_pixels})"
 
         # Tab 到方式块 Wi-Fi，方向键切到无线直连 → 蓝牙 → 无线直连，并核对 checked/焦点。
         for _ in range(12):

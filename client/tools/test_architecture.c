@@ -1258,6 +1258,33 @@ static void test_join_session_failure_and_cancel(void)
     check(g_js.delete_calls == deletes_before + 2,
           "stopping retry after cancellation deletes only that attempt's profile");
     if (accepted != INVALID_SOCKET) closesocket(accepted);
+
+    /* Cancel while the rollback itself fails: the terminal state must stay ERROR
+     * with the targeted rollback failure, never collapse to a plain cancellation. */
+    g_js.delete_rc = ERROR_ACCESS_DENIED;
+    g_js.query_should_fail = 1;
+    g_js.slow_query = 1;
+    g_js.query_calls = 0;
+    error[0] = 0;
+    check(mic_join_session_start(&cfg, error, sizeof(error)),
+          "start join session whose cancellation will fail to roll back");
+    started = GetTickCount();
+    while (g_js.query_calls == 0 && GetTickCount() - started < 2000) Sleep(10);
+    check(g_js.query_calls > 0, "rollback-failure join enters the IPv4 wait");
+    mic_join_session_cancel();
+    check(wait_join_phase(MIC_JOIN_SESSION_ERROR, 3000),
+          "cancelled join with rollback failure reaches ERROR, not IDLE");
+    mic_join_session_status(&st);
+    check(st.phase == MIC_JOIN_SESSION_ERROR && st.canceled == 1
+          && strstr(st.error, "定向回滚部分失败") != NULL,
+          "cancel + rollback failure preserves the targeted rollback error");
+    mic_join_session_stop();
+    mic_join_session_status(&st);
+    check(st.phase == MIC_JOIN_SESSION_IDLE && st.error[0] == 0,
+          "stop after a rollback-failed cancellation reaps the worker cleanly");
+    g_js.delete_rc = ERROR_SUCCESS;
+    g_js.query_should_fail = 0;
+    g_js.slow_query = 0;
     closesocket(listener);
     js_uninstall();
     WSACleanup();

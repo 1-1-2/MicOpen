@@ -1,9 +1,7 @@
 package com.miclink.open
 
-import com.miclink.open.ui.navigation.tabTransitionEnabled
+import com.miclink.open.ui.screen.sheetFocusWaitMs
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.junit.runners.JUnit4
@@ -12,7 +10,7 @@ import org.junit.runners.JUnit4
  * 04 Android 键盘规则的可重复单测：
  *  - 方式块方向键按 2×2 固定顺序循环切换（右/下向后，左/前向前）；
  *  - 推流音量滑杆方向键一步一档、PageUp/PageDown 两档，范围夹在 0..9；
- *  - 系统动画时长为 0（关闭动画/减弱动效）时切页不做过渡动画。
+ *  - 系统动画时长为 0（关闭动画/减弱动效）时抽屉不再空等焦点落点延迟。
  */
 @RunWith(JUnit4::class)
 class KeyboardRulesTest {
@@ -40,9 +38,9 @@ class KeyboardRulesTest {
     }
 
     @Test
-    fun tabTransitionIsDisabledWhenSystemAnimatorsAreOff() {
-        assertFalse(tabTransitionEnabled(0f))
-        assertTrue(tabTransitionEnabled(0.5f))
-        assertTrue(tabTransitionEnabled(1f))
+    fun sheetFocusWaitIsDisabledWhenSystemAnimatorsAreOff() {
+        assertEquals(0L, sheetFocusWaitMs(0f))
+        assertEquals(450L, sheetFocusWaitMs(0.5f))
+        assertEquals(450L, sheetFocusWaitMs(1f))
     }
 }

@@ -62,6 +62,10 @@ void mic_join_session_cancel(void);
 /* Cancel (if needed), stop the engine, wait for the session worker to finish
  * its rollback, and return to IDLE.  Safe to call repeatedly. */
 void mic_join_session_stop(void);
+/* Same as mic_join_session_stop, but copies the terminal worker status
+ * (phase/error/canceled) before the slot is reset.  Used by the UI to keep a
+ * targeted rollback failure visible even when the user cancelled. */
+void mic_join_session_stop_with_status(MicJoinSessionStatus *terminal);
 
 /* Copy a thread-safe snapshot of the current phase/P2P address/last error. */
 void mic_join_session_status(MicJoinSessionStatus *out);

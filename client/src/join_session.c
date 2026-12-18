@@ -364,7 +364,7 @@ void mic_join_session_cancel(void)
     InterlockedExchange(&g_cancel, 1);
 }
 
-void mic_join_session_stop(void)
+void mic_join_session_stop_with_status(MicJoinSessionStatus *terminal)
 {
     HANDLE h = NULL;
     ensure_init();
@@ -382,6 +382,15 @@ void mic_join_session_stop(void)
         LeaveCriticalSection(&g_cs);
     }
     EnterCriticalSection(&g_cs);
+    if (terminal) {
+        memset(terminal, 0, sizeof(*terminal));
+        terminal->phase = g_phase;
+        terminal->engine_started = g_engine_started;
+        terminal->canceled = g_canceled;
+        snprintf(terminal->local_ipv4, sizeof(terminal->local_ipv4), "%s", g_local_ipv4);
+        snprintf(terminal->host, sizeof(terminal->host), "%s", g_host);
+        snprintf(terminal->error, sizeof(terminal->error), "%s", g_error);
+    }
     g_phase = MIC_JOIN_SESSION_IDLE;
     g_engine_started = 0;
     g_canceled = 0;
@@ -390,6 +399,11 @@ void mic_join_session_stop(void)
     g_host[0] = 0;
     SecureZeroMemory(g_cfg.passphrase, sizeof(g_cfg.passphrase));
     LeaveCriticalSection(&g_cs);
+}
+
+void mic_join_session_stop(void)
+{
+    mic_join_session_stop_with_status(NULL);
 }
 
 void mic_join_session_status(MicJoinSessionStatus *out)

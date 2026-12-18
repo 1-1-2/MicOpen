@@ -507,7 +507,7 @@ class MicCaptureService : Service() {
     fun negotiatedCodec(): Int = session?.codec ?: Codec.OPUS
 
     /** 已发送包数（UI 轮询显示）。 */
-    fun activeTransport(): String? = if (isRunning && connectionMode == ConnectionMode.DIRECT) "Wi-Fi Direct" else streamConnection?.let {
+    fun activeTransport(): String? = if (isRunning && connectionMode == ConnectionMode.DIRECT) "无线直连" else streamConnection?.let {
         if (bluetoothTransport?.owns(it) == true) "蓝牙" else "USB / TCP 音频流"
     }
 

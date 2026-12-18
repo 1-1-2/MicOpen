@@ -112,6 +112,8 @@ APP_SRC=(
     src/ui_draw.c
     src/ui_switch.c
     src/ui_layout.c
+    src/ui_app_state.c
+    src/ui_app_diag.c
     src/ui_a11y.c
     src/ui_voicemeter.c
     src/ui_help.c

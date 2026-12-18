@@ -331,23 +331,47 @@ static int has_txt(const char *haystack, const char *needle)
     return haystack && needle && strstr(haystack, needle) != NULL;
 }
 
+/* 回滚部分失败的原文里带着本次尝试的定向错误码；主界面照实呈现这一句，
+ * 不把它降成普通错误或普通取消。 */
+static void rollback_fact_text(const char *raw, wchar_t *out, int cap)
+{
+    const char *p = raw ? strstr(raw, "定向回滚部分失败") : NULL;
+    if (p) {
+        wchar_t tmp[192];
+        wchar_t *cut;
+        if (MultiByteToWideChar(CP_UTF8, 0, p, -1, tmp, 192) > 0) {
+            tmp[191] = 0;
+            cut = wcspbrk(tmp, L"；;\r\n");
+            if (cut) *cut = 0;
+            if (tmp[0]) {
+                set_text(out, cap, tmp);
+                return;
+            }
+        }
+    }
+    set_text(out, cap, L"加入失败，部分配置没恢复。");
+}
+
 void ui_direct_error_view(const char *raw_error_utf8, UiErrorCopy *out)
 {
     const char *raw = raw_error_utf8 ? raw_error_utf8 : "";
     if (!out) return;
     memset(out, 0, sizeof(*out));
 
+    /* 回滚失败优先：它比最初的加入失败更需要用户知道发生了什么。 */
+    if (has_txt(raw, "定向回滚部分失败") || has_txt(raw, "回滚失败") ||
+        has_txt(raw, "撤销") ||
+        (has_txt(raw, "删除") && has_txt(raw, "失败"))) {
+        rollback_fact_text(raw, out->fact, 192);
+        set_text(out->cause, 192,
+                 L"本次尝试的 profile、防火墙规则或网卡 metric 可能仍有残留；系统没有全部撤销。");
+        set_text(out->next, 224,
+                 L"先看「排查」的原始信息，再核对本次直连的 profile、防火墙规则和网卡 metric；确认前不要重复加入。");
+        return;
+    }
     if (has_txt(raw, "取消")) {
         set_text(out->fact, 192, L"已经取消了本次加入。");
         set_text(out->next, 224, L"要再次加入，点「加入手机无线直连组」。");
-        return;
-    }
-    /* 回滚失败优先：它比最初的加入失败更需要用户知道发生了什么。 */
-    if (has_txt(raw, "回滚失败") || has_txt(raw, "撤销") ||
-        (has_txt(raw, "删除") && has_txt(raw, "失败"))) {
-        set_text(out->fact, 192, L"加入失败，部分配置没恢复。");
-        set_text(out->cause, 192, L"系统拒绝撤销本次尝试的 profile 或规则。");
-        set_text(out->next, 224, L"先看「排查」的原始信息，再核对本次直连配置。");
         return;
     }
     if (has_txt(raw, "WLAN 服务") || has_txt(raw, "WLAN 不可用") ||
@@ -401,6 +425,50 @@ void ui_direct_error_view(const char *raw_error_utf8, UiErrorCopy *out)
     set_text(out->next, 224, L"核对组名、口令和网卡后点「重新加入」；详情看「排查」。");
 }
 
+/* 当前媒体是否仍在到达：必须有真实帧时间戳且落在新鲜窗口内。历史 frames
+ * 只说明“曾经收到过”，不能拿来声称此刻仍在接收。 */
+static int ui_media_live(const UiStateInput *in)
+{
+    if (!in || !in->running || in->engine_state != ST_STREAMING || in->frames == 0)
+        return 0;
+    if (!in->now_ms || !in->last_frame_ms || in->now_ms < in->last_frame_ms) return 0;
+    return (in->now_ms - in->last_frame_ms) <= UI_MEDIA_STALE_MS;
+}
+
+/* 当前是否仍在真实写入驱动：媒体新鲜、设备可写、驱动就绪，且最近有成功写入。
+ * 只用累计 injected 会在断流/写入停止后继续声称“正在写入”。 */
+static int ui_inject_live(const UiStateInput *in)
+{
+    if (!ui_media_live(in)) return 0;
+    if (!in->device_ready || in->injected == 0) return 0;
+    if (!ui_driver_can_connect(in->driver_state)) return 0;
+    if (!in->now_ms || !in->last_inject_ms || in->now_ms < in->last_inject_ms) return 0;
+    return (in->now_ms - in->last_inject_ms) <= UI_MEDIA_STALE_MS;
+}
+
+/* 连接中/已连接/接收/静音/驱动未就绪这些运行态在直连与其它方式下共用；
+ * 只有“握手是否已经算连上”这一处按方式参数化。 */
+static UiMainState main_state_running(const UiStateInput *in, int handshake_connected)
+{
+    if (in->running && in->engine_state == ST_ERROR) return UI_MAIN_ERROR;
+    if (!in->running && in->has_error) return UI_MAIN_ERROR;
+    /* 驱动是输出的前提。会话进行中驱动掉线时，不能继续用「正在接收」把
+     * 接力句写成「声音正在写入虚拟麦克风」；主表读数由 ui_channel_view
+     * 按真实到达的媒体单独保留。 */
+    if (in->driver_state != DRV_READY) return UI_MAIN_DRIVER_NOT_READY;
+    if (in->running) {
+        if (in->engine_state == ST_STREAMING) {
+            if (in->mute) return UI_MAIN_LOCAL_MUTED;
+            if (!ui_media_live(in)) return UI_MAIN_CONNECTED_NO_MEDIA;
+            return UI_MAIN_RECEIVING;
+        }
+        if (handshake_connected && in->engine_state == ST_HANDSHAKE)
+            return UI_MAIN_CONNECTED_NO_MEDIA;
+        return UI_MAIN_CONNECTING;
+    }
+    return UI_MAIN_IDLE;
+}
+
 UiMainState ui_main_state(const UiStateInput *in)
 {
     if (!in) return UI_MAIN_IDLE;
@@ -410,37 +478,9 @@ UiMainState ui_main_state(const UiStateInput *in)
          * 还没启动（ST_IDLE）也必须保持 CONNECTING，不能当成空闲。 */
         if (in->direct_phase == MIC_JOIN_SESSION_JOINING) return UI_MAIN_CONNECTING;
         if (in->direct_phase == MIC_JOIN_SESSION_ERROR) return UI_MAIN_ERROR;
-        if (in->running && in->engine_state == ST_ERROR) return UI_MAIN_ERROR;
-        if (!in->running && in->has_error) return UI_MAIN_ERROR;
-        /* 驱动是输出的前提。会话进行中驱动掉线时，不能继续用「正在接收」把
-         * 接力句写成「声音正在写入虚拟麦克风」；主表读数由 ui_channel_view
-         * 按真实到达的媒体单独保留。 */
-        if (in->driver_state != DRV_READY) return UI_MAIN_DRIVER_NOT_READY;
-        if (in->running) {
-            if (in->engine_state == ST_STREAMING) {
-                if (in->mute) return UI_MAIN_LOCAL_MUTED;
-                if (in->frames == 0) return UI_MAIN_CONNECTED_NO_MEDIA;
-                return UI_MAIN_RECEIVING;
-            }
-            if (in->engine_state == ST_HANDSHAKE) return UI_MAIN_CONNECTED_NO_MEDIA;
-            return UI_MAIN_CONNECTING;
-        }
-        return UI_MAIN_IDLE;
+        return main_state_running(in, 1);
     }
-    /* 同上：运行中的会话也要服从真实的驱动状态；ST_ERROR 仍优先显示为错误。 */
-    if (in->running && in->engine_state == ST_ERROR) return UI_MAIN_ERROR;
-    if (!in->running && in->has_error) return UI_MAIN_ERROR;
-    if (in->driver_state != DRV_READY) return UI_MAIN_DRIVER_NOT_READY;
-    if (in->running) {
-        if (in->engine_state == ST_STREAMING) {
-            /* 本地静音是输出侧事实，不依赖是否已经收到媒体帧。 */
-            if (in->mute) return UI_MAIN_LOCAL_MUTED;
-            if (in->frames == 0) return UI_MAIN_CONNECTED_NO_MEDIA;
-            return UI_MAIN_RECEIVING;
-        }
-        return UI_MAIN_CONNECTING;
-    }
-    return UI_MAIN_IDLE;
+    return main_state_running(in, 0);
 }
 
 /* ---------------------------------------------------------- 蓝牙 / USB */
@@ -607,95 +647,94 @@ void ui_usb_view(const UiUsbForm *form, UiUsbView *out)
     set_text(out->selected_serial, UI_USB_SERIAL_MAX, form->selected);
 }
 
-const wchar_t *ui_driver_badge(int driver_state)
-{
-    switch (driver_state) {
-    case DRV_READY: return L"驱动已就绪";
-    case DRV_NOT_INSTALLED: return L"驱动未安装";
-    case DRV_NEED_REBOOT: return L"驱动需重启";
-    case DRV_INSTALLING: return L"安装中";
-    case DRV_WAIT_UAC: return L"等待 UAC";
-    case DRV_WRITING: return L"正在写入";
-    case DRV_ERROR: return L"驱动错误";
-    default: return L"状态未知";
+/* 驱动每个状态的全部文案与可用性只在这张表里定义一次；各显示函数不再
+ * 各自 switch，避免同一状态的徽标、原因、动作与门控互相漂移。 */
+typedef struct {
+    const wchar_t *badge;
+    const wchar_t *guard;
+    const wchar_t *description;
+    const wchar_t *action_label;
+    const wchar_t *alt_label;
+    int action_enabled;
+    int can_connect;
+    int can_uninstall;
+} DriverCopy;
+
+static const DriverCopy g_driver_copy[] = {
+    [DRV_UNKNOWN] = {
+        L"状态未知",
+        L"无法确认驱动状态；先在右侧重新检查，再连接。",
+        L"无法确认虚拟麦克风驱动是否可用；先重新检查。",
+        L"重新检查", L"", 1, 0, 0
+    },
+    [DRV_NOT_INSTALLED] = {
+        L"驱动未安装",
+        L"先安装 WO Mic 虚拟麦克风驱动，再连接手机。",
+        L"未检测到驱动。先装驱动，才能把手机声音送进 Windows。",
+        L"安装驱动", L"", 1, 0, 0
+    },
+    [DRV_READY] = {
+        L"驱动已就绪",
+        L"",
+        L"已就绪。在会议或录音软件里把麦克风选成「WO Mic」。",
+        L"打开声音设置", L"重新检查", 1, 1, 1
+    },
+    [DRV_NEED_REBOOT] = {
+        L"驱动需重启",
+        L"重启电脑并重新检查驱动后，才能连接。",
+        L"驱动已经装好，重启电脑后再点「重新检查」；不需要再安装一遍。",
+        L"重新检查", L"", 1, 0, 1
+    },
+    [DRV_INSTALLING] = {
+        L"安装中",
+        L"驱动正在安装，装好后才能连接。",
+        L"正在启动驱动安装程序；马上会请 Windows 确认权限。",
+        L"正在启动安装程序…", L"", 0, 0, 0
+    },
+    [DRV_WAIT_UAC] = {
+        L"等待 UAC",
+        L"先在 Windows 的权限提示（UAC）里允许安装，再连接。",
+        L"正在等待 Windows 的权限提示；请在提示里点「是」。没看到提示时，看看任务栏有没有闪动的盾牌。",
+        L"等待 Windows 权限提示…", L"", 0, 0, 0
+    },
+    [DRV_WRITING] = {
+        L"正在写入",
+        L"驱动正在写入，装好并重新检查后才能连接。",
+        L"正在写入虚拟麦克风驱动，装好后会自动更新状态。",
+        L"正在写入驱动…", L"", 0, 0, 0
+    },
+    [DRV_ERROR] = {
+        L"驱动错误",
+        L"驱动没有正常工作；先修好输出，再连接。",
+        L"驱动没有正常工作，无法确定具体原因。先重新安装一次；仍然失败，就到「排查」里看细节并复制诊断。",
+        L"重新安装驱动", L"查看排查", 1, 0, 1
     }
+};
+
+/* 越界/未知枚举值保持旧回退语义：不冒充可用，也不启用动作。 */
+static const DriverCopy g_driver_other = {
+    L"状态未知",
+    L"先安装 WO Mic 虚拟麦克风驱动，再连接手机。",
+    L"未检测到驱动。先装驱动，才能把手机声音送进 Windows。",
+    L"安装驱动", L"", 0, 0, 0
+};
+
+static const DriverCopy *driver_copy(int driver_state)
+{
+    if (driver_state < 0
+        || driver_state >= (int)(sizeof(g_driver_copy) / sizeof(g_driver_copy[0])))
+        return &g_driver_other;
+    return &g_driver_copy[driver_state];
 }
 
-const wchar_t *ui_driver_guard(int driver_state)
-{
-    switch (driver_state) {
-    case DRV_READY: return L"";
-    case DRV_NEED_REBOOT: return L"重启电脑并重新检查驱动后，才能连接。";
-    case DRV_INSTALLING: return L"驱动正在安装，装好后才能连接。";
-    case DRV_WAIT_UAC: return L"先在 Windows 的权限提示（UAC）里允许安装，再连接。";
-    case DRV_WRITING: return L"驱动正在写入，装好并重新检查后才能连接。";
-    case DRV_ERROR: return L"驱动没有正常工作；先修好输出，再连接。";
-    case DRV_UNKNOWN: return L"无法确认驱动状态；先在右侧重新检查，再连接。";
-    default: return L"先安装 WO Mic 虚拟麦克风驱动，再连接手机。";
-    }
-}
-
-const wchar_t *ui_driver_description(int driver_state)
-{
-    switch (driver_state) {
-    case DRV_READY: return L"已就绪。在会议或录音软件里把麦克风选成「WO Mic」。";
-    case DRV_NEED_REBOOT: return L"驱动已经装好，重启电脑后再点「重新检查」；不需要再安装一遍。";
-    case DRV_INSTALLING: return L"正在启动驱动安装程序；马上会请 Windows 确认权限。";
-    case DRV_WAIT_UAC: return L"正在等待 Windows 的权限提示；请在提示里点「是」。没看到提示时，看看任务栏有没有闪动的盾牌。";
-    case DRV_WRITING: return L"正在写入虚拟麦克风驱动，装好后会自动更新状态。";
-    case DRV_ERROR: return L"驱动没有正常工作，无法确定具体原因。先重新安装一次；仍然失败，就到「排查」里看细节并复制诊断。";
-    case DRV_UNKNOWN: return L"无法确认虚拟麦克风驱动是否可用；先重新检查。";
-    default: return L"未检测到驱动。先装驱动，才能把手机声音送进 Windows。";
-    }
-}
-
-const wchar_t *ui_driver_action_label(int driver_state)
-{
-    switch (driver_state) {
-    case DRV_READY: return L"打开声音设置";
-    case DRV_NEED_REBOOT: return L"重新检查";
-    case DRV_INSTALLING: return L"正在启动安装程序…";
-    case DRV_WAIT_UAC: return L"等待 Windows 权限提示…";
-    case DRV_WRITING: return L"正在写入驱动…";
-    case DRV_ERROR: return L"重新安装驱动";
-    case DRV_UNKNOWN: return L"重新检查";
-    default: return L"安装驱动";
-    }
-}
-
-const wchar_t *ui_driver_alt_label(int driver_state)
-{
-    switch (driver_state) {
-    case DRV_ERROR: return L"查看排查";
-    case DRV_READY: return L"重新检查";
-    default: return L"";
-    }
-}
-
-int ui_driver_action_enabled(int driver_state)
-{
-    switch (driver_state) {
-    case DRV_READY:
-    case DRV_NOT_INSTALLED:
-    case DRV_NEED_REBOOT:
-    case DRV_ERROR:
-    case DRV_UNKNOWN:
-        return 1;
-    default:
-        return 0;
-    }
-}
-
-int ui_driver_can_connect(int driver_state)
-{
-    return driver_state == DRV_READY ? 1 : 0;
-}
-
-int ui_driver_can_uninstall(int driver_state)
-{
-    return (driver_state == DRV_READY || driver_state == DRV_NEED_REBOOT
-            || driver_state == DRV_ERROR) ? 1 : 0;
-}
+const wchar_t *ui_driver_badge(int driver_state) { return driver_copy(driver_state)->badge; }
+const wchar_t *ui_driver_guard(int driver_state) { return driver_copy(driver_state)->guard; }
+const wchar_t *ui_driver_description(int driver_state) { return driver_copy(driver_state)->description; }
+const wchar_t *ui_driver_action_label(int driver_state) { return driver_copy(driver_state)->action_label; }
+const wchar_t *ui_driver_alt_label(int driver_state) { return driver_copy(driver_state)->alt_label; }
+int ui_driver_action_enabled(int driver_state) { return driver_copy(driver_state)->action_enabled; }
+int ui_driver_can_connect(int driver_state) { return driver_copy(driver_state)->can_connect; }
+int ui_driver_can_uninstall(int driver_state) { return driver_copy(driver_state)->can_uninstall; }
 
 const wchar_t *ui_method_label(int transport)
 {
@@ -758,6 +797,100 @@ static int relay_specific_error(const UiStateInput *in, UiRelayView *out)
     }
 }
 
+static void relay_put(UiRelayView *out, const wchar_t *tag, const wchar_t *title,
+                      const wchar_t *turn, const wchar_t *next, int neutral)
+{
+    wcscpy(out->tag, tag);
+    wcscpy(out->title, title);
+    wcscpy(out->turn, turn);
+    wcscpy(out->next, next);
+    out->neutral = neutral;
+}
+
+/* 驱动未就绪的接力文案：直连与其它方式只在“装好后做什么”的末尾不同。 */
+static void relay_driver_not_ready(const UiStateInput *in, UiRelayView *out, int direct)
+{
+    if (in->driver_state == DRV_NEED_REBOOT) {
+        relay_put(out, L"需要重启", L"驱动装好了，还差一次重启。", L"电脑",
+                  L"重启电脑后回到这里，点「重新检查」。现在不需要再装一遍驱动。", 1);
+    } else if (in->driver_state == DRV_INSTALLING) {
+        relay_put(out, L"驱动安装中", L"正在安装虚拟麦克风驱动。", L"电脑",
+                  direct ? L"安装程序马上会请 Windows 确认权限。装好前不用加入手机组。"
+                         : L"安装程序马上会请 Windows 确认权限。装好前不用连接手机。", 1);
+    } else if (in->driver_state == DRV_WAIT_UAC) {
+        relay_put(out, L"等待 UAC", L"正在等你允许安装驱动。", L"你",
+                  L"在 Windows 弹出的权限提示里点「是」。没看到提示时，看看任务栏有没有闪动的盾牌。", 0);
+    } else if (in->driver_state == DRV_WRITING) {
+        relay_put(out, L"驱动写入中", L"正在写入虚拟麦克风驱动。", L"电脑",
+                  L"不用操作。装好后，这里会变成「手机先开始，电脑再连接」。", 1);
+    } else if (in->driver_state == DRV_ERROR) {
+        relay_put(out, L"驱动错误", L"虚拟麦克风驱动没有正常工作。", L"电脑",
+                  L"无法确定具体原因。在右侧重新安装一次；仍然失败，就到「排查」里复制日志。", 1);
+    } else if (in->driver_state == DRV_UNKNOWN) {
+        relay_put(out, L"输出未就绪 · 状态未知", L"还无法确认驱动状态。", L"电脑",
+                  L"先在右侧「输出与监听」点「重新检查」；仍然无法确认，就到「排查」里看细节。", 1);
+    } else {
+        relay_put(out, L"输出未就绪", L"还差驱动，声音才有地方去。", L"电脑",
+                  direct ? L"先在右侧「输出与监听」里安装 WO Mic 驱动。装好后，再加入手机组。"
+                         : L"先在右侧「输出与监听」里安装 WO Mic 驱动。装好后，再连接手机。", 1);
+    }
+}
+
+/* 已连接/已加入但没有当前媒体：区分“从未收到”和“曾有历史帧、现在断流”。 */
+static void relay_no_current_media(const UiStateInput *in, UiRelayView *out, int direct)
+{
+    if (in->frames > 0) {
+        relay_put(out,
+                  direct ? L"已加入 · 没有声音" : L"已连接 · 没有声音",
+                  direct ? L"已加入，但现在没有收到声音。" : L"电脑连着手机，但现在没有收到声音。",
+                  L"手机",
+                  direct ? L"手机可能停止了发送或暂时断流；看「来自手机」有没有读数，必要时重新加入。"
+                         : L"手机可能停止了发送或暂时断流；看「来自手机」有没有读数，必要时重新连接。",
+                  0);
+        return;
+    }
+    if (direct) {
+        relay_put(out, L"已加入 · 等待音频", L"已加入，等待音频。", L"手机",
+                  L"确认手机已点「开始采集」并在无线直连发射，再看「来自手机」有没有读数。", 0);
+    } else {
+        relay_put(out, L"已连接 · 尚无媒体", L"电脑连上手机了，还没收到声音。", L"手机",
+                  L"确认已经点了「开始采集」，再对着手机说话。等几秒，看「来自手机」有没有读数。", 0);
+    }
+}
+
+/* 本地静音与正在接收：直连/非直连共用，只在标签和“接收 vs 写入”结论上参数化。 */
+static void relay_media_state(const UiStateInput *in, UiRelayView *out, int direct,
+                              int media_live, int writing)
+{
+    if (in->mute) {
+        if (media_live) {
+            relay_put(out, L"正在接收 · 输出已静音", L"手机还在发送，电脑的输出被静音了。", L"电脑",
+                      L"取消「本地静音」后，会议软件才会重新收到声音。手机那边不用动。", 1);
+        } else if (in->frames == 0) {
+            relay_put(out, direct ? L"已加入 · 输出已静音" : L"已连接 · 输出已静音",
+                      L"电脑的输出已静音，手机还没送来声音。", L"电脑",
+                      L"取消「本地静音」后，手机开始发送时声音才会写入虚拟麦克风。", 1);
+        } else {
+            relay_put(out, direct ? L"已加入 · 输出已静音" : L"已连接 · 输出已静音",
+                      L"电脑的输出已静音，现在没有收到手机的声音。", L"电脑",
+                      L"取消「本地静音」后，等手机重新送来声音，才会写入虚拟麦克风。", 1);
+        }
+        return;
+    }
+    if (media_live) {
+        if (writing) {
+            relay_put(out, L"正在接收",
+                      direct ? L"正在接收声音。" : L"声音正在写入虚拟麦克风。", L"电脑",
+                      L"去会议或录音软件里，把麦克风选成「WO Mic」。听到你的声音，就算成了。", 1);
+        } else {
+            relay_put(out, L"正在接收", L"正在接收声音，但还没有写入虚拟麦克风。", L"电脑",
+                      L"先检查右侧「输出与监听」和驱动状态；手机的声音已经到达电脑。", 1);
+        }
+        return;
+    }
+    relay_no_current_media(in, out, direct);
+}
+
 void ui_relay_view(const UiStateInput *in, UiRelayView *out)
 {
     UiMainState st;
@@ -812,79 +945,19 @@ void ui_relay_view(const UiStateInput *in, UiRelayView *out)
             return;
         }
         if (st == UI_MAIN_CONNECTED_NO_MEDIA) {
-            wcscpy(out->tag, L"已加入 · 等待音频");
-            wcscpy(out->title, L"已加入，等待音频。");
-            wcscpy(out->turn, L"手机");
-            wcscpy(out->next, L"确认手机已点「开始采集」并在无线直连发射，再看「来自手机」有没有读数。");
-            out->neutral = 0;
+            relay_no_current_media(in, out, 1);
             return;
         }
-        if (st == UI_MAIN_LOCAL_MUTED) {
-            if (in->frames == 0) {
-                wcscpy(out->tag, L"已加入 · 输出已静音");
-                wcscpy(out->title, L"电脑的输出已静音，手机还没送来声音。");
-                wcscpy(out->turn, L"电脑");
-                wcscpy(out->next, L"取消「本地静音」后，手机开始发送时声音才会写入虚拟麦克风。");
-            } else {
-                wcscpy(out->tag, L"正在接收 · 输出已静音");
-                wcscpy(out->title, L"手机还在发送，电脑的输出被静音了。");
-                wcscpy(out->turn, L"电脑");
-                wcscpy(out->next, L"取消「本地静音」后，会议软件才会重新收到声音。手机那边不用动。");
-            }
-            return;
-        }
-        if (st == UI_MAIN_RECEIVING) {
-            wcscpy(out->tag, L"正在接收");
-            wcscpy(out->title, L"正在接收声音。");
-            wcscpy(out->turn, L"电脑");
-            wcscpy(out->next, L"去会议或录音软件里，把麦克风选成「WO Mic」。听到你的声音，就算成了。");
+        if (st == UI_MAIN_LOCAL_MUTED || st == UI_MAIN_RECEIVING) {
+            relay_media_state(in, out, 1, ui_media_live(in), ui_inject_live(in));
             return;
         }
         if (st == UI_MAIN_DRIVER_NOT_READY) {
-            if (in->driver_state == DRV_NEED_REBOOT) {
-                wcscpy(out->tag, L"需要重启");
-                wcscpy(out->title, L"驱动装好了，还差一次重启。");
-                wcscpy(out->turn, L"电脑");
-                wcscpy(out->next, L"重启电脑后回到这里，点「重新检查」。现在不需要再装一遍驱动。");
-            } else if (in->driver_state == DRV_INSTALLING) {
-                wcscpy(out->tag, L"驱动安装中");
-                wcscpy(out->title, L"正在安装虚拟麦克风驱动。");
-                wcscpy(out->turn, L"电脑");
-                wcscpy(out->next, L"安装程序马上会请 Windows 确认权限。装好前不用加入手机组。");
-            } else if (in->driver_state == DRV_WAIT_UAC) {
-                wcscpy(out->tag, L"等待 UAC");
-                wcscpy(out->title, L"正在等你允许安装驱动。");
-                wcscpy(out->turn, L"你");
-                out->neutral = 0;
-                wcscpy(out->next, L"在 Windows 弹出的权限提示里点「是」。没看到提示时，看看任务栏有没有闪动的盾牌。");
-            } else if (in->driver_state == DRV_WRITING) {
-                wcscpy(out->tag, L"驱动写入中");
-                wcscpy(out->title, L"正在写入虚拟麦克风驱动。");
-                wcscpy(out->turn, L"电脑");
-                wcscpy(out->next, L"不用操作。装好后，这里会变成「手机先开始，电脑再连接」。");
-            } else if (in->driver_state == DRV_ERROR) {
-                wcscpy(out->tag, L"驱动错误");
-                wcscpy(out->title, L"虚拟麦克风驱动没有正常工作。");
-                wcscpy(out->turn, L"电脑");
-                wcscpy(out->next, L"无法确定具体原因。在右侧重新安装一次；仍然失败，就到「排查」里复制日志。");
-            } else if (in->driver_state == DRV_UNKNOWN) {
-                wcscpy(out->tag, L"输出未就绪 · 状态未知");
-                wcscpy(out->title, L"还无法确认驱动状态。");
-                wcscpy(out->turn, L"电脑");
-                wcscpy(out->next, L"先在右侧「输出与监听」点「重新检查」；仍然无法确认，就到「排查」里看细节。");
-            } else {
-                wcscpy(out->tag, L"输出未就绪");
-                wcscpy(out->title, L"还差驱动，声音才有地方去。");
-                wcscpy(out->turn, L"电脑");
-                wcscpy(out->next, L"先在右侧「输出与监听」里安装 WO Mic 驱动。装好后，再加入手机组。");
-            }
+            relay_driver_not_ready(in, out, 1);
             return;
         }
-        out->neutral = 0;
-        wcscpy(out->tag, L"等手机先开始");
-        wcscpy(out->title, L"手机先开始，电脑再连接。");
-        wcscpy(out->turn, L"手机");
-        wcscpy(out->next, L"点「开始采集」并选无线直连，建立网络；再把组名和口令填到左侧，加入手机组。");
+        relay_put(out, L"等手机先开始", L"手机先开始，电脑再连接。", L"手机",
+                  L"点「开始采集」并选无线直连，建立网络；再把组名和口令填到左侧，加入手机组。", 0);
         return;
     }
 
@@ -918,72 +991,15 @@ void ui_relay_view(const UiStateInput *in, UiRelayView *out)
         return;
     }
     if (st == UI_MAIN_CONNECTED_NO_MEDIA) {
-        wcscpy(out->tag, L"已连接 · 尚无媒体");
-        wcscpy(out->title, L"电脑连上手机了，还没收到声音。");
-        wcscpy(out->turn, L"手机");
-        wcscpy(out->next, L"确认已经点了「开始采集」，再对着手机说话。等几秒，看「来自手机」有没有读数。");
-        out->neutral = 0;
+        relay_no_current_media(in, out, 0);
         return;
     }
-    if (st == UI_MAIN_LOCAL_MUTED) {
-        if (in->frames == 0) {
-            wcscpy(out->tag, L"已连接 · 输出已静音");
-            wcscpy(out->title, L"电脑的输出已静音，手机还没送来声音。");
-            wcscpy(out->turn, L"电脑");
-            wcscpy(out->next, L"取消「本地静音」后，手机开始发送时声音才会写入虚拟麦克风。");
-        } else {
-            wcscpy(out->tag, L"正在接收 · 输出已静音");
-            wcscpy(out->title, L"手机还在发送，电脑的输出被静音了。");
-            wcscpy(out->turn, L"电脑");
-            wcscpy(out->next, L"取消「本地静音」后，会议软件才会重新收到声音。手机那边不用动。");
-        }
-        return;
-    }
-    if (st == UI_MAIN_RECEIVING) {
-        wcscpy(out->tag, L"正在接收");
-        wcscpy(out->title, L"声音正在写入虚拟麦克风。");
-        wcscpy(out->turn, L"电脑");
-        wcscpy(out->next, L"去会议或录音软件里，把麦克风选成「WO Mic」。听到你的声音，就算成了。");
+    if (st == UI_MAIN_LOCAL_MUTED || st == UI_MAIN_RECEIVING) {
+        relay_media_state(in, out, 0, ui_media_live(in), ui_inject_live(in));
         return;
     }
     if (st == UI_MAIN_DRIVER_NOT_READY) {
-        if (in->driver_state == DRV_NEED_REBOOT) {
-            wcscpy(out->tag, L"需要重启");
-            wcscpy(out->title, L"驱动装好了，还差一次重启。");
-            wcscpy(out->turn, L"电脑");
-            wcscpy(out->next, L"重启电脑后回到这里，点「重新检查」。现在不需要再装一遍驱动。");
-        } else if (in->driver_state == DRV_INSTALLING) {
-            wcscpy(out->tag, L"驱动安装中");
-            wcscpy(out->title, L"正在安装虚拟麦克风驱动。");
-            wcscpy(out->turn, L"电脑");
-            wcscpy(out->next, L"安装程序马上会请 Windows 确认权限。装好前不用连接手机。");
-        } else if (in->driver_state == DRV_WAIT_UAC) {
-            wcscpy(out->tag, L"等待 UAC");
-            wcscpy(out->title, L"正在等你允许安装驱动。");
-            wcscpy(out->turn, L"你");
-            out->neutral = 0;
-            wcscpy(out->next, L"在 Windows 弹出的权限提示里点「是」。没看到提示时，看看任务栏有没有闪动的盾牌。");
-        } else if (in->driver_state == DRV_WRITING) {
-            wcscpy(out->tag, L"驱动写入中");
-            wcscpy(out->title, L"正在写入虚拟麦克风驱动。");
-            wcscpy(out->turn, L"电脑");
-            wcscpy(out->next, L"不用操作。装好后，这里会变成「手机先开始，电脑再连接」。");
-        } else if (in->driver_state == DRV_ERROR) {
-            wcscpy(out->tag, L"驱动错误");
-            wcscpy(out->title, L"虚拟麦克风驱动没有正常工作。");
-            wcscpy(out->turn, L"电脑");
-            wcscpy(out->next, L"无法确定具体原因。在右侧重新安装一次；仍然失败，就到「排查」里复制日志。");
-        } else if (in->driver_state == DRV_UNKNOWN) {
-            wcscpy(out->tag, L"输出未就绪 · 状态未知");
-            wcscpy(out->title, L"还无法确认驱动状态。");
-            wcscpy(out->turn, L"电脑");
-            wcscpy(out->next, L"先在右侧「输出与监听」点「重新检查」；仍然无法确认，就到「排查」里看细节。");
-        } else {
-            wcscpy(out->tag, L"输出未就绪");
-            wcscpy(out->title, L"还差驱动，声音才有地方去。");
-            wcscpy(out->turn, L"电脑");
-            wcscpy(out->next, L"先在右侧「输出与监听」里安装 WO Mic 驱动。装好后，再连接手机。");
-        }
+        relay_driver_not_ready(in, out, 0);
         return;
     }
 
@@ -1186,10 +1202,11 @@ void ui_channel_view(const UiStateInput *in, float phone_db, float signal_db,
     memset(out, 0, sizeof(*out));
     if (!in) return;
     st = ui_main_state(in);
-    receiving = in->running && in->engine_state == ST_STREAMING;
+    receiving = ui_media_live(in);
     /* 驱动掉线时接力句/输出必须说「驱动未就绪」，但主表读的是手机送来的
      * 信号（本地静音前）；仍要显示真实到达的读数，不能倒退回「无信号」。 */
-    out->live = (st == UI_MAIN_RECEIVING || st == UI_MAIN_LOCAL_MUTED
+    out->live = (st == UI_MAIN_RECEIVING
+                 || (st == UI_MAIN_LOCAL_MUTED && receiving)
                  || (st == UI_MAIN_DRIVER_NOT_READY && receiving));
     out->can_mute = (st == UI_MAIN_RECEIVING || st == UI_MAIN_LOCAL_MUTED
                      || st == UI_MAIN_CONNECTED_NO_MEDIA
@@ -1233,10 +1250,18 @@ void ui_channel_view(const UiStateInput *in, float phone_db, float signal_db,
     }
 
     if (!out->live) {
-        if (st == UI_MAIN_RECONNECTING)
+        if (st == UI_MAIN_LOCAL_MUTED) {
+            if (in->frames == 0)
+                wcscpy(out->note, L"输出已静音；手机还没送来声音，主表暂时没有读数。");
+            else
+                wcscpy(out->note, L"输出已静音；现在没有收到手机的声音，主表暂时没有读数。");
+            out->note_strong = 1;
+        } else if (st == UI_MAIN_RECONNECTING)
             wcscpy(out->note, L"自动重连进行中；接上并收到声音后，这里才会有读数。");
         else if (st == UI_MAIN_CONNECTED_NO_MEDIA)
-            wcscpy(out->note, L"控制连接已好，声音还没到。先看「来自手机」有没有读数。");
+            wcscpy(out->note, in->frames > 0
+                   ? L"控制连接还在，但最近没有新声音；先看「来自手机」有没有读数。"
+                   : L"控制连接已好，声音还没到。先看「来自手机」有没有读数。");
         else if (st == UI_MAIN_CONNECTING || st == UI_MAIN_ERROR)
             wcscpy(out->note, L"还没有声音进来。连上并开始接收后，这里才会有读数。");
         else if (st == UI_MAIN_DRIVER_NOT_READY)
@@ -1268,7 +1293,7 @@ void ui_channel_view(const UiStateInput *in, float phone_db, float signal_db,
 
 void ui_output_view(const UiStateInput *in, UiOutputView *out)
 {
-    int streaming, error;
+    int streaming, error, media_live;
     if (!out) return;
     memset(out, 0, sizeof(*out));
     if (!in) return;
@@ -1311,26 +1336,39 @@ void ui_output_view(const UiStateInput *in, UiOutputView *out)
         return;
     }
 
+    media_live = ui_media_live(in);
     if (in->mute) {
         out->state = UI_OUT_MUTED;
         wcscpy(out->label, L"输出已静音");
-        if (in->frames > 0) {
+        if (media_live) {
             wcscpy(out->note, L"本地静音只截断输出，手机仍在发送。");
-        } else {
+        } else if (in->frames == 0) {
             wcscpy(out->note, L"本地静音已开启：只截断输出；手机送来声音时不会写入虚拟麦克风。");
+        } else {
+            wcscpy(out->note, L"本地静音已开启：只截断输出；现在没有收到手机的声音，不会写入虚拟麦克风。");
         }
         return;
     }
-    if (in->frames == 0) {
+    if (!media_live) {
         out->state = UI_OUT_WAITING_MEDIA;
-        wcscpy(out->label, L"等待手机送来声音");
-        wcscpy(out->note, L"控制连接已好；等手机送来第一帧声音。");
+        if (in->frames == 0) {
+            wcscpy(out->label, L"等待手机送来声音");
+            wcscpy(out->note, L"控制连接已好；等手机送来第一帧声音。");
+        } else {
+            wcscpy(out->label, L"没有收到声音");
+            wcscpy(out->note, L"控制连接还在，但已经有一会儿没有收到新声音；手机可能停止发送或断流。");
+        }
         return;
     }
-    if (in->injected > 0 && in->device_ready && ui_driver_can_connect(in->driver_state)) {
+    if (ui_inject_live(in)) {
         out->state = UI_OUT_WRITING;
         wcscpy(out->label, L"正在写入");
         wcscpy(out->note, L"声音正在写入虚拟麦克风。");
+    } else if (in->injected > 0 && in->device_ready
+               && ui_driver_can_connect(in->driver_state)) {
+        out->state = UI_OUT_NONE;
+        wcscpy(out->label, L"没有输出");
+        wcscpy(out->note, L"已经收到声音，但最近没有写入虚拟麦克风；先检查驱动状态。");
     } else {
         out->state = UI_OUT_NONE;
         wcscpy(out->label, L"没有输出");
@@ -1640,7 +1678,8 @@ void ui_settings_view(const Prefs *prefs, int locked, UiSettingsView *out)
         else set_text(out->remembered_target, 256, L"还没有填过");
         break;
     case TRANSPORT_MODE_USB:
-        set_text(out->remembered_target, 256, L"USB 设备不单独记住");
+        set_text(out->remembered_target, 256,
+                 prefs->usb_serial[0] ? prefs->usb_serial : L"还没有填过");
         break;
     default:
         set_text(out->remembered_target, 256, L"还没有填过");
@@ -1653,7 +1692,7 @@ void ui_settings_view(const Prefs *prefs, int locked, UiSettingsView *out)
     out->clear_enabled = locked ? 0 : 1;
 
     set_text(out->clear_label, 128,
-             L"清空已记住的连接方式、地址、增益和监听音量");
+             L"清空已记住的连接方式、地址、设备提示、增益和监听音量");
     set_text(out->clear_guard, 192, locked
              ? L"连接或自动重连进行中；先断开或取消，再清空已记住的内容。"
              : L"");
@@ -1669,5 +1708,5 @@ void ui_settings_view(const Prefs *prefs, int locked, UiSettingsView *out)
              L"只尝试一次。失败后把操作交还给你；就算接上了，也不会自动开启本机监听。");
     set_text(out->startup_title, 64, L"启动的时候");
     set_text(out->startup_note, 384,
-             L"打开 MicLink 时只恢复上次的连接方式和填写内容，不会自动打开本机监听。无线直连口令和 USB 设备不保存，需要你手动加入或连接。");
+             L"打开 MicLink 时只恢复上次的连接方式和填写内容，不会自动打开本机监听。无线直连口令不保存；USB 会记住上次使用的设备提示，但不会自动连接。");
 }

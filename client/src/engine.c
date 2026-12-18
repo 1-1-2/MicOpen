@@ -470,6 +470,7 @@ static void on_udp_frame(const unsigned char *buf, int n)
     g_next_seq = (uint16_t)(seq + 1);
     g_st.last_seq = seq;
     g_st.frames++;
+    g_st.last_frame_ms = GetTickCount64();
     g_st.expected++;
     g_st.bytes += (uint64_t)n;
     g_st.vol = vol;
@@ -549,6 +550,7 @@ static void on_udp_frame(const unsigned char *buf, int n)
         if (w > 0) {
             EnterCriticalSection(&g_cs);
             g_st.injected += (uint64_t)w;
+            g_st.last_inject_ms = GetTickCount64();
             LeaveCriticalSection(&g_cs);
             /* 背压看门狗：只有 WriteFile 路径能看到「被截断」，IOCTL 路径看不到，
              * 因此这个恢复手段只在 WriteFile 模式下启用。连续被截断说明环形缓冲

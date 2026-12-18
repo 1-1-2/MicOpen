@@ -1,10 +1,5 @@
 package com.miclink.open.ui.navigation
 
-import android.provider.Settings
-import androidx.activity.compose.BackHandler
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,9 +20,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -46,13 +38,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.hideFromAccessibility
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.miclink.open.AuxSheet
@@ -60,30 +46,25 @@ import com.miclink.open.HelpTopic
 import com.miclink.open.MainViewModel
 import com.miclink.open.R
 import com.miclink.open.Troubleshooting
-import com.miclink.open.ui.screen.AdvancedPage
-import com.miclink.open.ui.screen.AuxSheetHost
-import com.miclink.open.ui.screen.ConnectPage
-import com.miclink.open.ui.screen.SourcePage
 import com.miclink.open.ui.component.LocalMicLinkTokens
 import com.miclink.open.ui.component.calmFocusRing
+import com.miclink.open.ui.screen.AuxSheetHost
+import com.miclink.open.ui.screen.ConnectPage
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /** R-05：设置类提示的停留时长（1.8s 自动消失，不用对话框打断）。 */
 private const val SNACKBAR_DURATION_MS: Long = 1800L
 
-/** R-33：切页位移时长（180ms；去 spring 回弹，点击即动）。 */
-private const val TAB_SLIDE_MS: Int = 180
-
 /**
- * AppNav -- 顶部三段导航（`连接 / 音源 / 高级`）+ 顶栏「外观」「更多」。
+ * AppNav -- 04 的单一纸页外壳：`ConnectPage` 在「准备 / 发射」两态之间切换，
+ * 顶栏只保留低优先级的「外观」「更多」入口。
  *
- * 04 的辅助内容不再作为新页面：`外观`、`更多`、`本次连接`、`帮助与关于` 与现有的
- * `采集设置`、`排查` 一样从底部抽屉打开（[AuxSheetHost]），不改变准备 / 发射两态的主结构。
+ * 旧「连接 / 音源 / 高级」三段顶栏与旧页面已移除；原音源、输入设备、系统效果、
+ * 调试音、采样率、控制端口与帮助都在 `采集设置` / `更多` / `帮助与关于` 底部抽屉里。
  * 抽屉状态集中在本层：从「更多」里再打开另一个抽屉时保留最初的触发入口，
  * 关闭最后一张抽屉后把焦点还给那个入口。
  *
- * 返回键：在「音源 / 高级」页回「连接」页，不退出 App；已在「连接」页则不拦截。
  * 「停止」二次确认（C-05）与错误弹窗挂在最外层，覆盖任何目的地。
  */
 @Composable
@@ -107,7 +88,7 @@ fun AppNav(
     ErrorDialog(vm = vm)
 }
 
-/** 外壳：顶栏 + 内容区（含返回键与 Snackbar）+ 04 辅助底部抽屉。 */
+/** 外壳：顶栏（外观 / 更多）+ 唯一纸页 + 04 辅助底部抽屉。 */
 @Composable
 private fun HomeShell(
     vm: MainViewModel,
@@ -115,15 +96,8 @@ private fun HomeShell(
     onReauthorizePermissions: () -> Unit,
     onRefreshEnvironment: () -> Unit
 ) {
-    val tab = vm.homeTab
-    val focus = vm.homeFocus
-    val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
-
-    // 返回键（R-12）：非「连接」页 → 回「连接」页，不退出 App
-    BackHandler(enabled = tab != HomeTab.CONNECT) {
-        vm.navigateBackFromTab()
-    }
+    val tokens = LocalMicLinkTokens.current
 
     // R-05：设置类提示走 Snackbar，~1.8s 自动消失，不再用对话框打断操作。
     val message = vm.uiState.message
@@ -143,10 +117,8 @@ private fun HomeShell(
         vm.consumeMessage()
     }
 
-    // 三页各自的滚动状态提在本层（AnimatedContent 之上）：切页不重置滚动（R-12）。
-    val connectScroll: ScrollState = rememberSaveable(saver = ScrollState.Saver) { ScrollState(0) }
-    val sourceScroll: ScrollState = rememberSaveable(saver = ScrollState.Saver) { ScrollState(0) }
-    val advancedScroll: ScrollState = rememberSaveable(saver = ScrollState.Saver) { ScrollState(0) }
+    // 单页滚动状态提在本层：抽屉关闭或重组后仍保持阅读位置。
+    val pageScroll: ScrollState = rememberSaveable(saver = ScrollState.Saver) { ScrollState(0) }
 
     // ---- 04 辅助抽屉：同一时刻只开一张；抽屉之间可以互跳 ----
     var activeSheet by rememberSaveable { mutableStateOf<AuxSheet?>(null) }
@@ -182,7 +154,7 @@ private fun HomeShell(
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
-            // 顶栏：普通 Row（无子组合、无槽位约束），三段用 M3 SegmentedButton。
+            // 顶栏只保留品牌与「外观」「更多」：不再出现旧三段页签。
             Surface(tonalElevation = 2.dp) {
                 Row(
                     modifier = Modifier
@@ -192,7 +164,14 @@ private fun HomeShell(
                         .padding(horizontal = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    HomeTabRow(tab = tab, onSelect = vm::selectTab, modifier = Modifier.weight(1f))
+                    Text(
+                        text = "MicLink",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = tokens.text1,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(start = 8.dp)
+                    )
                     // 顶部「外观」入口：直接打开 04 外观抽屉（暖纸 / 夜墨 / 跟随系统）。
                     IconButton(
                         onClick = { openSheet(AuxSheet.APPEARANCE, appearanceTrigger, null) },
@@ -226,94 +205,25 @@ private fun HomeShell(
                 .padding(innerPadding)
                 .fillMaxSize()
         ) {
-            // ---- R-33：三页常驻组合，切页只做绘制层位移 ----
-            val posAnim = remember { Animatable(tab.index.toFloat()) }
-            LaunchedEffect(tab) {
-                // 系统「移除动画」/ animator_duration_scale = 0：直接到位，不播 180ms 过渡。
-                val animatorScale = runCatching {
-                    Settings.Global.getFloat(
-                        context.contentResolver,
-                        Settings.Global.ANIMATOR_DURATION_SCALE,
-                        1f
-                    )
-                }.getOrDefault(1f)
-                if (tabTransitionEnabled(animatorScale)) {
-                    posAnim.animateTo(
-                        targetValue = tab.index.toFloat(),
-                        animationSpec = tween(TAB_SLIDE_MS, easing = FastOutSlowInEasing)
-                    )
-                } else {
-                    posAnim.snapTo(tab.index.toFloat())
+            ConnectPage(
+                vm = vm,
+                scrollState = pageScroll,
+                onStartClicked = onStartClicked,
+                onReauthorizePermissions = onReauthorizePermissions,
+                onRefreshEnvironment = onRefreshEnvironment,
+                onOpenCaptureSettings = { from ->
+                    openSheet(AuxSheet.CAPTURE_SETTINGS, from, null)
+                },
+                onOpenConnection = { from ->
+                    openSheet(AuxSheet.CONNECTION, from, null)
+                },
+                onOpenTroubleshooting = { from ->
+                    openSheet(AuxSheet.TROUBLESHOOTING, from, null)
+                },
+                onOpenHelp = { from ->
+                    openSheet(AuxSheet.HELP, from, null)
                 }
-            }
-
-            HomeTab.entries.forEach { page ->
-                val active = isPageInteractive(page, tab)
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer {
-                            translationX = pageOffsetUnits(page, posAnim.value) * size.width
-                            alpha = pageAlpha(page, posAnim.value)
-                        }
-                        .then(
-                            if (active) {
-                                Modifier
-                            } else {
-                                // 非当前页：吞掉一切指针事件（否则点击会落到看不见的页上）
-                                Modifier.pointerInput(page) {
-                                    awaitPointerEventScope {
-                                        while (true) {
-                                            val event = awaitPointerEvent(PointerEventPass.Initial)
-                                            event.changes.forEach { it.consume() }
-                                        }
-                                    }
-                                }
-                            }
-                        )
-                        .semantics {
-                            if (!active) {
-                                // 非当前页对无障碍"不存在"（读屏不会念到屏外的页）
-                                hideFromAccessibility()
-                            }
-                        }
-                ) {
-                    when (page) {
-                        HomeTab.CONNECT -> ConnectPage(
-                            vm = vm,
-                            scrollState = connectScroll,
-                            onStartClicked = onStartClicked,
-                            onReauthorizePermissions = onReauthorizePermissions,
-                            onRefreshEnvironment = onRefreshEnvironment,
-                            onOpenCaptureSettings = { from ->
-                                openSheet(AuxSheet.CAPTURE_SETTINGS, from, null)
-                            },
-                            onOpenConnection = { from ->
-                                openSheet(AuxSheet.CONNECTION, from, null)
-                            },
-                            onOpenTroubleshooting = { from ->
-                                openSheet(AuxSheet.TROUBLESHOOTING, from, null)
-                            },
-                            onOpenHelp = { from ->
-                                openSheet(AuxSheet.HELP, from, null)
-                            }
-                        )
-                        HomeTab.SOURCE -> SourcePage(
-                            vm = vm,
-                            scrollState = sourceScroll,
-                            focus = focus
-                        )
-                        HomeTab.ADVANCED -> AdvancedPage(
-                            vm = vm,
-                            scrollState = advancedScroll,
-                            focus = focus,
-                            onOpenAbout = { from ->
-                                openSheet(AuxSheet.HELP, from, null)
-                            }
-                        )
-                    }
-                }
-            }
+            )
         }
     }
 
@@ -329,48 +239,6 @@ private fun HomeShell(
             )
         }
     }
-}
-
-/**
- * 顶栏三段（R-12）：连接 / 音源 / 高级。
- *
- * 用 M3 [SegmentedButton]（`Surface(onClick)` + 48dp 最小触摸目标，与 IconButton
- * 同一家族）而不是裸 `Modifier.clickable`。
- */
-@Composable
-private fun HomeTabRow(tab: HomeTab, onSelect: (HomeTab) -> Unit, modifier: Modifier = Modifier) {
-    SingleChoiceSegmentedButtonRow(modifier = modifier) {
-        HOME_TAB_ORDER.forEachIndexed { index, item: HomeTab ->
-            key(item) {
-                SegmentedButton(
-                    selected = item == tab,
-                    onClick = { onSelect(item) },
-                    shape = SegmentedButtonDefaults.itemShape(
-                        index = index,
-                        count = HOME_TAB_ORDER.size
-                    ),
-                    modifier = Modifier
-                        .weight(1f)
-                        .calmFocusRing(10.dp),
-                    label = {
-                        Text(
-                            text = stringResource(tabLabelRes(item)),
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = if (item == tab) FontWeight.SemiBold else FontWeight.Normal,
-                            maxLines = 1
-                        )
-                    }
-                )
-            }
-        }
-    }
-}
-
-/** 三段页 -> 标题文案。 */
-private fun tabLabelRes(tab: HomeTab): Int = when (tab) {
-    HomeTab.CONNECT -> R.string.tab_connect
-    HomeTab.SOURCE -> R.string.tab_source
-    HomeTab.ADVANCED -> R.string.tab_advanced
 }
 
 /**

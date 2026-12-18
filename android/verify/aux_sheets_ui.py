@@ -10,7 +10,10 @@
   - 顶部「外观」打开：Tab 循环覆盖 暖纸 / 夜墨 / 跟随系统 / 更多配色 / 关闭按钮；
   - 键盘选择「夜墨」立即生效并写入偏好，重启后仍是夜墨（主页面背景像素 #171D19）；
   - 点空白处（scrim）关闭外观抽屉；切回「暖纸」后主页面背景像素 #F6F1E7；
-  - 「更多」→「采集设置」抽屉可滚动，返回键关闭；「高级」页的「帮助与关于」入口打开的也是抽屉。
+  - 「更多」→「采集设置」抽屉可滚动，返回键关闭，旧页面的音源/输入设备/系统效果/调试音/
+    控制端口/采样率都在同一抽屉里；
+  - 普通界面不再出现「连接 / 音源 / 高级」三段顶栏；「更多」→「帮助与关于」仍是抽屉，
+    返回键只关闭抽屉，仍停在唯一的准备态纸页。
 
 脚本只点击界面、发送按键、读 UI 树与 debug 应用的 SharedPreferences；不点「开始采集」，
 不启动服务、不触碰 WLAN / 蓝牙 / USB。结束时外观停在 04 默认「暖纸」。
@@ -297,20 +300,25 @@ def main():
     assert settings is not None
     tap_node(settings)
     wait_text("声音怎么采")
-    shell("input", "swipe", "540", "1900", "540", "900", "300")
-    time.sleep(0.8)
-    scrolled = texts(dump())
-    assert "系统效果" in scrolled, scrolled
+    for needle in ("系统效果", "调试音", "控制端口", "采样率"):
+        for _ in range(5):
+            scrolled = texts(dump())
+            if needle in scrolled:
+                break
+            shell("input", "swipe", "540", "1900", "540", "900", "300")
+            time.sleep(0.6)
+        assert needle in texts(dump()), f"capture settings drawer missing {needle!r}"
     screenshot("06-capture-settings-scrolled.png")
     key("KEYCODE_BACK")
     wait_text("声音怎么采", present=False)
     wait_text("准备 · 从手机开始")
-    print("PASS capture settings drawer from More: scroll + Back close")
+    print("PASS capture settings drawer from More: all old capabilities + scroll + Back close")
 
-    # ---- 5. 高级页的「帮助与关于」也是抽屉，返回键只关抽屉不切页 ----
-    shell("input", "tap", "643", "181")  # 高级
-    time.sleep(0.9)
-    wait_text("系统效果")
+    # ---- 5. 旧三段顶栏已移除；「更多」→「帮助与关于」仍是抽屉，返回键只关抽屉 ----
+    main_texts = texts(dump())
+    for old_tab in ("连接", "音源", "高级"):
+        assert old_tab not in main_texts, f"old three-tab entry still visible: {old_tab!r}"
+    tap_until_open(984, 181, "再往旁边一点")
     about = find_clickable(dump(), "帮助与关于")
     assert about is not None
     tap_node(about)
@@ -318,12 +326,8 @@ def main():
     key("KEYCODE_BACK")
     wait_text("用得明白就好", present=False)
     time.sleep(0.5)
-    assert "系统效果" in texts(dump()), "Back 关闭抽屉后应仍停留在高级页"
-    # 回到连接页，结束在准备态
-    shell("input", "tap", "150", "181")
-    time.sleep(0.8)
-    wait_text("准备 · 从手机开始")
-    print("PASS Advanced tab help entry opens drawer; Back keeps the tab")
+    assert "准备 · 从手机开始" in texts(dump()), "Back 关闭帮助抽屉后应仍停在唯一的准备态纸页"
+    print("PASS old three-tab entries removed; Help from More opens drawer; Back keeps preparation")
     print("ALL AUX SHEET UI CHECKS PASSED")
 
 

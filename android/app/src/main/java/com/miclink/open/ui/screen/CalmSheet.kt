@@ -45,6 +45,10 @@ import com.miclink.open.ui.component.LocalMicLinkTokens
 import com.miclink.open.ui.component.calmFocusRing
 import kotlinx.coroutines.delay
 
+/** 抽屉展开后等待焦点落点的时长；系统关闭动画（animator_duration_scale = 0）时立即到位。 */
+fun sheetFocusWaitMs(animatorDurationScale: Float): Long =
+    if (animatorDurationScale > 0f) 450L else 0L
+
 /**
  * 04 底部抽屉的统一外壳：采集设置、更多、本次连接、外观、帮助与关于共用。
  *
@@ -132,7 +136,7 @@ fun CalmSheet(
                 1f
             )
         }.getOrDefault(1f)
-        val waitMs = if (animatorScale > 0f) 450L else 0L
+        val waitMs = sheetFocusWaitMs(animatorScale)
         if (waitMs > 0L) delay(waitMs)
         runCatching { closeFocus.requestFocus() }
     }

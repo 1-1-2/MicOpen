@@ -71,6 +71,7 @@ void prefs_defaults(Prefs *p)
     p->direct_group[0] = 0;
     p->bt_addr[0] = 0;
     p->bt_name[0] = 0;
+    p->usb_serial[0] = 0;
     p->gain_db10 = 0;
     p->gain_ext = 0;
     p->monitor_volume = 70;
@@ -116,6 +117,8 @@ int prefs_serialize(const Prefs *p, wchar_t *out, int cap)
     if (!append_kv(out, cap, &pos, L"bt_addr", v)) return 0;
     sanitize_value(p->bt_name, v, 384);
     if (!append_kv(out, cap, &pos, L"bt_name", v)) return 0;
+    sanitize_value(p->usb_serial, v, 384);
+    if (!append_kv(out, cap, &pos, L"usb_serial", v)) return 0;
     if (!append_int(out, cap, &pos, L"gain_db10", p->gain_db10)) return 0;
     if (!append_int(out, cap, &pos, L"gain_ext", p->gain_ext ? 1 : 0)) return 0;
     if (!append_int(out, cap, &pos, L"monitor_volume", p->monitor_volume)) return 0;
@@ -182,6 +185,8 @@ int prefs_parse(const wchar_t *text, Prefs *out)
             copy_w(out->bt_addr, 16, val);
         } else if (!wcscmp(key, L"bt_name")) {
             copy_w(out->bt_name, 128, val);
+        } else if (!wcscmp(key, L"usb_serial")) {
+            copy_w(out->usb_serial, 128, val);
         } else if (!wcscmp(key, L"gain_db10")) {
             long v;
             if (parse_long(val, &v)) {

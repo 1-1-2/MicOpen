@@ -102,7 +102,7 @@ class DirectSession(
     fun start() {
         if (closed || phase != Phase.IDLE) return
         if (!platform.supportsWifiDirect) {
-            fail("本手机不支持 Wi-Fi Direct")
+            fail("本手机不支持无线直连")
             return
         }
         if (!platform.wifiEnabled) {
@@ -716,7 +716,7 @@ class DirectSession(
 
     private fun reasonText(reason: Int?): String = when (reason) {
         0 -> "系统内部错误（ERROR=0，未提供细分原因）"
-        1 -> "设备不支持 Wi-Fi Direct"
+        1 -> "设备不支持无线直连"
         2 -> "系统繁忙，请检查其他直连或热点会话"
         else -> "系统返回未知错误 $reason"
     }

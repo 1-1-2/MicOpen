@@ -95,7 +95,7 @@ int ui_footer_h(void);
 void ui_layout_compute(void);
 int  ui_hit_test(int x, int y);
 
-/* 应用级适配（main.c 实现）：把现有引擎快照/UI 状态投影为纯显示输入；
+/* 应用级适配（ui_app_state.c 实现）：把现有引擎快照/UI 状态投影为纯显示输入；
  * 从当前表单快照构造 Wi-Fi 校验。它们只读当前状态，不保存第二套事实。 */
 void ui_state_input(UiStateInput *out);
 void ui_current_wifi_validation(UiWifiValidation *out);
@@ -108,7 +108,7 @@ void ui_current_bt_view(UiBluetoothView *out);
 void ui_current_usb_view(UiUsbView *out);
 void ui_current_error_view(UiErrorView *out);
 int  ui_current_lock_summary(UiSummaryRow *rows, int capacity);
-/* 清空记忆 / 自动重连设置是否被进行中的会话或重连锁住（main.c 实现）。 */
+/* 清空记忆 / 自动重连设置是否被进行中的会话或重连锁住（ui_app_state.c 实现）。 */
 int  ui_session_locked(void);
 
 #endif /* MICLINK_UI_LAYOUT_H */

@@ -87,8 +87,9 @@ goto :build_drvinst
 echo [4/4] compiling %APP_OUT%
 "%CC%" -Os -s -mwindows -std=c99 -Wall -D_WIN32_WINNT=0x0A00 ^
     %OPUSCFG% -Wl,--gc-sections -o "%APP_OUT%" ^
-    src\main.c src\transport.c src\engine.c src\devio.c src\opusdec.c src\drvpkg.c src\drvinst.c ^
-    src\singleinst.c src\cli.c src\theme.c src\ui_diag.c src\ui_draw.c src\ui_layout.c src\ui_a11y.c ^
+    src\main.c src\transport.c src\engine.c src\monitor_ui.c src\devio.c src\opusdec.c src\drvpkg.c src\drvinst.c ^
+    src\singleinst.c src\cli.c src\theme.c src\ui_model.c src\ui_diag.c src\ui_draw.c src\ui_switch.c src\ui_layout.c ^
+    src\ui_app_state.c src\ui_app_diag.c src\ui_a11y.c ^
     src\ui_voicemeter.c src\ui_help.c src\drvbridge.c src\join.c src\join_session.c ^
     src\prefs.c src\auto_reconnect.c src\startup.c ^
     build\app_res.o %OPUSLIB% ^

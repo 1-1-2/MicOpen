@@ -12,6 +12,10 @@
 #include "join_session.h"
 #include "prefs.h"
 
+/* 媒体/写入“仍在流动”的新鲜窗口：20 ms 一帧，超过这个时间没有新帧就降级为
+ * “已连接但没有声音”，不再拿历史 frames/injected 继续声称正在接收/写入。 */
+#define UI_MEDIA_STALE_MS 1500ULL
+
 /* 主状态（04 顶部接力句与输出卡共用这一份分类） */
 typedef enum {
     UI_MAIN_IDLE = 0,
@@ -83,6 +87,9 @@ typedef struct {
     int has_error;                 /* 会话失败且用户尚未通过修改输入/重试清除 */
     unsigned long long injected;   /* 已注入驱动的 PCM 字节 */
     int device_ready;              /* 引擎报告虚拟麦克风可写 */
+    unsigned long long now_ms;     /* 当前时刻（GetTickCount64） */
+    unsigned long long last_frame_ms;  /* 最近一帧媒体到达时刻；0 = 尚未收到 */
+    unsigned long long last_inject_ms; /* 最近一次成功写入驱动的时刻；0 = 尚未写入 */
     int monitor_wanted;
     int monitor_active;
     int direct_phase;              /* MIC_JOIN_SESSION_*（仅无线直连；其它方式为 0） */

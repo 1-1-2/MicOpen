@@ -27,7 +27,7 @@ static const TransportCapabilities transport_caps[TRANSPORT_MODE_COUNT] = {
     /* mode 0: Wi-Fi (LAN / phone hotspot) */
     { TRANSPORT_MEDIA_UDP, 0, 1, 0, 1, "", "", "", 0 },
     /* mode 1: Wi-Fi Direct, PC creates the group and waits for the phone */
-    { TRANSPORT_MEDIA_UDP, 0, 1, 1, 1, "", "", "Wi-Fi Direct", 1 },
+    { TRANSPORT_MEDIA_UDP, 0, 1, 1, 1, "", "", "无线直连", 1 },
     /* mode 2: Bluetooth RFCOMM */
     { TRANSPORT_MEDIA_CONTROL_STREAM, 1, 0, 0, 1, "", "", "蓝牙 RFCOMM", 0 },
     /* mode 3: USB ADB forward */

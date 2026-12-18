@@ -44,12 +44,8 @@
     <string name="home_value_on">开</string>
     <string name="home_value_off">关</string>
 
-    <!-- ==================== 顶部三段导航（R-12：抽屉已移除） ==================== -->
-    <string name="tab_connect">连接</string>
-    <string name="tab_source">音源</string>
-    <string name="tab_advanced">高级</string>
+    <!-- ==================== 04 顶栏辅助入口（普通界面只保留外观 / 更多） ==================== -->
     <string name="nav_appearance">外观</string>
-    <string name="nav_about">帮助与关于</string>
 
     <!-- ==================== 采集设置（D-19/D-20：chips 化；D-21：高级卡） ==================== -->
     <string name="capture_group_input">输入</string>

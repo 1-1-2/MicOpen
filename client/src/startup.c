@@ -68,7 +68,9 @@ StartupPlan startup_plan(const Prefs *prefs, int bt_paired_match)
         return p;
     case TRANSPORT_MODE_USB:
         p.kind = STARTUP_PLAN_MANUAL_USB;
-        p.note = L"USB 设备不单独记住；启动后请手动连接。";
+        p.note = prefs->usb_serial[0]
+            ? L"已记住上次的 USB 设备提示；启动后请手动连接，不会自动开始。"
+            : L"还没有记住 USB 设备；启动后请手动连接。";
         return p;
     default:
         p.kind = STARTUP_PLAN_NO_TARGET;

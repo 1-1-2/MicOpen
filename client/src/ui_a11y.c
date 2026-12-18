@@ -151,7 +151,7 @@ static void drawer_open_state(A11yList *l)
                  sv.remembered_volume, sv.memory_note, sv.pass_note);
         add(l, 0, ROLE_SYSTEM_STATICTEXT, 0, 0, NULL, buf, NULL, L"设置 · 记住的配置");
         add_button(l, ID_SET_CLEAR, sv.clear_label, sv.clear_enabled, 0,
-                   sv.clear_guard[0] ? sv.clear_guard : L"清空已记住的连接方式、地址、增益和监听音量");
+                   sv.clear_guard[0] ? sv.clear_guard : L"清空已记住的连接方式、地址、设备提示、增益和监听音量");
         add_check(l, ID_SET_AUTORECONNECT, sv.choice1_title, 1, sv.auto_reconnect,
                   sv.auto_reconnect ? L"开" : L"关", sv.choice1_desc);
         add_check(l, ID_SET_AUTOCONNECT, sv.choice2_title, 1, sv.auto_connect_start,

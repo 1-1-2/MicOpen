@@ -2,7 +2,7 @@
  *
  * 默认关闭；开启后也只尝试一次：失败即停止并交还手动，成功也不自动开启
  * 监听。口令不属于持久化偏好，因此无线直连永远不在启动时自动加入；
- * USB 设备不单独记住，也不自动连接。真正的连接动作由调用方执行。
+ * USB 只记住上次设备提示，也绝不自动连接。真正的连接动作由调用方执行。
  */
 #ifndef MICLINK_STARTUP_H
 #define MICLINK_STARTUP_H
@@ -14,7 +14,7 @@ typedef enum {
     STARTUP_PLAN_NO_TARGET,        /* 开启了，但没有记住可连接的 Wi-Fi 地址 */
     STARTUP_PLAN_INVALID_WIFI,     /* 记住的 Wi-Fi 地址/端口不合法 */
     STARTUP_PLAN_MANUAL_DIRECT,    /* 直连口令不落盘，必须手动输入口令加入 */
-    STARTUP_PLAN_MANUAL_USB,       /* USB 设备不单独记住，必须手动连接 */
+    STARTUP_PLAN_MANUAL_USB,       /* USB 只恢复设备提示，必须手动连接 */
     STARTUP_PLAN_MANUAL_BLUETOOTH, /* 记住的设备当前未配对/不可用 */
     STARTUP_PLAN_WIFI,             /* 可按记住的 Wi-Fi 地址尝试一次 */
     STARTUP_PLAN_BLUETOOTH         /* 可按记住的已配对蓝牙设备尝试一次 */

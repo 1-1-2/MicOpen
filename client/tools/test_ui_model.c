@@ -38,6 +38,17 @@ static UiStateInput base_input(void)
     return in;
 }
 
+/* 媒体帧与写入时间戳都在新鲜窗口内；真实运行时由引擎在每帧到达/写入时更新。 */
+static void mark_fresh_media(UiStateInput *in, unsigned long long frames)
+{
+    in->frames = frames;
+    in->now_ms = 50000;
+    in->last_frame_ms = 49800;
+    in->injected = 9600;
+    in->device_ready = 1;
+    in->last_inject_ms = 49750;
+}
+
 static UiWifiForm valid_form(void)
 {
     UiWifiForm f;
@@ -175,7 +186,7 @@ static void test_main_states(void)
     check(wcscmp(r.turn, L"手机") == 0 && has(r.next, L"来自手机"),
           "connected before media: next points at phone / 来自手机");
 
-    in.frames = 12;
+    mark_fresh_media(&in, 12);
     ui_relay_view(&in, &r);
     check(ui_main_state(&in) == UI_MAIN_RECEIVING, "frames arrived: state is RECEIVING");
     check(wcscmp(r.tag, L"正在接收") == 0, "receiving: tag is 正在接收");
@@ -209,6 +220,116 @@ static void test_main_states(void)
     check(ui_main_state(&in) == UI_MAIN_IDLE, "dismissed error returns to idle");
 }
 
+/* 有历史帧后断流：界面必须在阈值内降级，不能等 TCP 超时；媒体恢复后回到正在接收/写入。 */
+static void test_media_freshness(void)
+{
+    UiStateInput in = base_input();
+    UiRelayView r;
+    UiOutputView o;
+    UiChannelView c;
+
+    in.running = 1;
+    in.engine_state = ST_STREAMING;
+    mark_fresh_media(&in, 120);
+    ui_relay_view(&in, &r);
+    ui_output_view(&in, &o);
+    ui_channel_view(&in, -12.0f, -6.0f, -5.0f, &c);
+    check(ui_main_state(&in) == UI_MAIN_RECEIVING && wcscmp(r.tag, L"正在接收") == 0
+          && wcscmp(r.title, L"声音正在写入虚拟麦克风。") == 0,
+          "fresh media: receiving relay says writing");
+    check(o.state == UI_OUT_WRITING && wcscmp(o.label, L"正在写入") == 0,
+          "fresh media: output says writing");
+    check(c.live && c.signal_known, "fresh media: main meter is live");
+
+    /* 历史帧仍在，但最新帧已经超过阈值：必须降级，不能继续声称正在接收/写入。 */
+    in.now_ms = in.last_frame_ms + UI_MEDIA_STALE_MS + 1;
+    ui_relay_view(&in, &r);
+    ui_output_view(&in, &o);
+    ui_channel_view(&in, -12.0f, -6.0f, -5.0f, &c);
+    check(ui_main_state(&in) == UI_MAIN_CONNECTED_NO_MEDIA,
+          "stale media after history: state is CONNECTED_NO_MEDIA, not RECEIVING");
+    check(wcscmp(r.tag, L"已连接 · 没有声音") == 0
+          && has(r.title, L"没有收到声音") && !has(r.title, L"正在写入")
+          && wcscmp(r.turn, L"手机") == 0,
+          "stale media relay: connected but no sound, no writing claim");
+    check(o.state == UI_OUT_WAITING_MEDIA && wcscmp(o.label, L"没有收到声音") == 0
+          && has(o.note, L"没有收到") && !has(o.note, L"正在写入"),
+          "stale media output: no sound instead of writing");
+    check(!c.live && !c.signal_known && has(c.signal_flag, L"无信号"),
+          "stale media: main meter falls back to no signal");
+
+    /* 边界：刚好等于阈值仍算新鲜。 */
+    in.now_ms = in.last_frame_ms + UI_MEDIA_STALE_MS;
+    in.last_inject_ms = in.now_ms - 50;
+    ui_relay_view(&in, &r);
+    ui_output_view(&in, &o);
+    check(ui_main_state(&in) == UI_MAIN_RECEIVING
+          && wcscmp(r.title, L"声音正在写入虚拟麦克风。") == 0
+          && o.state == UI_OUT_WRITING,
+          "media freshness boundary: exactly at threshold is still receiving");
+
+    /* 恢复媒体：回到正在接收/正在写入。 */
+    in.now_ms = in.last_frame_ms + UI_MEDIA_STALE_MS + 1;
+    in.last_frame_ms = in.now_ms - 100;
+    in.last_inject_ms = in.now_ms - 50;
+    ui_relay_view(&in, &r);
+    ui_output_view(&in, &o);
+    check(ui_main_state(&in) == UI_MAIN_RECEIVING
+          && wcscmp(r.title, L"声音正在写入虚拟麦克风。") == 0
+          && o.state == UI_OUT_WRITING,
+          "media recovery: receiving and writing resume");
+
+    /* 本地静音 + 断流：不能再说“手机还在发送”。 */
+    in.mute = 1;
+    in.now_ms = in.last_frame_ms + UI_MEDIA_STALE_MS + 1;
+    ui_relay_view(&in, &r);
+    ui_output_view(&in, &o);
+    check(ui_main_state(&in) == UI_MAIN_LOCAL_MUTED
+          && wcscmp(r.tag, L"已连接 · 输出已静音") == 0
+          && has(r.title, L"没有收到") && !has(r.title, L"手机还在发送"),
+          "stale media + mute: output muted and no claim the phone is sending");
+    check(o.state == UI_OUT_MUTED && !has(o.note, L"手机仍在发送")
+          && has(o.note, L"没有收到"),
+          "stale media + mute output: does not claim phone still sending");
+    in.mute = 0;
+
+    /* 无线直连同样按当前媒体降级与恢复。 */
+    in.transport = TRANSPORT_MODE_DIRECT;
+    in.direct_phase = MIC_JOIN_SESSION_ACTIVE;
+    in.now_ms = in.last_frame_ms + UI_MEDIA_STALE_MS + 1;
+    ui_relay_view(&in, &r);
+    ui_output_view(&in, &o);
+    check(ui_main_state(&in) == UI_MAIN_CONNECTED_NO_MEDIA
+          && wcscmp(r.tag, L"已加入 · 没有声音") == 0
+          && has(r.title, L"没有收到声音") && wcscmp(r.turn, L"手机") == 0
+          && o.state == UI_OUT_WAITING_MEDIA && wcscmp(o.label, L"没有收到声音") == 0,
+          "direct stale media: joined but no current sound, no writing claim");
+    in.now_ms = in.last_frame_ms + 100;
+    in.last_frame_ms = in.now_ms - 100;
+    in.last_inject_ms = in.now_ms - 50;
+    ui_relay_view(&in, &r);
+    ui_output_view(&in, &o);
+    check(ui_main_state(&in) == UI_MAIN_RECEIVING
+          && wcscmp(r.title, L"正在接收声音。") == 0 && o.state == UI_OUT_WRITING,
+          "direct media recovery: back to receiving/writing");
+
+    /* 媒体还在来，但驱动已经不再写入：输出不能凭历史 injected 继续说正在写入。 */
+    in.transport = TRANSPORT_MODE_WIFI;
+    in.now_ms = 50000;
+    in.last_frame_ms = 49800;
+    in.injected = 9600;
+    in.device_ready = 1;
+    in.last_inject_ms = 50000 - UI_MEDIA_STALE_MS - 1;
+    ui_relay_view(&in, &r);
+    ui_output_view(&in, &o);
+    check(ui_main_state(&in) == UI_MAIN_RECEIVING
+          && has(r.title, L"还没有写入") && !has(r.title, L"声音正在写入虚拟麦克风"),
+          "media live but writes stale: relay does not claim writing");
+    check(o.state == UI_OUT_NONE && wcscmp(o.label, L"没有输出") == 0
+          && has(o.note, L"最近没有写入") && has(o.note, L"驱动"),
+          "media live but writes stale: output says no recent writing, not writing");
+}
+
 /* 会话进行中驱动变为未就绪：接力句和输出不能继续声称正在写入虚拟麦克风，
  * 但真实到达的主表读数仍应保留（手机确实在发送，只是电脑输出不成立）。 */
 static void test_driver_loss_mid_session(void)
@@ -223,9 +344,7 @@ static void test_driver_loss_mid_session(void)
         UiRelayView r;
         in.running = 1;
         in.engine_state = ST_STREAMING;
-        in.frames = 12;
-        in.injected = 9600;
-        in.device_ready = 1;
+        mark_fresh_media(&in, 12);
         in.driver_state = not_ready[i];
         ui_relay_view(&in, &r);
         check(ui_main_state(&in) == UI_MAIN_DRIVER_NOT_READY,
@@ -243,9 +362,7 @@ static void test_driver_loss_mid_session(void)
         UiPrimaryView p;
         in.running = 1;
         in.engine_state = ST_STREAMING;
-        in.frames = 12;
-        in.injected = 9600;
-        in.device_ready = 1;
+        mark_fresh_media(&in, 12);
         in.driver_state = DRV_ERROR;
         ui_output_view(&in, &o);
         check(o.state == UI_OUT_NONE && wcscmp(o.label, L"没有输出") == 0
@@ -566,6 +683,18 @@ static void test_direct_summary_and_errors(void)
           "direct error: rollback failure is stated as a fact");
     check(has(e.next, L"排查") && !has(e.next, L"0x80070005"),
           "direct error: rollback failure points to diagnostics without raw HRESULT");
+    ui_direct_error_view("定向回滚部分失败（-3）", &e);
+    check(has(e.fact, L"定向回滚部分失败（-3）"),
+          "direct error: targeted partial rollback keeps the exact failure code in the main fact");
+    check(has(e.cause, L"profile") && has(e.cause, L"规则") && has(e.cause, L"metric"),
+          "direct error: partial rollback names residual profile/rule/metric risk");
+    check(has(e.next, L"排查") && has(e.next, L"不要重复加入"),
+          "direct error: partial rollback tells the user to inspect diagnostics before retrying");
+    ui_direct_error_view("已取消加入；定向回滚部分失败（-3）", &e);
+    check(has(e.fact, L"定向回滚部分失败（-3）") && !has(e.fact, L"已经取消"),
+          "direct error: cancellation never masks a partial rollback failure");
+    check(has(e.next, L"排查") && !has(e.next, L"再次加入，点"),
+          "direct error: cancelled + rollback failure does not offer a plain retry");
     ui_direct_error_view("某种未识别的错误", &e);
     check(has(e.fact, L"没有加入") && has(e.cause, L"无法") && has(e.next, L"排查")
           && has(e.next, L"重新加入"),
@@ -679,7 +808,7 @@ static void test_direct_states_and_primary(void)
           && has(r.title, L"还没送来声音"),
           "direct muted before media: separate joined+muted state, not fake sound");
     in.mute = 0;
-    in.frames = 12;
+    mark_fresh_media(&in, 12);
     ui_relay_view(&in, &r);
     check(ui_main_state(&in) == UI_MAIN_RECEIVING && wcscmp(r.tag, L"正在接收") == 0
           && wcscmp(r.title, L"正在接收声音。") == 0,
@@ -955,7 +1084,7 @@ static void test_channel(void)
 
     in.running = 1;
     in.engine_state = ST_STREAMING;
-    in.frames = 10;
+    mark_fresh_media(&in, 10);
     ui_channel_view(&in, -12.0f, -6.0f, -5.0f, &c);
     check(c.live && c.from_known && c.signal_known && c.can_mute,
           "receiving with signal: live, both meters known, mute available");
@@ -1006,7 +1135,7 @@ static void test_channel(void)
     check(wcscmp(c.signal_text, L"—") == 0 && c.flag_on && has(c.signal_flag, L"无信号"),
           "connected before media: main meter is — / 无信号");
 
-    in.frames = 10;
+    mark_fresh_media(&in, 10);
     ui_channel_view(&in, -80.0f, -80.0f, -80.0f, &c);
     check(c.live && !c.from_known && !c.signal_known && c.flag_on
           && has(c.signal_flag, L"无信号") && wcscmp(c.signal_text, L"—") == 0,
@@ -1017,7 +1146,7 @@ static void test_channel(void)
     in = base_input();
     in.running = 1;
     in.engine_state = ST_STREAMING;
-    in.frames = 10;
+    mark_fresh_media(&in, 10);
     in.gain_db10 = 140;
     ui_channel_view(&in, -6.0f, 0.0f, 0.0f, &c);
     check(c.clip && c.flag_on && has(c.signal_flag, L"削波"), "high gain + hot input flags clipping");
@@ -1033,7 +1162,7 @@ static void test_channel(void)
     in = base_input();
     in.running = 1;
     in.engine_state = ST_STREAMING;
-    in.frames = 10;
+    mark_fresh_media(&in, 10);
     ui_channel_view(&in, -12.0f, -6.0f, -96.0f, &c);
     check(has(c.peak_text, L"—"), "unknown peak shows em dash");
 
@@ -1077,9 +1206,7 @@ static void test_output(void)
     check(o.state == UI_OUT_WAITING_MEDIA && wcscmp(o.label, L"等待手机送来声音") == 0,
           "output connected before media: 等待手机送来声音");
 
-    in.frames = 10;
-    in.injected = 9600;
-    in.device_ready = 1;
+    mark_fresh_media(&in, 10);
     ui_output_view(&in, &o);
     check(o.state == UI_OUT_WRITING && wcscmp(o.label, L"正在写入") == 0,
           "output receiving + injected bytes: 正在写入");
@@ -1131,7 +1258,7 @@ static void test_output(void)
     in = base_input();
     in.running = 1;
     in.engine_state = ST_STREAMING;
-    in.frames = 10;
+    mark_fresh_media(&in, 10);
     in.injected = 0;
     in.device_ready = 0;
     ui_output_view(&in, &o);
@@ -1844,6 +1971,7 @@ static void test_prefs(void)
     wcscpy(p.direct_group, L"DIRECT-4X-测试");
     wcscpy(p.bt_addr, L"AABBCCDDEEFF");
     wcscpy(p.bt_name, L"Pixel 9");
+    wcscpy(p.usb_serial, L"R58M1234ABC");
     p.gain_db10 = 95;
     p.gain_ext = 1;
     p.monitor_volume = 55;
@@ -1852,6 +1980,7 @@ static void test_prefs(void)
           && has(buf, L"last_transport=1") && has(buf, L"wifi_host=192.168.7.42")
           && has(buf, L"wifi_port=8325") && has(buf, L"direct_group=DIRECT-4X-测试")
           && has(buf, L"bt_addr=AABBCCDDEEFF") && has(buf, L"bt_name=Pixel 9")
+          && has(buf, L"usb_serial=R58M1234ABC")
           && has(buf, L"gain_db10=95") && has(buf, L"gain_ext=1")
           && has(buf, L"monitor_volume=55"),
           "prefs: serialize contains every remembered field");
@@ -1868,6 +1997,7 @@ static void test_prefs(void)
           && wcscmp(q.direct_group, L"DIRECT-4X-测试") == 0
           && wcscmp(q.bt_addr, L"AABBCCDDEEFF") == 0
           && wcscmp(q.bt_name, L"Pixel 9") == 0
+          && wcscmp(q.usb_serial, L"R58M1234ABC") == 0
           && q.gain_db10 == 95 && q.gain_ext == 1 && q.monitor_volume == 55,
           "prefs: parse restores every remembered field");
 
@@ -1897,6 +2027,7 @@ static void test_prefs(void)
     wcscpy(q.direct_group, L"GROUP-KEEP?");
     wcscpy(q.bt_addr, L"AABBCCDDEEFF");
     wcscpy(q.bt_name, L"Pixel 9");
+    wcscpy(q.usb_serial, L"R58M1234ABC");
     q.gain_db10 = 30;
     q.gain_ext = 1;
     q.monitor_volume = 12;
@@ -1905,6 +2036,7 @@ static void test_prefs(void)
           "prefs: clearing memory leaves the two independent automatic switches alone");
     check(q.last_transport == TRANSPORT_MODE_WIFI && q.wifi_host[0] == 0
           && q.direct_group[0] == 0 && q.bt_addr[0] == 0 && q.bt_name[0] == 0
+          && q.usb_serial[0] == 0
           && q.gain_db10 == 0 && q.gain_ext == 0 && q.monitor_volume == 70,
           "prefs: clearing memory resets remembered method, address/device hints, gain and monitor volume");
 
@@ -1922,6 +2054,7 @@ static void test_prefs(void)
           && wcscmp(q.wifi_host, L"192.168.7.42") == 0
           && wcscmp(q.direct_group, L"DIRECT-4X-测试") == 0
           && wcscmp(q.bt_name, L"Pixel 9") == 0
+          && wcscmp(q.usb_serial, L"R58M1234ABC") == 0
           && q.gain_db10 == 95 && q.gain_ext == 1 && q.monitor_volume == 55,
           "prefs: file round-trips all remembered fields");
     DeleteFileW(path);
@@ -2088,8 +2221,13 @@ static void test_startup_auto_connect(void)
     p.last_transport = TRANSPORT_MODE_USB;
     plan = startup_plan(&p, 0);
     check(!plan.should_attempt && plan.kind == STARTUP_PLAN_MANUAL_USB
-          && has(plan.note, L"USB") && has(plan.note, L"手动"),
-          "startup: USB is not remembered as a device and never auto-connects");
+          && has(plan.note, L"USB") && has(plan.note, L"手动") && has(plan.note, L"还没有记住"),
+          "startup: USB without a remembered device never auto-connects and asks for manual choice");
+    wcscpy(p.usb_serial, L"R58M1234ABC");
+    plan = startup_plan(&p, 0);
+    check(!plan.should_attempt && plan.kind == STARTUP_PLAN_MANUAL_USB
+          && has(plan.note, L"USB") && has(plan.note, L"记住") && has(plan.note, L"手动"),
+          "startup: remembered USB device hint is restored but never auto-connects");
 
     p.last_transport = TRANSPORT_MODE_BLUETOOTH;
     wcscpy(p.bt_addr, L"AABBCCDDEEFF");
@@ -2270,7 +2408,8 @@ static void test_settings_view(void)
           && wcscmp(s.remembered_volume, L"70%") == 0,
           "settings view: default gain and monitor volume are shown");
     check(s.clear_enabled && has(s.clear_label, L"清空")
-          && has(s.clear_label, L"连接方式") && has(s.clear_label, L"增益")
+          && has(s.clear_label, L"连接方式") && has(s.clear_label, L"设备提示")
+          && has(s.clear_label, L"增益")
           && has(s.clear_label, L"监听音量"),
           "settings view: clear-memory entry is available when idle and names what it clears");
     check(has(s.memory_note, L"不会记住") && has(s.memory_note, L"连接")
@@ -2287,8 +2426,9 @@ static void test_settings_view(void)
           && has(s.choice2_desc, L"只尝试一次") && has(s.choice2_desc, L"不会自动开启本机监听"),
           "settings view: startup auto-connect description states one attempt and no auto monitor");
     check(has(s.startup_note, L"不会自动打开本机监听")
-          && has(s.startup_note, L"口令") && has(s.startup_note, L"USB"),
-          "settings view: startup note says nothing starts listening and direct passphrase/USB are not saved");
+          && has(s.startup_note, L"口令") && has(s.startup_note, L"USB")
+          && has(s.startup_note, L"记住") && !has(s.startup_note, L"USB 设备不保存"),
+          "settings view: startup note says nothing starts listening, passphrase is not saved, USB hint is remembered");
 
     p.auto_reconnect = 1;
     p.auto_connect_start = 1;
@@ -2322,10 +2462,16 @@ static void test_settings_view(void)
           "settings view: Bluetooth summarizes the remembered device name");
 
     p.last_transport = TRANSPORT_MODE_USB;
+    wcscpy(p.usb_serial, L"R58M1234ABC");
     ui_settings_view(&p, 0, &s);
     check(wcscmp(s.remembered_method, L"USB") == 0
-          && has(s.remembered_target, L"USB") && has(s.remembered_target, L"不单独记住"),
-          "settings view: USB says devices are not separately remembered");
+          && wcscmp(s.remembered_target, L"R58M1234ABC") == 0
+          && !has(s.remembered_target, L"不单独记住"),
+          "settings view: USB summarizes the remembered device serial hint");
+    p.usb_serial[0] = 0;
+    ui_settings_view(&p, 0, &s);
+    check(wcscmp(s.remembered_target, L"还没有填过") == 0,
+          "settings view: USB without a remembered device says nothing has been entered yet");
 
     ui_settings_view(&p, 1, &s);
     check(!s.clear_enabled && has(s.clear_guard, L"先断开") && has(s.clear_guard, L"取消"),
@@ -2582,6 +2728,7 @@ int main(void)
 {
     printf("== ui_model: main state / relay ==\n");
     test_main_states();
+    test_media_freshness();
     test_driver_loss_mid_session();
     printf("\n== ui_model: primary action / guards ==\n");
     test_primary();
