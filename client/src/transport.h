@@ -38,7 +38,23 @@ typedef struct { int mode; TransportCapabilities caps; } TransportChoice;
 typedef struct { SOCKET sock; TransportCapabilities caps; } TransportConnection;
 
 typedef struct { wchar_t name[248]; char address[13]; } TransportDevice;
+#define TRANSPORT_USB_MAX_DEVICES 16
+#define TRANSPORT_USB_SERIAL_MAX  128
+/* 一次 USB 探测的只读结果（transport_usb_probe 填写）：
+ * adb.exe 是否可用、是否看到未授权设备、已授权设备序列号。 */
+typedef struct {
+    int adb_available;
+    int saw_unauthorized;
+    int count;
+    char serials[TRANSPORT_USB_MAX_DEVICES][TRANSPORT_USB_SERIAL_MAX];
+} TransportUsbProbe;
 int transport_paired_devices(TransportDevice *devices, int capacity);
+/* 只读探测当前 ADB 设备：不配对、不授权、不修改设备/网络配置。
+ * 只操作本适配器自己拉起的 ADB server（沿用 adb_prepare/adb_run 的作业归属），
+ * 探测结束后释放它自己的进程。返回 1 表示完成探测（缺少 ADB 时 adb_available=0）。 */
+int transport_usb_probe(TransportUsbProbe *out);
+/* 纯解析 `adb devices` 输出，不启动进程、不访问设备（测试接缝）。 */
+void transport_parse_adb_devices(const char *output, TransportUsbProbe *out);
 void transport_set_logger(MicDirectLog logger);
 void transport_configure_direct(HWND owner, const MicDirectTheme *theme);
 /* 模式 → 会话能力（连接层的唯一映射）。未知模式返回 0，out 清零。 */

@@ -276,13 +276,15 @@ static void test_primary(void)
     in = base_input();
     in.transport = TRANSPORT_MODE_BLUETOOTH;
     ui_primary_view(&in, &v, NULL, &p);
-    check(!p.enabled && p.blocked && has(p.guard, L"后续"),
-          "bluetooth placeholder: blocked with honest reason");
+    check(wcscmp(p.label, L"连接蓝牙手机") == 0 && !p.enabled && p.blocked
+          && has(p.guard, L"蓝牙"),
+          "bluetooth without its view: blocked honestly with method label");
     in = base_input();
     in.transport = TRANSPORT_MODE_USB;
     ui_primary_view(&in, &v, NULL, &p);
-    check(!p.enabled && p.blocked && has(p.guard, L"后续"),
-          "usb placeholder: blocked with honest reason");
+    check(wcscmp(p.label, L"连接 USB 手机") == 0 && !p.enabled && p.blocked
+          && has(p.guard, L"USB"),
+          "usb without its view: blocked honestly with method label");
 
     check(wcscmp(ui_method_label(TRANSPORT_MODE_WIFI), L"Wi-Fi") == 0
           && wcscmp(ui_method_label(TRANSPORT_MODE_DIRECT), L"无线直连") == 0
@@ -1304,6 +1306,455 @@ static void test_monitor(void)
     check(wcscmp(v.volume, L"0%") == 0, "monitor volume: out-of-range low clamps to 0%");
 }
 
+static void test_bt_usb_primary(void)
+{
+    UiStateInput in = base_input();
+    UiWifiForm f = valid_form();
+    UiWifiValidation v;
+    UiPrimaryView p;
+    UiBluetoothView bt;
+    UiUsbView us;
+
+    validate(f, &v);
+    memset(&bt, 0, sizeof(bt));
+    bt.ready = 1;
+    strcpy(bt.endpoint, "AABBCCDDEEFF");
+    memset(&us, 0, sizeof(us));
+    us.ready = 1;
+    us.state = UI_USB_ONE;
+    wcscpy(us.selected_serial, L"TESTUSB");
+
+    in.transport = TRANSPORT_MODE_BLUETOOTH;
+    ui_primary_view_full(&in, &v, NULL, &bt, &us, &p);
+    check(p.action == UI_ACT_CONNECT && wcscmp(p.label, L"连接蓝牙手机") == 0
+          && p.enabled && !p.blocked && p.guard[0] == 0,
+          "bluetooth ready + driver ready: connect enabled with method label");
+
+    in.driver_state = DRV_NOT_INSTALLED;
+    ui_primary_view_full(&in, &v, NULL, &bt, &us, &p);
+    check(!p.enabled && p.blocked && has(p.guard, L"驱动"),
+          "bluetooth: driver guard still gates connect");
+    in.driver_state = DRV_READY;
+
+    bt.ready = 0;
+    wcscpy(bt.guard, L"还没有已配对的手机；先在 Windows 设置里配对。");
+    ui_primary_view_full(&in, &v, NULL, &bt, &us, &p);
+    check(!p.enabled && p.blocked && has(p.guard, L"配对") && p.focus_field == UI_FIELD_NONE,
+          "bluetooth unpaired: blocked, guard points at Windows settings pairing");
+
+    wcscpy(bt.guard, L"手动蓝牙地址要填对：手动地址要 12 位十六进制字符，例如 AA:BB:CC:DD:EE:FF。");
+    bt.focus_manual = 1;
+    ui_primary_view_full(&in, &v, NULL, &bt, &us, &p);
+    check(!p.enabled && p.blocked && has(p.guard, L"手动蓝牙地址")
+          && p.focus_field == UI_FIELD_BT_MANUAL,
+          "bluetooth manual error: blocked and focus targets manual field");
+
+    in.has_error = 1;
+    bt.ready = 1;
+    bt.focus_manual = 0;
+    bt.guard[0] = 0;
+    ui_primary_view_full(&in, &v, NULL, &bt, &us, &p);
+    check(p.action == UI_ACT_RETRY && wcscmp(p.label, L"重新连接") == 0 && p.enabled,
+          "bluetooth error + ready: primary is enabled 重新连接");
+    in.has_error = 0;
+
+    in.transport = TRANSPORT_MODE_USB;
+    ui_primary_view_full(&in, &v, NULL, &bt, &us, &p);
+    check(p.action == UI_ACT_CONNECT && wcscmp(p.label, L"连接 USB 手机") == 0
+          && p.enabled && !p.blocked && p.guard[0] == 0,
+          "usb ready + driver ready: connect enabled with method label");
+
+    us.ready = 0;
+    us.state = UI_USB_MULTI;
+    wcscpy(us.guard, L"检测到多台手机，先选一台。");
+    ui_primary_view_full(&in, &v, NULL, &bt, &us, &p);
+    check(!p.enabled && p.blocked && has(p.guard, L"先选一台")
+          && p.focus_field == UI_FIELD_USB_DEVICE,
+          "usb multiple without selection: blocked and focus targets device list");
+
+    us.state = UI_USB_NO_ADB;
+    wcscpy(us.guard, L"电脑上还没有 ADB；USB 连接需要它。");
+    ui_primary_view_full(&in, &v, NULL, &bt, &us, &p);
+    check(!p.enabled && p.blocked && has(p.guard, L"ADB"),
+          "usb missing ADB: blocked with ADB reason");
+    us.state = UI_USB_UNAUTHORIZED;
+    wcscpy(us.guard, L"手机还没有允许这台电脑的 USB 调试。");
+    ui_primary_view_full(&in, &v, NULL, &bt, &us, &p);
+    check(!p.enabled && p.blocked && has(p.guard, L"允许"), "usb unauthorized: blocked with reason");
+    us.state = UI_USB_NO_DEVICE;
+    wcscpy(us.guard, L"没有发现开启 USB 调试的手机。");
+    ui_primary_view_full(&in, &v, NULL, &bt, &us, &p);
+    check(!p.enabled && p.blocked && has(p.guard, L"没有发现"), "usb no device: blocked with reason");
+    us.state = UI_USB_CHECKING;
+    wcscpy(us.guard, L"正在检查 USB 设备，稍等。");
+    ui_primary_view_full(&in, &v, NULL, &bt, &us, &p);
+    check(!p.enabled && p.blocked && has(p.guard, L"正在检查"), "usb checking: connect blocked while probing");
+
+    /* 运行态：蓝牙 / USB 的取消、断开与 Wi-Fi 同一套派生。 */
+    in = base_input();
+    in.transport = TRANSPORT_MODE_BLUETOOTH;
+    in.running = 1;
+    in.engine_state = ST_CONNECTING;
+    ui_primary_view_full(&in, &v, NULL, &bt, &us, &p);
+    check(p.action == UI_ACT_CANCEL && wcscmp(p.label, L"取消连接") == 0 && p.enabled,
+          "bluetooth connecting: primary is 取消连接");
+    in.engine_state = ST_STREAMING;
+    in.frames = 3;
+    ui_primary_view_full(&in, &v, NULL, &bt, &us, &p);
+    check(p.action == UI_ACT_DISCONNECT && wcscmp(p.label, L"断开连接") == 0 && p.enabled,
+          "bluetooth connected: primary is 断开连接");
+
+    in = base_input();
+    in.transport = TRANSPORT_MODE_USB;
+    in.running = 1;
+    in.engine_state = ST_HANDSHAKE;
+    ui_primary_view_full(&in, &v, NULL, &bt, &us, &p);
+    check(p.action == UI_ACT_CANCEL && wcscmp(p.label, L"取消连接") == 0 && p.enabled,
+          "usb handshake: primary is 取消连接");
+    in.engine_state = ST_STREAMING;
+    in.frames = 1;
+    ui_primary_view_full(&in, &v, NULL, &bt, &us, &p);
+    check(p.action == UI_ACT_DISCONNECT && wcscmp(p.label, L"断开连接") == 0 && p.enabled,
+          "usb connected: primary is 断开连接");
+}
+
+/* ---------------------------------------------------------------- 蓝牙 / USB 接力句与错误 */
+static void test_bt_usb_relay_error(void)
+{
+    UiStateInput in = base_input();
+    UiRelayView r;
+    UiErrorView e;
+
+    in.transport = TRANSPORT_MODE_BLUETOOTH;
+    ui_relay_view(&in, &r);
+    check(ui_main_state(&in) == UI_MAIN_IDLE && wcscmp(r.tag, L"等手机先开始") == 0
+          && wcscmp(r.title, L"手机先开始，电脑再连接。") == 0 && wcscmp(r.turn, L"手机") == 0
+          && has(r.next, L"蓝牙") && has(r.next, L"开始采集"),
+          "bluetooth idle: relay uses the shared phone-first sentence and BT next step");
+
+    in.transport = TRANSPORT_MODE_USB;
+    ui_relay_view(&in, &r);
+    check(wcscmp(r.title, L"手机先开始，电脑再连接。") == 0 && wcscmp(r.turn, L"手机") == 0
+          && has(r.next, L"USB 调试") && has(r.next, L"开始采集") && has(r.next, L"授权"),
+          "usb idle: relay next step mentions USB debugging and authorization");
+
+    in = base_input();
+    in.transport = TRANSPORT_MODE_BLUETOOTH;
+    in.running = 1;
+    in.engine_state = ST_CONNECTING;
+    ui_relay_view(&in, &r);
+    check(ui_main_state(&in) == UI_MAIN_CONNECTING && wcscmp(r.tag, L"正在连接") == 0
+          && wcscmp(r.title, L"正在连接蓝牙手机…") == 0
+          && has(r.next, L"蓝牙") && wcscmp(r.turn, L"电脑") == 0,
+          "bluetooth connecting: relay says it is connecting the BT phone");
+
+    in = base_input();
+    in.transport = TRANSPORT_MODE_USB;
+    in.running = 1;
+    in.engine_state = ST_CONNECTING;
+    ui_relay_view(&in, &r);
+    check(wcscmp(r.title, L"正在通过 USB 找手机…") == 0
+          && has(r.next, L"ADB") && has(r.next, L"USB 调试"),
+          "usb connecting: relay says it is finding the USB phone through ADB");
+
+    /* 错误下一步按当前方式给出，不把 Wi-Fi 的「地址」套到蓝牙 / USB 上。 */
+    in = base_input();
+    in.transport = TRANSPORT_MODE_BLUETOOTH;
+    in.has_error = 1;
+    ui_relay_view(&in, &r);
+    check(ui_main_state(&in) == UI_MAIN_ERROR && has(r.next, L"设置") && has(r.next, L"配对")
+          && has(r.next, L"重新连接") && !has(r.next, L"地址"),
+          "bluetooth error: relay next step points at system settings pairing, not an address");
+    in = base_input();
+    in.transport = TRANSPORT_MODE_USB;
+    in.has_error = 1;
+    ui_relay_view(&in, &r);
+    check(has(r.next, L"USB 调试") && has(r.next, L"重新连接") && !has(r.next, L"地址"),
+          "usb error: relay next step points at USB debugging, not an address");
+
+    /* 就地错误块：事实 / 原因 / 下一步；不带原始错误码或协议字段。 */
+    in = base_input();
+    ui_error_view(&in, &e);
+    check(has(e.fact, L"没有建立") && has(e.cause, L"手机") && has(e.next, L"重新连接"),
+          "error view wifi: fact / cause / retry next step");
+    in.transport = TRANSPORT_MODE_BLUETOOTH;
+    ui_error_view(&in, &e);
+    check(has(e.fact, L"蓝牙") && has(e.cause, L"配对") && has(e.next, L"设置"),
+          "error view bluetooth: fact / pairing cause / settings next step");
+    in.transport = TRANSPORT_MODE_USB;
+    ui_error_view(&in, &e);
+    check(has(e.fact, L"USB") && has(e.cause, L"USB 调试") && has(e.next, L"允许"),
+          "error view usb: fact / cable-or-debug cause / authorization next step");
+    {
+        static const wchar_t *raw[] = { L"WSA", L"TIMEOUT", L"ADB未就绪", L"错误码", L"error", L"http", L"端口" };
+        int t, k, clean = 1;
+        for (t = TRANSPORT_MODE_WIFI; t <= TRANSPORT_MODE_USB; t++) {
+            in = base_input();
+            in.transport = t;
+            ui_error_view(&in, &e);
+            for (k = 0; k < (int)(sizeof(raw) / sizeof(raw[0])); k++) {
+                if (has(e.fact, raw[k]) || has(e.cause, raw[k]) || has(e.next, raw[k])) clean = 0;
+            }
+        }
+        check(clean, "error view: main copy never carries raw error codes, HTTP or port fields");
+    }
+}
+
+/* ---------------------------------------------------------------- 只读摘要行 */
+static void test_lock_summary(void)
+{
+    UiStateInput in = base_input();
+    UiWifiForm f = valid_form();
+    UiWifiValidation v;
+    UiBluetoothView bt;
+    UiUsbView us;
+    UiSummaryRow rows[8];
+    int n, i;
+
+    validate(f, &v);
+    memset(&bt, 0, sizeof(bt));
+    memset(&us, 0, sizeof(us));
+    n = ui_lock_summary_rows(&in, &v, &bt, &us, rows, 8);
+    check(n == 4 && wcscmp(rows[0].label, L"手机地址") == 0
+          && wcscmp(rows[0].value, L"192.168.1.24") == 0
+          && wcscmp(rows[1].label, L"控制端口") == 0 && wcscmp(rows[1].value, L"8125") == 0
+          && wcscmp(rows[2].label, L"媒体端口") == 0 && wcscmp(rows[2].value, L"自动随机") == 0
+          && wcscmp(rows[3].label, L"采样率 · 缓冲") == 0
+          && wcscmp(rows[3].value, L"48 kHz · 60 ms") == 0,
+          "summary wifi: four rows keep address / port / media / rate-buffer");
+
+    f = valid_form();
+    wcscpy(f.media, L"5004");
+    f.rate = 16000;
+    f.buffer_ms = 120;
+    validate(f, &v);
+    n = ui_lock_summary_rows(&in, &v, &bt, &us, rows, 8);
+    check(n == 4 && wcscmp(rows[2].value, L"5004") == 0
+          && wcscmp(rows[3].value, L"16 kHz · 120 ms") == 0,
+          "summary wifi: fixed media port and 16 kHz / 120 ms are reflected");
+
+    in.transport = TRANSPORT_MODE_BLUETOOTH;
+    wcscpy(bt.target, L"书桌上的手机");
+    n = ui_lock_summary_rows(&in, &v, &bt, &us, rows, 8);
+    check(n == 1 && wcscmp(rows[0].label, L"已配对手机") == 0
+          && wcscmp(rows[0].value, L"书桌上的手机") == 0,
+          "summary bluetooth: only the paired device name is shown");
+    wcscpy(bt.target, L"AABBCCDDEEFF");
+    bt.manual = 1;
+    n = ui_lock_summary_rows(&in, &v, &bt, &us, rows, 8);
+    check(n == 1 && wcscmp(rows[0].label, L"手动蓝牙地址") == 0
+          && wcscmp(rows[0].value, L"AABBCCDDEEFF") == 0
+          && !has(rows[0].value, L"端口"),
+          "summary bluetooth: no port or address row leaks into the paired-device summary");
+    bt.manual = 0;
+
+    in.transport = TRANSPORT_MODE_USB;
+    us.ready = 1;
+    wcscpy(us.selected_serial, L"TESTUSB");
+    n = ui_lock_summary_rows(&in, &v, &bt, &us, rows, 8);
+    check(n == 1 && wcscmp(rows[0].label, L"USB 手机") == 0
+          && wcscmp(rows[0].value, L"TESTUSB") == 0,
+          "summary usb: only the chosen serial is shown");
+    {
+        int no_port = 1;
+        for (i = 0; i < n; i++)
+            if (has(rows[i].label, L"端口") || has(rows[i].value, L"端口")) no_port = 0;
+        check(no_port, "summary usb: USB never shows a port field");
+    }
+    check(ui_lock_summary_rows(&in, &v, &bt, &us, rows, 0) == 0,
+          "summary: zero-capacity caller gets zero rows");
+}
+
+/* ---------------------------------------------------------------- Wi-Fi 校验 */
+
+static void test_bt_address(void)
+{
+    wchar_t norm[16], err[128];
+    int ok;
+
+    ui_bt_address_validate(L"AABBCCDDEEFF", norm, 16, err, 128, &ok);
+    check(ok && wcscmp(norm, L"AABBCCDDEEFF") == 0 && err[0] == 0,
+          "bluetooth: plain 12 hex digits accepted as-is");
+    ui_bt_address_validate(L"aa:bb:cc:dd:ee:ff", norm, 16, err, 128, &ok);
+    check(ok && wcscmp(norm, L"AABBCCDDEEFF") == 0 && err[0] == 0,
+          "bluetooth: colon-separated address is accepted and normalized upper-case");
+    ui_bt_address_validate(L" AA-BB CC:DD-EE FF ", norm, 16, err, 128, &ok);
+    check(ok && wcscmp(norm, L"AABBCCDDEEFF") == 0,
+          "bluetooth: mixed separators and outer spaces are accepted");
+
+    ui_bt_address_validate(L"", norm, 16, err, 128, &ok);
+    check(!ok && err[0] != 0 && has(err, L"12") && has(err, L"蓝牙地址"),
+          "bluetooth: empty manual address rejected with inline error");
+    ui_bt_address_validate(L"   ", norm, 16, err, 128, &ok);
+    check(!ok && err[0] != 0, "bluetooth: whitespace-only manual address rejected");
+    ui_bt_address_validate(L"AABBCCDDEEF", norm, 16, err, 128, &ok);
+    check(!ok && has(err, L"12") && has(err, L"十六进制"),
+          "bluetooth: 11-digit address rejected and explains 12 hex digits");
+    ui_bt_address_validate(L"AABBCCDDEEFFF", norm, 16, err, 128, &ok);
+    check(!ok && err[0] != 0, "bluetooth: 13-digit address rejected");
+    ui_bt_address_validate(L"AABBCCDDEEFZ", norm, 16, err, 128, &ok);
+    check(!ok && err[0] != 0, "bluetooth: non-hex digit rejected");
+    ui_bt_address_validate(L"::::", norm, 16, err, 128, &ok);
+    check(!ok && err[0] != 0, "bluetooth: separators alone do not form an address");
+    ui_bt_address_validate(L"0xAABBCCDDEEFF", norm, 16, err, 128, &ok);
+    check(!ok && err[0] != 0, "bluetooth: 0x prefix is not accepted as a manual address");
+    ui_bt_address_validate(L"AA:BB:CC:DD:EE:FF", norm, 16, err, 128, &ok);
+    check(ok && wcscmp(norm, L"AABBCCDDEEFF") == 0,
+          "bluetooth: canonical colon form example from the UI is accepted");
+}
+
+/* ---------------------------------------------------------------- 蓝牙字段派生 */
+static void test_bluetooth_view(void)
+{
+    UiBtDevice devs[2];
+    UiBluetoothForm f;
+    UiBluetoothView v;
+
+    memset(devs, 0, sizeof(devs));
+    wcscpy(devs[0].name, L"书桌上的手机");
+    wcscpy(devs[0].address, L"AABBCCDDEE01");
+    wcscpy(devs[1].name, L"会议室的手机");
+    wcscpy(devs[1].address, L"AABBCCDDEE02");
+
+    memset(&f, 0, sizeof(f));
+    ui_bluetooth_view(&f, &v);
+    check(!v.ready && has(v.guard, L"还没有已配对") && has(v.guard, L"设置") && has(v.guard, L"配对"),
+          "bluetooth: no paired devices -> guard points to Windows settings pairing");
+    check(v.manual_error[0] == 0 && v.endpoint[0] == 0 && v.target[0] == 0,
+          "bluetooth: unpaired idle has no error, endpoint or target");
+
+    f.devices = devs;
+    f.count = 2;
+    wcscpy(f.selected, L"AABBCCDDEE02");
+    ui_bluetooth_view(&f, &v);
+    check(v.ready && v.guard[0] == 0 && wcscmp(v.target, L"会议室的手机") == 0
+          && strcmp(v.endpoint, "AABBCCDDEE02") == 0 && !v.focus_manual,
+          "bluetooth: selected paired device is ready with its name and address");
+
+    f.selected[0] = 0;
+    ui_bluetooth_view(&f, &v);
+    check(!v.ready && has(v.guard, L"先选一台已配对"),
+          "bluetooth: paired devices but none selected -> asks to choose");
+    wcscpy(f.selected, L"112233445566");
+    ui_bluetooth_view(&f, &v);
+    check(!v.ready && v.guard[0] != 0 && v.endpoint[0] == 0,
+          "bluetooth: selection absent from the paired list is refused");
+
+    /* 手动地址：只在高级开关打开时生效，也不要求先有已配对设备。 */
+    memset(&f, 0, sizeof(f));
+    f.manual = 1;
+    wcscpy(f.manual_text, L"aa:bb:cc:dd:ee:ff");
+    ui_bluetooth_view(&f, &v);
+    check(v.ready && v.manual_ok && wcscmp(v.manual_normalized, L"AABBCCDDEEFF") == 0
+          && strcmp(v.endpoint, "AABBCCDDEEFF") == 0 && v.manual_error[0] == 0
+          && wcscmp(v.target, L"AABBCCDDEEFF") == 0,
+          "bluetooth: valid manual address works without paired devices");
+
+    wcscpy(f.manual_text, L"XYZ");
+    ui_bluetooth_view(&f, &v);
+    check(!v.ready && v.manual_error[0] != 0 && v.focus_manual
+          && has(v.guard, L"手动蓝牙地址") && has(v.guard, L"填对"),
+          "bluetooth: invalid manual address blocks with inline error and focus target");
+
+    /* 非手动时，高级里残留的非法文本不得出现或拦住已配对选择。 */
+    memset(&f, 0, sizeof(f));
+    f.devices = devs;
+    f.count = 2;
+    wcscpy(f.selected, L"AABBCCDDEE01");
+    f.manual = 0;
+    wcscpy(f.manual_text, L"not-an-address");
+    ui_bluetooth_view(&f, &v);
+    check(v.ready && v.guard[0] == 0 && v.manual_error[0] == 0 && !v.focus_manual,
+          "bluetooth: stale manual text is ignored while paired-device mode is active");
+
+    devs[0].name[0] = 0;
+    ui_bluetooth_view(&f, &v);
+    check(v.ready && wcscmp(v.target, L"AABBCCDDEE01") == 0,
+          "bluetooth: empty device name falls back to its address");
+}
+
+/* ---------------------------------------------------------------- USB 状态派生 */
+static void test_usb_view(void)
+{
+    UiUsbProbe p;
+    UiUsbForm f;
+    UiUsbView v;
+
+    memset(&p, 0, sizeof(p));
+    memset(&f, 0, sizeof(f));
+    f.probe = NULL;
+    ui_usb_view(&f, &v);
+    check(!v.ready && v.state == UI_USB_UNCHECKED && v.guard[0] != 0,
+          "usb: no probe yet -> unchecked and blocked");
+
+    f.probe = &p;
+    p.checking = 1;
+    ui_usb_view(&f, &v);
+    check(!v.ready && v.state == UI_USB_CHECKING && has(v.guard, L"正在检查")
+          && has(v.title, L"正在检查"),
+          "usb: checking blocks connect and says it is checking");
+
+    p.checking = 0;
+    p.adb_available = 0;
+    ui_usb_view(&f, &v);
+    check(!v.ready && v.state == UI_USB_NO_ADB && has(v.guard, L"ADB")
+          && has(v.title, L"还没有 ADB") && has(v.detail, L"Platform-Tools")
+          && has(v.detail, L"adb.exe") && v.detail[0] != 0,
+          "usb: missing ADB has its own explanation and next step");
+
+    memset(&p, 0, sizeof(p));
+    p.adb_available = 1;
+    p.saw_unauthorized = 1;
+    ui_usb_view(&f, &v);
+    check(!v.ready && v.state == UI_USB_UNAUTHORIZED && has(v.title, L"还没有允许")
+          && has(v.detail, L"允许 USB 调试") && has(v.detail, L"解锁"),
+          "usb: unauthorized device has its own explanation and next step");
+
+    p.saw_unauthorized = 0;
+    ui_usb_view(&f, &v);
+    check(!v.ready && v.state == UI_USB_NO_DEVICE && has(v.title, L"没有发现")
+          && has(v.detail, L"USB 调试") && has(v.detail, L"数据线"),
+          "usb: no device has its own explanation and next step");
+
+    /* 单台：自动选中，不需要用户再选。 */
+    memset(&p, 0, sizeof(p));
+    p.adb_available = 1;
+    p.count = 1;
+    wcscpy(p.serials[0], L"TESTUSB");
+    f.selected[0] = 0;
+    ui_usb_view(&f, &v);
+    check(v.ready && v.state == UI_USB_ONE && v.guard[0] == 0
+          && wcscmp(v.selected_serial, L"TESTUSB") == 0
+          && has(v.detail, L"TESTUSB") && has(v.title, L"已找到 1 台"),
+          "usb: single authorized device is auto-selected and ready");
+
+    /* 多台：必须选中列表里的序列号。 */
+    p.count = 2;
+    wcscpy(p.serials[1], L"SER-B");
+    f.selected[0] = 0;
+    ui_usb_view(&f, &v);
+    check(!v.ready && v.state == UI_USB_MULTI && has(v.guard, L"先选一台"),
+          "usb: multiple devices without a selection -> asks to choose serial");
+    wcscpy(f.selected, L"SER-B");
+    ui_usb_view(&f, &v);
+    check(v.ready && v.state == UI_USB_MULTI && v.guard[0] == 0
+          && wcscmp(v.selected_serial, L"SER-B") == 0,
+          "usb: selected serial from the list is used for connect");
+    wcscpy(f.selected, L"SER-OLD");
+    ui_usb_view(&f, &v);
+    check(!v.ready && v.guard[0] != 0 && v.selected_serial[0] == 0,
+          "usb: stale serial selection is refused");
+
+    /* 多于容量时只按前 UI_USB_MAX_DEVICES 台处理，不越界。 */
+    p.count = 999;
+    wcscpy(f.selected, L"NO-SUCH");
+    ui_usb_view(&f, &v);
+    check(!v.ready && v.state == UI_USB_MULTI && v.guard[0] != 0,
+          "usb: oversized probe result is clamped and cannot fake readiness");
+}
+
+/* ---------------------------------------------------------------- 通道 / 主表 */
+
 int main(void)
 {
     printf("== ui_model: main state / relay ==\n");
@@ -1320,6 +1771,17 @@ int main(void)
     test_direct_states_and_primary();
     printf("\n== ui_model: driver states / connection gate ==\n");
     test_driver_states();
+    printf("\n== ui_model: Bluetooth address validation ==\n");
+    test_bt_address();
+    printf("\n== ui_model: Bluetooth / USB views ==\n");
+    test_bluetooth_view();
+    test_usb_view();
+    printf("\n== ui_model: read-only lock summary rows ==\n");
+    test_lock_summary();
+    printf("\n== ui_model: Bluetooth / USB primary ==\n");
+    test_bt_usb_primary();
+    printf("\n== ui_model: Bluetooth / USB relay and error copy ==\n");
+    test_bt_usb_relay_error();
     printf("\n== ui_model: Wi-Fi validation ==\n");
     test_wifi_validation();
     printf("\n== ui_model: channel / meters ==\n");

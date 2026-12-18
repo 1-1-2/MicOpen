@@ -26,6 +26,7 @@ typedef struct {
     /* 接入栏交互区 */
     RECT seg_trans[4];
     RECT ed_host, ed_port, ed_media;
+    RECT ed_bt;                  /* 蓝牙高级：手动 12 位地址输入框 */
     RECT ed_ssid, ed_pass, btn_pass;
     RECT adapter_rows[8];
     int  adapter_row_count;
@@ -33,6 +34,25 @@ typedef struct {
     RECT seg_rate[3], seg_buf[3];
     RECT btn_conn;
     RECT btn_error_diag;
+    RECT lock_box;               /* 蓝牙 / USB 连接期间只读摘要框 */
+    RECT err_box;                /* 蓝牙 / USB / Wi-Fi 就地错误块 */
+
+    /* 蓝牙 / USB 接入字段（仅空闲且当前方式时有效） */
+    RECT btn_bt_manual;          /* 高级：「改用手动输入 12 位蓝牙地址」 */
+    RECT btn_bt_recheck;
+    RECT btn_bt_settings;
+    RECT bt_dev[UI_BT_MAX_PAIRED];
+    int  bt_dev_count;
+    RECT bt_notice;              /* 未配对提示块 */
+    RECT bt_list_hint;
+    RECT bt_adv_hint;
+    RECT usb_notice;             /* USB 状态块（标题 + 说明 + 操作） */
+    RECT btn_usb_recheck;
+    RECT btn_usb_help;
+    RECT usb_dev[UI_USB_MAX_DEVICES];
+    int  usb_dev_count;
+    RECT usb_hint;
+    RECT usb_help_body;          /* 「准备 ADB（只需一次）」 */
 
     /* 通道栏交互区 */
     RECT slider;
@@ -75,5 +95,9 @@ int  ui_direct_adapter_count(void);
 int  ui_direct_selected_index(void);
 void ui_direct_adapter_get(int index, UiDirectAdapter *out);
 void ui_current_direct_summary(UiDirectSummary *out, const char *local_ipv4);
+void ui_current_bt_view(UiBluetoothView *out);
+void ui_current_usb_view(UiUsbView *out);
+void ui_current_error_view(UiErrorView *out);
+int  ui_current_lock_summary(UiSummaryRow *rows, int capacity);
 
 #endif /* MICLINK_UI_LAYOUT_H */

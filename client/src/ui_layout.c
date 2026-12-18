@@ -64,6 +64,10 @@ static void layout_once(void)
     UiOutputView ov;
     UiPrimaryView pv;
     UiMonitorView mv;
+    UiBluetoothView bt;
+    UiUsbView usb;
+    UiErrorView errv;
+    UiSummaryRow srows[8];
 
     empty_rects();
     if (console_bottom < console_top) console_bottom = console_top;
@@ -105,9 +109,11 @@ static void layout_once(void)
     ui_state_input(&st);
     ui_current_wifi_validation(&wifi);
     ui_current_direct_validation(&dv);
+    ui_current_bt_view(&bt);
+    ui_current_usb_view(&usb);
     ui_channel_view(&st, ui_meter_phone_db(), ui_meter_signal_db(), ui_meter_peak_db(), &cv);
     ui_output_view(&st, &ov);
-    ui_primary_view(&st, &wifi, &dv, &pv);
+    ui_primary_view_full(&st, &wifi, &dv, &bt, &usb, &pv);
     ui_monitor_view(&st, &g_ui.mon, &mv);
 
     /* ---------------- 01 接入 ---------------- */
@@ -178,10 +184,20 @@ static void layout_once(void)
                 /* 连接期间只读摘要（4 行，与 Wi-Fi 摘要同高） */
                 dy += sd(150) + sd(6) + sd(22) + sd(4);
             }
-        } else if (g_ui.transport != TRANSPORT_MODE_WIFI) {
-            /* 其他方式由后续票接入：只留诚实占位，不画假字段。 */
-            dy += sd(92);
-        } else if (!g_ui.running) {
+        } else if (g_ui.running) {
+            if (g_ui.transport == TRANSPORT_MODE_WIFI) {
+                dy += sd(150) + sd(6) + sd(22) + sd(4);
+            } else {
+                /* 蓝牙 / USB 连接期间只读摘要：只列当前方式真正用到的字段 */
+                int rows_n = ui_current_lock_summary(srows, 8);
+                int box_h;
+                if (rows_n < 1) rows_n = 1;
+                if (rows_n > 8) rows_n = 8;
+                box_h = sd(38) + rows_n * sd(28);
+                g_lo.lock_box = R4(in_l, dy, in_r, dy + box_h);
+                dy += box_h + sd(6) + sd(22) + sd(4);
+            }
+        } else if (g_ui.transport == TRANSPORT_MODE_WIFI) {
             /* 手机地址（主输入） */
             dy += sd(22);
             g_lo.ed_host = R4(in_l, dy, in_r, dy + sd(38));
@@ -220,16 +236,139 @@ static void layout_once(void)
                 }
                 dy += sd(20) + sd(4);          /* 启动条件说明 */
             }
+        } else if (g_ui.transport == TRANSPORT_MODE_BLUETOOTH) {
+            if (g_ui.bt_count <= 0) {
+                const wchar_t *body =
+                    L"先到 Windows 设置 › 蓝牙和其他设备里把手机配对，再回来连接。MicLink 不会替你配对。";
+                int body_h = ui_text_wrap_h(body, inner - sd(24), 14, FW_NORMAL, 0);
+                int h = sd(10) + sd(22) + body_h + sd(8) + sd(30) + sd(10);
+                int bx = in_l + sd(12);
+                int by = dy + sd(10) + sd(22) + body_h + sd(8);
+                int bw;
+                g_lo.bt_notice = R4(in_l, dy, in_r, dy + h);
+                bw = ui_measure_text(L"打开蓝牙设置", ui_font(14, FW_SEMIBOLD, 0)) + sd(24);
+                g_lo.btn_bt_settings = R4(bx, by, bx + bw, by + sd(30));
+                bx += bw + sd(8);
+                bw = ui_measure_text(L"重新检查", ui_font(14, FW_SEMIBOLD, 0)) + sd(24);
+                g_lo.btn_bt_recheck = R4(bx, by, bx + bw, by + sd(30));
+                dy += h + sd(8);
+            } else {
+                int n = g_ui.bt_count, i;
+                if (n > UI_BT_MAX_PAIRED) n = UI_BT_MAX_PAIRED;
+                dy += sd(22);                     /* 标签行 */
+                for (i = 0; i < n; i++)
+                    g_lo.bt_dev[i] = R4(in_l, dy + i * sd(30), in_r,
+                                        dy + i * sd(30) + sd(28));
+                g_lo.bt_dev_count = n;
+                dy += n * sd(30) + sd(4);
+                {
+                    const wchar_t *lh = g_ui.bt_manual
+                        ? L"列表里没有手机时，先在系统设置里配对并打开蓝牙。现在会使用下面的手动地址。"
+                        : L"列表里没有手机时，先在系统设置里配对并打开蓝牙。";
+                    int hh = ui_text_wrap_h(lh, inner, 14, FW_NORMAL, 0);
+                    int bw;
+                    g_lo.bt_list_hint = R4(in_l, dy, in_r, dy + hh);
+                    dy += hh + sd(6);
+                    bw = ui_measure_text(L"重新检查", ui_font(14, FW_SEMIBOLD, 0)) + sd(12);
+                    g_lo.btn_bt_recheck = R4(in_l, dy, in_l + bw, dy + sd(24));
+                    dy += sd(24) + sd(6);
+                }
+            }
+
+            /* 更多连接设置：手动 12 位地址只在这里，默认仍从已配对设备里选 */
+            g_lo.btn_adv = R4(in_l, dy, in_r, dy + sd(28));
+            dy += sd(28) + sd(4);
+            if (g_ui.advanced_open) {
+                g_lo.btn_bt_manual = R4(in_l, dy, in_r, dy + sd(28));
+                dy += sd(28) + sd(6);
+                if (g_ui.bt_manual) {
+                    dy += sd(22);
+                    g_lo.ed_bt = R4(in_l, dy, in_r, dy + sd(38));
+                    dy += sd(38) + sd(4);
+                    if (bt.manual_error[0]) {
+                        int eh = ui_text_wrap_h(bt.manual_error, inner, 14, FW_NORMAL, 0);
+                        dy += eh + sd(4);
+                    } else dy += sd(2);
+                }
+                {
+                    const wchar_t *ah =
+                        L"平时从已配对设备里选就好。只有列表里找不到时，才需要手动地址。";
+                    int ahh = ui_text_wrap_h(ah, inner, 14, FW_NORMAL, 0);
+                    g_lo.bt_adv_hint = R4(in_l, dy, in_r, dy + ahh);
+                    dy += ahh + sd(6);
+                }
+            }
+        } else if (g_ui.transport == TRANSPORT_MODE_USB) {
+            if (usb.state == UI_USB_MULTI) {
+                int n = g_ui.usb_probe.count, i;
+                if (n < 0) n = 0;
+                if (n > UI_USB_MAX_DEVICES) n = UI_USB_MAX_DEVICES;
+                dy += sd(22);                     /* 标签行 */
+                for (i = 0; i < n; i++)
+                    g_lo.usb_dev[i] = R4(in_l, dy + i * sd(30), in_r,
+                                         dy + i * sd(30) + sd(28));
+                g_lo.usb_dev_count = n;
+                dy += n * sd(30) + sd(4);
+                {
+                    int hh = ui_text_wrap_h(usb.detail, inner, 14, FW_NORMAL, 0);
+                    int bw;
+                    g_lo.usb_hint = R4(in_l, dy, in_r, dy + hh);
+                    dy += hh + sd(8);
+                    bw = ui_measure_text(L"重新检查", ui_font(14, FW_SEMIBOLD, 0)) + sd(24);
+                    g_lo.btn_usb_recheck = R4(in_l, dy, in_l + bw, dy + sd(30));
+                    dy += sd(30) + sd(8);
+                }
+            } else {
+                int has_actions = usb.state != UI_USB_CHECKING;
+                int body_h = ui_text_wrap_h(usb.detail, inner - sd(24), 14, FW_NORMAL, 0);
+                int h = sd(10) + sd(22) + body_h + (has_actions ? sd(8) + sd(30) : 0) + sd(10);
+                int bx = in_l + sd(12);
+                int by = dy + sd(10) + sd(22) + body_h + sd(8);
+                g_lo.usb_notice = R4(in_l, dy, in_r, dy + h);
+                if (usb.state == UI_USB_NO_ADB) {
+                    int bw = ui_measure_text(L"重新检查", ui_font(14, FW_SEMIBOLD, 0)) + sd(24);
+                    g_lo.btn_usb_recheck = R4(bx, by, bx + bw, by + sd(30));
+                    bx += bw + sd(8);
+                    bw = ui_measure_text(L"怎么准备 ADB", ui_font(14, FW_SEMIBOLD, 0)) + sd(24);
+                    g_lo.btn_usb_help = R4(bx, by, bx + bw, by + sd(30));
+                } else if (has_actions) {
+                    int bw = ui_measure_text(L"重新检查", ui_font(14, FW_SEMIBOLD, 0)) + sd(24);
+                    g_lo.btn_usb_recheck = R4(bx, by, bx + bw, by + sd(30));
+                }
+                dy += h + sd(8);
+                if (usb.state == UI_USB_NO_ADB && g_ui.usb_help_open) {
+                    static const wchar_t *help =
+                        L"1. 下载 Google Platform-Tools 的 Windows 版，解压到一个完整目录，不要挪走里面的 DLL。\n"
+                        L"2. 把目录加入 PATH；或者把 adb.exe 和配套 DLL 放到 MicLink 同目录。\n"
+                        L"3. 回到这里点「重新检查」。";
+                    int th = ui_text_wrap_h(help, inner - sd(20), 14, FW_NORMAL, 0);
+                    int hh = sd(10) + sd(20) + th + sd(10);
+                    g_lo.usb_help_body = R4(in_l, dy, in_r, dy + hh);
+                    dy += hh + sd(8);
+                }
+            }
         } else {
-            /* 连接期间只读摘要 */
-            dy += sd(150) + sd(6) + sd(22) + sd(4);
+            dy += sd(92);
         }
 
         if (!g_ui.running && st.has_error) {
-            int card_h = g_ui.transport == TRANSPORT_MODE_DIRECT ? sd(150) : sd(118);
-            g_lo.btn_error_diag = R4(in_l + sd(12), dy + card_h - sd(30),
-                                     in_l + sd(92), dy + card_h - sd(8));
-            dy += card_h + sd(8);
+            if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
+                g_lo.btn_error_diag = R4(in_l + sd(12), dy + sd(150) - sd(30),
+                                         in_l + sd(92), dy + sd(150) - sd(8));
+                dy += sd(150) + sd(8);
+            } else {
+                int ew = inner - sd(24);
+                int fh, ch, nh, eh;
+                ui_current_error_view(&errv);
+                fh = ui_text_wrap_h(errv.fact, ew, 14, FW_NORMAL, 0);
+                ch = ui_text_wrap_h(errv.cause, ew, 14, FW_NORMAL, 0);
+                nh = ui_text_wrap_h(errv.next, ew, 14, FW_NORMAL, 0);
+                eh = sd(8) + sd(22) + fh + sd(2) + ch + sd(2) + nh + sd(6) + sd(24) + sd(4);
+                g_lo.err_box = R4(in_l, dy, in_r, dy + eh);
+                g_lo.btn_error_diag = R4(in_l + sd(12), dy + eh - sd(28),
+                                         in_l + sd(92), dy + eh - sd(4));
+                dy += eh + sd(8);
+            }
         }
 
         /* 唯一主操作 */
@@ -422,6 +561,22 @@ int ui_hit_test(int x, int y)
         for (i = 0; i < 3; i++)
             if (!IsRectEmpty(&g_lo.seg_buf[i]) && PtInRect(&g_lo.seg_buf[i], p))
                 return ID_BUF0 + i;
+        if (!IsRectEmpty(&g_lo.btn_bt_manual) && PtInRect(&g_lo.btn_bt_manual, p))
+            return ID_BT_MANUAL;
+        if (!IsRectEmpty(&g_lo.btn_bt_recheck) && PtInRect(&g_lo.btn_bt_recheck, p))
+            return ID_BT_RECHECK;
+        if (!IsRectEmpty(&g_lo.btn_bt_settings) && PtInRect(&g_lo.btn_bt_settings, p))
+            return ID_BT_OPEN_SETTINGS;
+        if (!IsRectEmpty(&g_lo.btn_usb_recheck) && PtInRect(&g_lo.btn_usb_recheck, p))
+            return ID_USB_RECHECK;
+        if (!IsRectEmpty(&g_lo.btn_usb_help) && PtInRect(&g_lo.btn_usb_help, p))
+            return ID_USB_HELP;
+        for (i = 0; i < g_lo.bt_dev_count && i < UI_BT_MAX_PAIRED; i++)
+            if (!IsRectEmpty(&g_lo.bt_dev[i]) && PtInRect(&g_lo.bt_dev[i], p))
+                return ID_BT_DEV0 + i;
+        for (i = 0; i < g_lo.usb_dev_count && i < UI_USB_MAX_DEVICES; i++)
+            if (!IsRectEmpty(&g_lo.usb_dev[i]) && PtInRect(&g_lo.usb_dev[i], p))
+                return ID_USB_DEV0 + i;
     }
 
     if (!IsRectEmpty(&g_lo.slider)) {

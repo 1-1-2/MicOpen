@@ -1319,10 +1319,61 @@ static void test_join_session_engine_failure_rollback(void)
     WSACleanup();
 }
 
+/* ------------------------------------------------ USB ADB 探测输出解析 */
+static void test_usb_probe_parse(void)
+{
+    TransportUsbProbe p;
+    char big[8192];
+    int i;
+
+    printf("\n== architecture: USB ADB device probe parser ==\n");
+
+    transport_parse_adb_devices("List of devices attached\r\nTESTUSB\tdevice\r\n", &p);
+    check(p.adb_available == 1 && p.count == 1 && p.saw_unauthorized == 0
+          && strcmp(p.serials[0], "TESTUSB") == 0,
+          "01 adb probe: single authorized device parsed");
+
+    transport_parse_adb_devices("List of devices attached\nPHONE1\tunauthorized\n", &p);
+    check(p.adb_available == 1 && p.count == 0 && p.saw_unauthorized == 1,
+          "02 adb probe: unauthorized device is reported separately from no device");
+
+    transport_parse_adb_devices(
+        "List of devices attached\r\nSER-A\tdevice\r\nSER-B\tunauthorized\r\nOFFLINE1\toffline\r\n", &p);
+    check(p.adb_available == 1 && p.count == 1 && strcmp(p.serials[0], "SER-A") == 0
+          && p.saw_unauthorized == 1,
+          "03 adb probe: authorized device listed, unauthorized flagged, offline ignored");
+
+    transport_parse_adb_devices(
+        "* daemon not running; starting now at tcp:5037\n* daemon started successfully\n"
+        "List of devices attached\nABC.123_xy-z\tdevice\n", &p);
+    check(p.adb_available == 1 && p.count == 1 && strcmp(p.serials[0], "ABC.123_xy-z") == 0,
+          "04 adb probe: daemon banner lines ignored and valid serial characters accepted");
+
+    transport_parse_adb_devices("List of devices attached\r\nbad$serial\tdevice\r\nno-tab-line\r\n", &p);
+    check(p.adb_available == 1 && p.count == 0 && p.saw_unauthorized == 0,
+          "05 adb probe: malformed lines and illegal serial characters ignored");
+
+    transport_parse_adb_devices("", &p);
+    check(p.adb_available == 1 && p.count == 0 && p.saw_unauthorized == 0,
+          "06 adb probe: empty output means ADB worked but no device is attached");
+
+    big[0] = 0;
+    for (i = 0; i < 20; i++) {
+        char line[64];
+        snprintf(line, sizeof(line), "SER%02d\tdevice\n", i);
+        strcat(big, line);
+    }
+    transport_parse_adb_devices(big, &p);
+    check(p.count == TRANSPORT_USB_MAX_DEVICES && strcmp(p.serials[0], "SER00") == 0
+          && strcmp(p.serials[TRANSPORT_USB_MAX_DEVICES - 1], "SER15") == 0,
+          "07 adb probe: device list is bounded by its fixed capacity");
+}
+
 int main(void)
 {
     printf("== architecture: transport capability handoff ==\n");
     test_transport_mapping();
+    test_usb_probe_parse();
     printf("\n== architecture: engine launch sheet ==\n");
     test_launch_sheet();
     test_engine_thread_lifecycle();

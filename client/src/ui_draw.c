@@ -871,6 +871,246 @@ static void draw_method_tabs(HDC dc, int in_l, int in_r, int top, int h)
     ui_stroke_round(dc, frame, sd(6), g_th.line_2, 255, 1);
 }
 
+/* 蓝牙 / USB 连接期间的只读摘要（Wi-Fi 与无线直连各有自己的四行摘要）。 */
+static void draw_compact_lock_summary(HDC dc)
+{
+    RECT box = g_lo.lock_box;
+    UiSummaryRow rows[8];
+    int i, real_n, n;
+    int x = box.left + sd(12), y = box.top + sd(8);
+    int lx, vx;
+    memset(rows, 0, sizeof(rows));
+    real_n = ui_current_lock_summary(rows, 8);
+    n = real_n;
+    if (n < 1) n = 1;
+    if (n > 8) n = 8;
+    ui_fill_round(dc, box, sd(6), g_th.paper_hi, 255);
+    ui_stroke_round(dc, box, sd(6), g_th.line, 255, 1);
+    ui_text(dc, (RECT){ x, y, box.right - sd(10), y + sd(18) }, L"连接期间只读",
+            ui_font(12, FW_NORMAL, 0), g_th.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    y += sd(20);
+    ui_fill_round(dc, (RECT){ x, y, box.right - sd(12), y + 1 }, 0, g_th.line, 255);
+    y += sd(2);
+    lx = x; vx = x + sd(88);
+    for (i = 0; i < n; i++) {
+        int ry = y + i * sd(28);
+        if (i < real_n) {
+            ui_text(dc, (RECT){ lx, ry, vx - sd(6), ry + sd(28) }, rows[i].label,
+                    ui_font(14, FW_NORMAL, 0), g_th.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            ui_text(dc, (RECT){ vx, ry, box.right - sd(12), ry + sd(28) }, rows[i].value,
+                    ui_font(14, FW_SEMIBOLD, 1), g_th.ink,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+        if (i < n - 1)
+            ui_fill_round(dc, (RECT){ x, ry + sd(28), box.right - sd(12), ry + sd(29) },
+                          0, g_th.line, 255);
+    }
+}
+
+/* ---- 蓝牙 / USB 接入小部件 ---- */
+static int draw_eq_ascii(const wchar_t *w, const char *a)
+{
+    int i;
+    if (!w || !a) return 0;
+    for (i = 0; w[i] || a[i]; i++)
+        if ((unsigned char)w[i] != (unsigned char)a[i]) return 0;
+    return 1;
+}
+
+static void draw_notice_text(HDC dc, RECT box, const wchar_t *title, const wchar_t *body,
+                             int warn, int moss_bar)
+{
+    int tx = box.left + sd(12);
+    int bw = (box.right - box.left) - sd(24);
+    COLORREF bg = warn ? g_th.bad_bg : g_th.paper_hi;
+    COLORREF bar = warn ? g_th.bad : (moss_bar ? g_th.moss : g_th.line_2);
+    ui_fill_round(dc, box, sd(4), bg, 255);
+    ui_fill_round(dc, (RECT){ box.left, box.top, box.left + sd(2), box.bottom }, 0, bar, 255);
+    ui_text(dc, (RECT){ tx, box.top + sd(10), box.right - sd(12), box.top + sd(32) }, title,
+            ui_font(14, FW_SEMIBOLD, 0), g_th.ink,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    {
+        int h = ui_text_wrap_h(body, bw, 14, FW_NORMAL, 0);
+        ui_text(dc, (RECT){ tx, box.top + sd(32), box.right - sd(12), box.top + sd(32) + h },
+                body, ui_font(14, FW_NORMAL, 0), g_th.ink_2,
+                DT_LEFT | DT_TOP | DT_WORDBREAK);
+    }
+}
+
+static void draw_radio_row(HDC dc, RECT r, const wchar_t *label, int selected,
+                           int hovered, int mono)
+{
+    int cy = (r.top + r.bottom) / 2;
+    RECT dot = { r.left + sd(4), cy - sd(7), r.left + sd(18), cy + sd(7) };
+    int tx = r.left + sd(26);
+    if (selected) ui_fill_round(dc, r, sd(4), g_th.paper_hi, 255);
+    else if (hovered) ui_fill_round(dc, r, sd(4), g_th.paper_low, 255);
+    ui_stroke_round(dc, dot, sd(7), selected ? g_th.clay : g_th.line_2, 255, 1);
+    if (selected) {
+        RECT in = { dot.left + sd(4), dot.top + sd(4), dot.right - sd(4), dot.bottom - sd(4) };
+        ui_fill_round(dc, in, sd(3), g_th.clay, 255);
+    }
+    ui_text(dc, (RECT){ tx, r.top, r.right - sd(6), r.bottom }, label,
+            ui_font(14, selected ? FW_SEMIBOLD : FW_NORMAL, mono), g_th.ink,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+}
+
+static void draw_check_row(HDC dc, RECT r, const wchar_t *label, int on, int hovered)
+{
+    int cy = (r.top + r.bottom) / 2;
+    RECT box = { r.left, cy - sd(8), r.left + sd(16), cy + sd(8) };
+    if (hovered) ui_fill_round(dc, r, sd(4), g_th.paper_low, 255);
+    ui_stroke_round(dc, box, sd(3), on ? g_th.clay : g_th.line_2, 255, 1);
+    if (on) {
+        ui_fill_round(dc, box, sd(3), g_th.clay, 255);
+        ui_icon(dc, box, IC_CHECK, RGB(0xFF, 0xF8, 0xEF), 2);
+    }
+    ui_text(dc, (RECT){ box.right + sd(8), r.top, r.right, r.bottom }, label,
+            ui_font(14, FW_NORMAL, 0), g_th.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+}
+
+static void draw_bt_access(HDC dc, const UiBluetoothView *bt, int in_l, int in_r, int inner)
+{
+    HFONT body = ui_font(14, FW_NORMAL, 0);
+    HFONT cap = ui_font(12, FW_NORMAL, 0);
+    if (g_ui.bt_count <= 0) {
+        draw_notice_text(dc, g_lo.bt_notice, L"还没有已配对的手机",
+            L"先到 Windows 设置 › 蓝牙和其他设备里把手机配对，再回来连接。MicLink 不会替你配对。",
+            1, 0);
+        draw_button04(dc, g_lo.btn_bt_settings, L"打开蓝牙设置", BTN04_SECONDARY, 1,
+                      g_ui.hover == ID_BT_OPEN_SETTINGS, 14);
+        draw_button04(dc, g_lo.btn_bt_recheck, L"重新检查", BTN04_SECONDARY, 1,
+                      g_ui.hover == ID_BT_RECHECK, 14);
+    } else {
+        int i, n = g_lo.bt_dev_count;
+        int top = g_lo.bt_dev[0].top - sd(22);
+        ui_text(dc, (RECT){ in_l, top, in_l + sd(140), top + sd(22) }, L"已配对的手机",
+                body, g_th.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        ui_text(dc, (RECT){ in_l, top, in_r, top + sd(22) }, L"来自 Windows 蓝牙设备",
+                cap, g_th.ink_3, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        for (i = 0; i < n && i < UI_BT_MAX_PAIRED; i++) {
+            wchar_t label[256];
+            int sel = !g_ui.bt_manual
+                      && draw_eq_ascii(g_ui.form_bt_addr, g_ui.bt_devices[i].address);
+            if (g_ui.bt_devices[i].name[0]) {
+                wcsncpy(label, g_ui.bt_devices[i].name, 255);
+                label[255] = 0;
+            } else {
+                int k = 0;
+                const char *a = g_ui.bt_devices[i].address;
+                for (; a[k] && k < 255; k++) label[k] = (wchar_t)(unsigned char)a[k];
+                label[k] = 0;
+            }
+            draw_radio_row(dc, g_lo.bt_dev[i], label, sel, g_ui.hover == ID_BT_DEV0 + i, 0);
+        }
+        {
+            const wchar_t *lh = g_ui.bt_manual
+                ? L"列表里没有手机时，先在系统设置里配对并打开蓝牙。现在会使用下面的手动地址。"
+                : L"列表里没有手机时，先在系统设置里配对并打开蓝牙。";
+            int h = ui_text_wrap_h(lh, inner, 14, FW_NORMAL, 0);
+            ui_text(dc, (RECT){ in_l, g_lo.bt_list_hint.top, in_r, g_lo.bt_list_hint.top + h },
+                    lh, body, g_th.ink_3, DT_LEFT | DT_TOP | DT_WORDBREAK);
+        }
+        ui_text(dc, g_lo.btn_bt_recheck, L"重新检查", ui_font(14, FW_SEMIBOLD, 0),
+                g_ui.hover == ID_BT_RECHECK ? g_th.ink : g_th.clay_ink,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    /* 更多连接设置 */
+    if (g_ui.hover == ID_ADV) ui_fill_round(dc, g_lo.btn_adv, sd(4), g_th.paper_low, 255);
+    ui_text(dc, g_lo.btn_adv, L"更多连接设置", ui_font(14, FW_SEMIBOLD, 0), g_th.ink_2,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    ui_text(dc, g_lo.btn_adv, g_ui.advanced_open ? L"−" : L"+", ui_font(16, FW_NORMAL, 0),
+            g_th.ink_2, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    if (g_ui.advanced_open) {
+        draw_check_row(dc, g_lo.btn_bt_manual, L"改用手动输入 12 位蓝牙地址", g_ui.bt_manual,
+                       g_ui.hover == ID_BT_MANUAL);
+        if (g_ui.bt_manual) {
+            RECT eb = g_lo.ed_bt;
+            ui_text(dc, (RECT){ in_l, eb.top - sd(22), in_l + sd(120), eb.top }, L"蓝牙地址",
+                    body, g_th.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            ui_text(dc, (RECT){ in_l, eb.top - sd(22), in_r, eb.top }, L"12 位十六进制",
+                    cap, g_th.ink_3, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            draw_input_box(dc, eb, has_focus(g_ui.edit_bt));
+            if (bt->manual_error[0]) {
+                int eh = ui_text_wrap_h(bt->manual_error, inner, 14, FW_NORMAL, 0);
+                ui_text(dc, (RECT){ in_l, eb.bottom + sd(4), in_r, eb.bottom + sd(4) + eh },
+                        bt->manual_error, body, g_th.bad, DT_LEFT | DT_TOP | DT_WORDBREAK);
+            }
+        }
+        {
+            const wchar_t *ah = L"平时从已配对设备里选就好。只有列表里找不到时，才需要手动地址。";
+            int h = ui_text_wrap_h(ah, inner, 14, FW_NORMAL, 0);
+            ui_text(dc, (RECT){ in_l, g_lo.bt_adv_hint.top, in_r, g_lo.bt_adv_hint.top + h },
+                    ah, body, g_th.ink_3, DT_LEFT | DT_TOP | DT_WORDBREAK);
+        }
+    }
+}
+
+static void draw_usb_access(HDC dc, const UiUsbView *usv, int in_l, int in_r, int inner)
+{
+    HFONT body = ui_font(14, FW_NORMAL, 0);
+    HFONT cap = ui_font(12, FW_NORMAL, 0);
+    if (usv->state == UI_USB_MULTI) {
+        int i, n = g_lo.usb_dev_count;
+        int top = g_lo.usb_dev[0].top - sd(22);
+        wchar_t note[64];
+        ui_text(dc, (RECT){ in_l, top, in_l + sd(100), top + sd(22) }, L"选择手机",
+                body, g_th.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        swprintf(note, 64, L"检测到 %d 台", g_ui.usb_probe.count);
+        ui_text(dc, (RECT){ in_l, top, in_r, top + sd(22) }, note, cap, g_th.ink_3,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        for (i = 0; i < n && i < UI_USB_MAX_DEVICES; i++) {
+            wchar_t label[UI_USB_SERIAL_MAX];
+            int k = 0;
+            const char *a = g_ui.usb_probe.serials[i];
+            for (; a[k] && k < UI_USB_SERIAL_MAX - 1; k++) label[k] = (wchar_t)(unsigned char)a[k];
+            label[k] = 0;
+            draw_radio_row(dc, g_lo.usb_dev[i], label,
+                           draw_eq_ascii(g_ui.form_usb_serial, a),
+                           g_ui.hover == ID_USB_DEV0 + i, 1);
+        }
+        {
+            int h = ui_text_wrap_h(usv->detail, inner, 14, FW_NORMAL, 0);
+            ui_text(dc, (RECT){ in_l, g_lo.usb_hint.top, in_r, g_lo.usb_hint.top + h },
+                    usv->detail, body, g_th.ink_3, DT_LEFT | DT_TOP | DT_WORDBREAK);
+        }
+        draw_button04(dc, g_lo.btn_usb_recheck, L"重新检查", BTN04_SECONDARY, 1,
+                      g_ui.hover == ID_USB_RECHECK, 14);
+        return;
+    }
+    {
+        int warn = (usv->state == UI_USB_NO_ADB || usv->state == UI_USB_UNAUTHORIZED
+                    || usv->state == UI_USB_NO_DEVICE);
+        int moss = (usv->state == UI_USB_ONE);
+        draw_notice_text(dc, g_lo.usb_notice, usv->title, usv->detail, warn, moss);
+        if (usv->state == UI_USB_NO_ADB) {
+            draw_button04(dc, g_lo.btn_usb_recheck, L"重新检查", BTN04_SECONDARY, 1,
+                          g_ui.hover == ID_USB_RECHECK, 14);
+            draw_button04(dc, g_lo.btn_usb_help, L"怎么准备 ADB", BTN04_SECONDARY, 1,
+                          g_ui.hover == ID_USB_HELP, 14);
+        } else if (usv->state != UI_USB_CHECKING) {
+            draw_button04(dc, g_lo.btn_usb_recheck, L"重新检查", BTN04_SECONDARY, 1,
+                          g_ui.hover == ID_USB_RECHECK, 14);
+        }
+        if (usv->state == UI_USB_NO_ADB && g_ui.usb_help_open
+            && !IsRectEmpty(&g_lo.usb_help_body)) {
+            static const wchar_t *help =
+                L"1. 下载 Google Platform-Tools 的 Windows 版，解压到一个完整目录，不要挪走里面的 DLL。\n"
+                L"2. 把目录加入 PATH；或者把 adb.exe 和配套 DLL 放到 MicLink 同目录。\n"
+                L"3. 回到这里点「重新检查」。";
+            RECT hb = g_lo.usb_help_body;
+            int h = ui_text_wrap_h(help, (hb.right - hb.left) - sd(20), 14, FW_NORMAL, 0);
+            ui_fill_round(dc, hb, sd(4), g_th.paper_low, 255);
+            ui_text(dc, (RECT){ hb.left + sd(10), hb.top + sd(10), hb.right - sd(10), hb.top + sd(30) },
+                    L"准备 ADB（只需一次）", ui_font(14, FW_SEMIBOLD, 0), g_th.ink,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            ui_text(dc, (RECT){ hb.left + sd(10), hb.top + sd(30), hb.right - sd(10), hb.top + sd(30) + h },
+                    help, body, g_th.ink_2, DT_LEFT | DT_TOP | DT_WORDBREAK);
+        }
+    }
+}
+
 void ui_draw_access(HDC dc)
 {
     RECT col = g_lo.col_access;
@@ -880,6 +1120,9 @@ void ui_draw_access(HDC dc)
     UiStateInput st;
     UiWifiValidation v;
     UiDirectValidation dv;
+    UiBluetoothView bt;
+    UiUsbView usv;
+    UiErrorView ev;
     UiPrimaryView pv;
     HFONT body = ui_font(14, FW_NORMAL, 0);
     HFONT cap = ui_font(12, FW_NORMAL, 0);
@@ -887,7 +1130,9 @@ void ui_draw_access(HDC dc)
     ui_state_input(&st);
     ui_current_wifi_validation(&v);
     ui_current_direct_validation(&dv);
-    ui_primary_view(&st, &v, &dv, &pv);
+    ui_current_bt_view(&bt);
+    ui_current_usb_view(&usv);
+    ui_primary_view_full(&st, &v, &dv, &bt, &usv, &pv);
 
     dy = draw_panel_head(dc, col, L"01", L"接入", L"手机先开始，电脑再连接");
     draw_method_tabs(dc, in_l, in_r, dy, sd(36));
@@ -1017,19 +1262,21 @@ void ui_draw_access(HDC dc)
                 dy += h + sd(6);
             }
         }
-    } else if (g_ui.transport != TRANSPORT_MODE_WIFI) {
-        const wchar_t *msg = L"这个连接方式的 04 接入将在后续步骤提供。当前版本先完成 Wi-Fi 主链路，请切回 Wi-Fi 继续。";
-        int h = ui_text_wrap_h(msg, inner, 14, FW_NORMAL, 0);
-        ui_text(dc, (RECT){ in_l, dy, in_r, dy + h }, msg, body, g_th.ink_2,
-                DT_LEFT | DT_TOP | DT_WORDBREAK);
-        dy += sd(92);
     } else if (g_ui.running) {
-        draw_lock_summary(dc, in_l, in_r, dy);
-        dy += sd(150) + sd(6);
-        ui_text(dc, (RECT){ in_l, dy, in_r, dy + sd(22) }, L"输入已锁定，断开或取消后可以修改。",
-                body, g_th.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        dy += sd(22) + sd(4);
-    } else {
+        if (g_ui.transport == TRANSPORT_MODE_WIFI) {
+            draw_lock_summary(dc, in_l, in_r, dy);
+            dy += sd(150) + sd(6);
+            ui_text(dc, (RECT){ in_l, dy, in_r, dy + sd(22) }, L"输入已锁定，断开或取消后可以修改。",
+                    body, g_th.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            dy += sd(22) + sd(4);
+        } else {
+            draw_compact_lock_summary(dc);
+            ui_text(dc, (RECT){ in_l, g_lo.lock_box.bottom + sd(6), in_r,
+                                g_lo.lock_box.bottom + sd(6) + sd(22) },
+                    L"输入已锁定，断开或取消后可以修改。",
+                    body, g_th.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+    } else if (g_ui.transport == TRANSPORT_MODE_WIFI) {
         /* 手机地址（主输入） */
         ui_text(dc, (RECT){ in_l, dy, in_l + sd(120), dy + sd(22) }, L"手机地址", body, g_th.ink_2,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -1117,6 +1364,15 @@ void ui_draw_access(HDC dc)
                     body, g_th.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             dy += sd(20) + sd(4);
         }
+    } else if (g_ui.transport == TRANSPORT_MODE_BLUETOOTH) {
+        draw_bt_access(dc, &bt, in_l, in_r, inner);
+    } else if (g_ui.transport == TRANSPORT_MODE_USB) {
+        draw_usb_access(dc, &usv, in_l, in_r, inner);
+    } else {
+        const wchar_t *msg = L"这个连接方式的 04 接入将在后续步骤提供。当前版本先完成 Wi-Fi 主链路，请切回 Wi-Fi 继续。";
+        int h = ui_text_wrap_h(msg, inner, 14, FW_NORMAL, 0);
+        ui_text(dc, (RECT){ in_l, dy, in_r, dy + h }, msg, body, g_th.ink_2,
+                DT_LEFT | DT_TOP | DT_WORDBREAK);
     }
 
     /* 就地错误（事实 / 可能原因 / 下一步；原始码只在排查里） */
@@ -1142,21 +1398,35 @@ void ui_draw_access(HDC dc)
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             dy += sd(150) + sd(8);
         } else {
-            RECT box = { in_l, dy, in_r, dy + sd(118) };
+            RECT box = g_lo.err_box;
+            int ew = inner - sd(24);
+            int y;
+            ui_current_error_view(&ev);
             ui_fill_round(dc, box, sd(4), g_th.bad_bg, 255);
-            ui_fill_round(dc, (RECT){ in_l, dy, in_l + sd(2), dy + sd(118) }, 0, g_th.bad, 255);
-            ui_text(dc, (RECT){ tx, dy + sd(6), in_r - sd(8), dy + sd(26) }, L"这里没有成功",
+            ui_fill_round(dc, (RECT){ in_l, box.top, in_l + sd(2), box.bottom }, 0, g_th.bad, 255);
+            ui_text(dc, (RECT){ tx, box.top + sd(8), in_r - sd(8), box.top + sd(30) }, L"这里没有成功",
                     ui_font(14, FW_SEMIBOLD, 0), g_th.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            ui_text(dc, (RECT){ tx, dy + sd(26), in_r - sd(8), dy + sd(44) },
-                    L"电脑和手机之间的连接没有建立。", body, g_th.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            ui_text(dc, (RECT){ tx, dy + sd(44), in_r - sd(8), dy + sd(62) },
-                    L"可能是手机还没开始采集，或地址不对。", body, g_th.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            ui_text(dc, (RECT){ tx, dy + sd(62), in_r - sd(8), dy + sd(80) },
-                    L"核对后点「重新连接」。", body, g_th.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            y = box.top + sd(30);
+            {
+                int h = ui_text_wrap_h(ev.fact, ew, 14, FW_NORMAL, 0);
+                ui_text(dc, (RECT){ tx, y, in_r - sd(12), y + h }, ev.fact, body, g_th.ink_2,
+                        DT_LEFT | DT_TOP | DT_WORDBREAK);
+                y += h + sd(2);
+            }
+            {
+                int h = ui_text_wrap_h(ev.cause, ew, 14, FW_NORMAL, 0);
+                ui_text(dc, (RECT){ tx, y, in_r - sd(12), y + h }, ev.cause, body, g_th.ink_2,
+                        DT_LEFT | DT_TOP | DT_WORDBREAK);
+                y += h + sd(2);
+            }
+            {
+                int h = ui_text_wrap_h(ev.next, ew, 14, FW_NORMAL, 0);
+                ui_text(dc, (RECT){ tx, y, in_r - sd(12), y + h }, ev.next, body, g_th.ink_2,
+                        DT_LEFT | DT_TOP | DT_WORDBREAK);
+            }
             ui_text(dc, g_lo.btn_error_diag, L"查看排查", ui_font(14, FW_SEMIBOLD, 0),
                     g_ui.hover == ID_DIAG ? g_th.ink : g_th.clay_ink,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            dy += sd(118) + sd(8);
         }
     }
 
@@ -1165,12 +1435,12 @@ void ui_draw_access(HDC dc)
                   (pv.action == UI_ACT_DISCONNECT || pv.action == UI_ACT_CANCEL)
                       ? BTN04_SECONDARY : BTN04_PRIMARY,
                   pv.enabled, g_ui.hover == ID_CONN, 16);
-    dy += sd(42) + sd(6);
     {
         const wchar_t *line = pv.guard[0] ? pv.guard : pv.helper;
         if (line[0]) {
+            int gy = g_lo.btn_conn.bottom + sd(6);
             int h = ui_text_wrap_h(line, inner, 14, FW_NORMAL, 0);
-            ui_text(dc, (RECT){ in_l, dy, in_r, dy + h }, line, body,
+            ui_text(dc, (RECT){ in_l, gy, in_r, gy + h }, line, body,
                     pv.guard[0] ? g_th.clay_ink : g_th.ink_3,
                     DT_LEFT | DT_TOP | DT_WORDBREAK);
         }

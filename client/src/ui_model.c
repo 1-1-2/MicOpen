@@ -30,6 +30,14 @@ static int is_alpha_w(wchar_t c)
 {
     return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z');
 }
+static int is_hex_w(wchar_t c)
+{
+    return is_digit_w(c) || (c >= L'a' && c <= L'f') || (c >= L'A' && c <= L'F');
+}
+static wchar_t hex_upper_w(wchar_t c)
+{
+    return (c >= L'a' && c <= L'f') ? (wchar_t)(c - L'a' + L'A') : c;
+}
 
 /* 控制/媒体端口：只接受十进制 1..65535。空串返回 0（由调用方决定是否允许），
  * 非法返回 -1。GUI 这里不沿用 wcstol 的 + 号/前后空白之外的口径：端口就是数字。 */
@@ -116,6 +124,8 @@ void ui_wifi_validate(const UiWifiForm *form, UiWifiValidation *out)
     trim_copy(host, 256, form->host);
     trim_copy(port, 32, form->port);
     trim_copy(media, 32, form->media);
+    out->rate = form->rate;
+    out->buffer_ms = form->buffer_ms;
 
     if (!host_ok(host, out->host_error, 128)) out->first_bad = UI_FIELD_HOST;
 
@@ -427,6 +437,170 @@ UiMainState ui_main_state(const UiStateInput *in)
     return UI_MAIN_IDLE;
 }
 
+/* ---------------------------------------------------------- 蓝牙 / USB */
+
+/* 手动 12 位蓝牙地址：与原型一致，允许冒号 / 连字符 / 空白作分隔，
+ * 去掉分隔后必须正好 12 位十六进制；结果规范化为 12 位大写以便交给连接层。 */
+void ui_bt_address_validate(const wchar_t *text, wchar_t *normalized, int ncap,
+                            wchar_t *error, int ecap, int *ok)
+{
+    const wchar_t *p;
+    wchar_t clean[16];
+    int n = 0;
+    int bad = 0;
+    if (normalized && ncap > 0) normalized[0] = 0;
+    if (error && ecap > 0) error[0] = 0;
+    if (ok) *ok = 0;
+    if (!text) text = L"";
+    while (is_space_w(*text)) text++;
+    p = text + wcslen(text);
+    while (p > text && is_space_w(p[-1])) p--;
+    if (p == text) {
+        if (error && ecap > 0) wcsncpy(error, L"填 12 位蓝牙地址。", (size_t)ecap - 1);
+        if (error && ecap > 0) error[ecap - 1] = 0;
+        return;
+    }
+    {
+        const wchar_t *q;
+        for (q = text; q < p; q++) {
+            wchar_t c = *q;
+            if (c == L':' || c == L'-' || is_space_w(c)) continue;
+            if (!is_hex_w(c) || n >= 12) { bad = 1; break; }
+            clean[n++] = hex_upper_w(c);
+        }
+    }
+    clean[n] = 0;
+    if (bad || n != 12) {
+        if (error && ecap > 0)
+            wcsncpy(error, L"手动地址要 12 位十六进制字符，例如 AA:BB:CC:DD:EE:FF。", (size_t)ecap - 1);
+        if (error && ecap > 0) error[ecap - 1] = 0;
+        return;
+    }
+    if (normalized && ncap > 0) {
+        wcsncpy(normalized, clean, (size_t)ncap - 1);
+        normalized[ncap - 1] = 0;
+    }
+    if (ok) *ok = 1;
+}
+
+void ui_bluetooth_view(const UiBluetoothForm *form, UiBluetoothView *out)
+{
+    wchar_t manual_err[128];
+    int manual_ok = 0;
+    int i;
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!form) {
+        wcscpy(out->guard, L"先检查已配对的蓝牙手机。");
+        return;
+    }
+
+    manual_err[0] = 0;
+    ui_bt_address_validate(form->manual_text, out->manual_normalized, 16,
+                           manual_err, 128, &manual_ok);
+    out->manual_ok = manual_ok;
+    out->manual = form->manual ? 1 : 0;
+    if (form->manual) set_text(out->manual_error, 128, manual_err);
+
+    if (form->manual) {
+        if (!manual_ok) {
+            out->focus_manual = 1;
+            swprintf(out->guard, 256, L"手动蓝牙地址要填对：%ls", manual_err);
+            return;
+        }
+        out->ready = 1;
+        wide_to_utf8(out->manual_normalized, out->endpoint, (int)sizeof(out->endpoint));
+        set_text(out->target, 128, out->manual_normalized);
+        return;
+    }
+
+    /* 正常路径只从已配对设备里选，不显示、也不要求任何地址。 */
+    if (form->count <= 0 || !form->devices) {
+        wcscpy(out->guard, L"还没有已配对的手机；先在 Windows 设置里配对。");
+        return;
+    }
+    for (i = 0; i < form->count; i++) {
+        if (form->selected[0] && wcscmp(form->devices[i].address, form->selected) == 0) {
+            out->ready = 1;
+            if (form->devices[i].name[0]) set_text(out->target, 128, form->devices[i].name);
+            else set_text(out->target, 128, form->devices[i].address);
+            wide_to_utf8(form->devices[i].address, out->endpoint, (int)sizeof(out->endpoint));
+            return;
+        }
+    }
+    wcscpy(out->guard, L"先选一台已配对的手机。");
+}
+
+void ui_usb_view(const UiUsbForm *form, UiUsbView *out)
+{
+    const UiUsbProbe *p = form ? form->probe : NULL;
+    int i, count, match = 0;
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!p) {
+        out->state = UI_USB_UNCHECKED;
+        set_text(out->title, 128, L"还没检查 USB 设备");
+        set_text(out->detail, 384, L"点「重新检查」确认 ADB 和手机的 USB 调试授权。");
+        set_text(out->guard, 256, L"先检查 USB 手机。");
+        return;
+    }
+    if (p->checking) {
+        out->state = UI_USB_CHECKING;
+        set_text(out->title, 128, L"正在检查 USB 设备…");
+        set_text(out->detail, 384, L"正在确认 ADB 与手机授权，稍等一下。");
+        set_text(out->guard, 256, L"正在检查 USB 设备，稍等。");
+        return;
+    }
+    if (!p->adb_available) {
+        out->state = UI_USB_NO_ADB;
+        set_text(out->title, 128, L"电脑上还没有 ADB");
+        set_text(out->detail, 384,
+                 L"USB 连接需要 Google Platform-Tools（adb.exe）。MicLink 不会自动下载，也不会搜索任意子目录。");
+        set_text(out->guard, 256, L"电脑上还没有 ADB；USB 连接需要它。");
+        return;
+    }
+    count = p->count;
+    if (count < 0) count = 0;
+    if (count > UI_USB_MAX_DEVICES) count = UI_USB_MAX_DEVICES;
+    if (count == 0) {
+        if (p->saw_unauthorized) {
+            out->state = UI_USB_UNAUTHORIZED;
+            set_text(out->title, 128, L"手机还没有允许这台电脑");
+            set_text(out->detail, 384,
+                     L"解锁手机，在「允许 USB 调试吗？」的提示里点「允许」。手机端的等待画面应该还开着。");
+            set_text(out->guard, 256, L"手机还没有允许这台电脑的 USB 调试。");
+        } else {
+            out->state = UI_USB_NO_DEVICE;
+            set_text(out->title, 128, L"没有发现开启 USB 调试的手机");
+            set_text(out->detail, 384,
+                     L"用数据线连好手机，在「开发者选项」里打开 USB 调试，并在手机上允许这台电脑。");
+            set_text(out->guard, 256, L"没有发现开启 USB 调试的手机。");
+        }
+        return;
+    }
+    if (count == 1) {
+        out->state = UI_USB_ONE;
+        out->ready = 1;
+        set_text(out->selected_serial, UI_USB_SERIAL_MAX, p->serials[0]);
+        set_text(out->title, 128, L"已找到 1 台手机");
+        swprintf(out->detail, 384,
+                 L"%ls · 已授权这台电脑。电脑会自动使用它，不需要填端口。", p->serials[0]);
+        return;
+    }
+    out->state = UI_USB_MULTI;
+    set_text(out->title, 128, L"选择手机");
+    set_text(out->detail, 384, L"一次只连一台。插着多台时，选你要用的那台。");
+    for (i = 0; i < count; i++) {
+        if (form->selected[0] && wcscmp(form->selected, p->serials[i]) == 0) { match = 1; break; }
+    }
+    if (!match) {
+        set_text(out->guard, 256, L"检测到多台手机，先选一台。");
+        return;
+    }
+    out->ready = 1;
+    set_text(out->selected_serial, UI_USB_SERIAL_MAX, form->selected);
+}
+
 const wchar_t *ui_driver_badge(int driver_state)
 {
     switch (driver_state) {
@@ -644,15 +818,28 @@ void ui_relay_view(const UiStateInput *in, UiRelayView *out)
         wcscpy(out->tag, L"需要处理");
         wcscpy(out->title, L"没有连上手机。");
         wcscpy(out->turn, L"你");
-        wcscpy(out->next, L"确认手机还在等待连接，核对左侧手机地址后点「重新连接」。");
+        if (in->transport == TRANSPORT_MODE_BLUETOOTH)
+            wcscpy(out->next, L"先在系统设置里确认蓝牙已打开并与手机配对，再点「重新连接」。");
+        else if (in->transport == TRANSPORT_MODE_USB)
+            wcscpy(out->next, L"在手机上确认 USB 调试已打开并允许了这台电脑，然后点「重新连接」。");
+        else
+            wcscpy(out->next, L"确认手机还在等待连接，核对左侧手机地址后点「重新连接」。");
         out->neutral = 0;
         return;
     }
     if (st == UI_MAIN_CONNECTING) {
         wcscpy(out->tag, L"正在连接");
-        wcscpy(out->title, L"正在找手机…");
         wcscpy(out->turn, L"电脑");
-        wcscpy(out->next, L"正在联系手机。手机上应该显示「等待电脑连接」。");
+        if (in->transport == TRANSPORT_MODE_BLUETOOTH) {
+            wcscpy(out->title, L"正在连接蓝牙手机…");
+            wcscpy(out->next, L"正在联系蓝牙手机。先在系统里确认蓝牙已打开、设备已配对。");
+        } else if (in->transport == TRANSPORT_MODE_USB) {
+            wcscpy(out->title, L"正在通过 USB 找手机…");
+            wcscpy(out->next, L"正在通过 ADB 找到手机。手机上应该已允许 USB 调试。");
+        } else {
+            wcscpy(out->title, L"正在找手机…");
+            wcscpy(out->next, L"正在联系手机。手机上应该显示「等待电脑连接」。");
+        }
         return;
     }
     if (st == UI_MAIN_CONNECTED_NO_MEDIA) {
@@ -727,11 +914,18 @@ void ui_relay_view(const UiStateInput *in, UiRelayView *out)
 
     /* UI_MAIN_IDLE */
     out->neutral = 0;
-    if (in->transport != TRANSPORT_MODE_WIFI) {
-        wcscpy(out->tag, L"尚未接入");
-        wcscpy(out->title, L"这个连接方式还没接入。");
-        wcscpy(out->turn, L"你");
-        swprintf(out->next, 256, L"当前版本先完成 Wi-Fi 主链路；「%ls」将在后续步骤提供。", ui_method_label(in->transport));
+    if (in->transport == TRANSPORT_MODE_BLUETOOTH) {
+        wcscpy(out->tag, L"等手机先开始");
+        wcscpy(out->title, L"手机先开始，电脑再连接。");
+        wcscpy(out->turn, L"手机");
+        wcscpy(out->next, L"点「开始采集」并选蓝牙；确认两台设备已在系统里配对，再从左侧选择手机连接。");
+        return;
+    }
+    if (in->transport == TRANSPORT_MODE_USB) {
+        wcscpy(out->tag, L"等手机先开始");
+        wcscpy(out->title, L"手机先开始，电脑再连接。");
+        wcscpy(out->turn, L"手机");
+        wcscpy(out->next, L"打开 USB 调试并授权这台电脑，点「开始采集」；电脑会自动找到它。");
         return;
     }
     wcscpy(out->tag, L"等手机先开始");
@@ -740,8 +934,10 @@ void ui_relay_view(const UiStateInput *in, UiRelayView *out)
     wcscpy(out->next, L"点「开始采集」并选 Wi-Fi；把手机显示的地址填到左侧，然后连接。");
 }
 
-void ui_primary_view(const UiStateInput *in, const UiWifiValidation *wifi,
-                     const UiDirectValidation *direct, UiPrimaryView *out)
+void ui_primary_view_full(const UiStateInput *in, const UiWifiValidation *wifi,
+                          const UiDirectValidation *direct,
+                          const UiBluetoothView *bt, const UiUsbView *usb,
+                          UiPrimaryView *out)
 {
     int err_state;
     if (!out) return;
@@ -805,7 +1001,7 @@ void ui_primary_view(const UiStateInput *in, const UiWifiValidation *wifi,
         if (in->engine_state == ST_STREAMING) {
             out->action = UI_ACT_DISCONNECT;
             wcscpy(out->label, L"断开连接");
-            wcscpy(out->helper, L"输入已锁定。断开后可以改地址或换方式。");
+            wcscpy(out->helper, L"输入已锁定。断开后可以修改或换方式。");
             out->enabled = 1;
         } else {
             out->action = UI_ACT_CANCEL;
@@ -820,13 +1016,38 @@ void ui_primary_view(const UiStateInput *in, const UiWifiValidation *wifi,
     out->action = err_state ? UI_ACT_RETRY : UI_ACT_CONNECT;
     wcscpy(out->label, err_state ? L"重新连接" : ui_method_action(in->transport));
 
-    if (in->transport != TRANSPORT_MODE_WIFI) {
-        swprintf(out->guard, 256, L"「%ls」的接入界面将在后续步骤提供。", ui_method_label(in->transport));
+    if (!ui_driver_can_connect(in->driver_state)) {
+        wcscpy(out->guard, ui_driver_guard(in->driver_state));
         out->blocked = 1;
         return;
     }
-    if (!ui_driver_can_connect(in->driver_state)) {
-        wcscpy(out->guard, ui_driver_guard(in->driver_state));
+    if (in->transport == TRANSPORT_MODE_BLUETOOTH) {
+        if (!bt || !bt->ready) {
+            const wchar_t *g = (bt && bt->guard[0]) ? bt->guard
+                                                    : L"先检查并选择一台已配对的蓝牙手机。";
+            wcsncpy(out->guard, g, 255);
+            out->guard[255] = 0;
+            if (bt && bt->focus_manual) out->focus_field = UI_FIELD_BT_MANUAL;
+            out->blocked = 1;
+            return;
+        }
+        out->enabled = 1;
+        return;
+    }
+    if (in->transport == TRANSPORT_MODE_USB) {
+        if (!usb || !usb->ready) {
+            const wchar_t *g = (usb && usb->guard[0]) ? usb->guard : L"先检查 USB 手机。";
+            wcsncpy(out->guard, g, 255);
+            out->guard[255] = 0;
+            if (usb && usb->state == UI_USB_MULTI) out->focus_field = UI_FIELD_USB_DEVICE;
+            out->blocked = 1;
+            return;
+        }
+        out->enabled = 1;
+        return;
+    }
+    if (in->transport != TRANSPORT_MODE_WIFI) {
+        swprintf(out->guard, 256, L"「%ls」的接入界面将在后续步骤提供。", ui_method_label(in->transport));
         out->blocked = 1;
         return;
     }
@@ -844,6 +1065,12 @@ void ui_primary_view(const UiStateInput *in, const UiWifiValidation *wifi,
         return;
     }
     out->enabled = 1;
+}
+
+void ui_primary_view(const UiStateInput *in, const UiWifiValidation *wifi,
+                     const UiDirectValidation *direct, UiPrimaryView *out)
+{
+    ui_primary_view_full(in, wifi, direct, NULL, NULL, out);
 }
 
 static int db_to_pm(float db)
@@ -1160,4 +1387,88 @@ void ui_monitor_view(const UiStateInput *in, const MonitorStatus *mon, UiMonitor
         wcscpy(out->badge, L"开");
     }
     wcscpy(out->note, L"只处理你听到的监听副本，不写回虚拟麦克风，也不代表虚拟麦克风输出成功。");
+}
+
+/* 就地错误：按当前方式说明事实、可能原因与一个最可能的下一步。
+ * 原始错误码 / 系统返回码只经日志进入「排查」，不在这里出现。 */
+void ui_error_view(const UiStateInput *in, UiErrorView *out)
+{
+    int t;
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    t = in ? in->transport : TRANSPORT_MODE_WIFI;
+    if (t == TRANSPORT_MODE_BLUETOOTH) {
+        wcscpy(out->fact, L"电脑没有连上蓝牙手机。");
+        wcscpy(out->cause, L"可能是蓝牙没打开、手机不再等待，或还没有在系统里配对。");
+        wcscpy(out->next, L"先在系统设置里确认蓝牙和配对，再重试。");
+    } else if (t == TRANSPORT_MODE_USB) {
+        wcscpy(out->fact, L"电脑没有连上 USB 手机。");
+        wcscpy(out->cause, L"可能是数据线松了、USB 调试没开，或手机还没授权这台电脑。");
+        wcscpy(out->next, L"在手机上确认 USB 调试已打开并允许了这台电脑，然后重试。");
+    } else if (t == TRANSPORT_MODE_WIFI) {
+        wcscpy(out->fact, L"电脑和手机之间的连接没有建立。");
+        wcscpy(out->cause, L"可能是手机还没开始采集，或地址不对。");
+        wcscpy(out->next, L"核对后点「重新连接」。");
+    } else {
+        /* 无线直连有自己的 ui_direct_error_view；这里只作安全的通用回退。 */
+        wcscpy(out->fact, L"电脑和手机之间的连接没有建立。");
+        wcscpy(out->cause, L"确认手机还在等待，且左侧信息与手机上显示的一致。");
+        wcscpy(out->next, L"核对后重试。");
+    }
+}
+
+static int summary_add(UiSummaryRow *rows, int capacity, int n,
+                       const wchar_t *label, const wchar_t *value)
+{
+    if (n >= capacity) return n;
+    set_text(rows[n].label, 32, label);
+    set_text(rows[n].value, 160, value);
+    return n + 1;
+}
+
+/* 只读摘要行：只列当前方式真正用到的字段。
+ * Wi-Fi 是地址 / 端口 / 媒体端口 / 采样率·缓冲；蓝牙只列设备或手动地址；
+ * USB 只列选中的手机序列号，不出现端口字段。
+ * 无线直连的只读摘要仍由 ui_direct_summary 负责（四行独立绘制）。 */
+int ui_lock_summary_rows(const UiStateInput *in, const UiWifiValidation *wifi,
+                         const UiBluetoothView *bt, const UiUsbView *usb,
+                         UiSummaryRow *rows, int capacity)
+{
+    int n = 0;
+    int t;
+    if (!in || !rows || capacity <= 0) return 0;
+    t = in->transport;
+    if (t == TRANSPORT_MODE_WIFI) {
+        wchar_t host[256];
+        wchar_t num[32];
+        wchar_t media[32];
+        wchar_t rate[64];
+        host[0] = 0;
+        if (wifi && wifi->host_utf8[0]) {
+            if (!MultiByteToWideChar(CP_UTF8, 0, wifi->host_utf8, -1, host, 256)) host[0] = 0;
+        }
+        if (!host[0]) wcscpy(host, L"—");
+        if (wifi && wifi->port > 0) swprintf(num, 32, L"%d", wifi->port);
+        else wcscpy(num, L"—");
+        if (wifi && wifi->media_port > 0) swprintf(media, 32, L"%d", wifi->media_port);
+        else wcscpy(media, L"自动随机");
+        if (wifi && wifi->rate > 0 && wifi->buffer_ms > 0)
+            swprintf(rate, 64, L"%d kHz · %d ms", wifi->rate / 1000, wifi->buffer_ms);
+        else wcscpy(rate, L"—");
+        n = summary_add(rows, capacity, n, L"手机地址", host);
+        n = summary_add(rows, capacity, n, L"控制端口", num);
+        n = summary_add(rows, capacity, n, L"媒体端口", media);
+        n = summary_add(rows, capacity, n, L"采样率 · 缓冲", rate);
+        return n;
+    }
+    if (t == TRANSPORT_MODE_BLUETOOTH) {
+        const wchar_t *value = (bt && bt->target[0]) ? bt->target : L"—";
+        return summary_add(rows, capacity, n,
+                           (bt && bt->manual) ? L"手动蓝牙地址" : L"已配对手机", value);
+    }
+    if (t == TRANSPORT_MODE_USB) {
+        const wchar_t *value = (usb && usb->selected_serial[0]) ? usb->selected_serial : L"—";
+        return summary_add(rows, capacity, n, L"USB 手机", value);
+    }
+    return summary_add(rows, capacity, n, L"连接方式", ui_method_label(t));
 }

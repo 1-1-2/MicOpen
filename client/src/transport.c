@@ -476,3 +476,89 @@ int transport_paired_devices(TransportDevice *devices, int capacity)
     BluetoothFindDeviceClose(find);
     return count;
 }
+
+static int adb_serial_char_ok(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+           || c == '-' || c == '_' || c == '.';
+}
+
+/* `adb devices` 输出是“每行一个设备：序列号<TAB>状态”。这里只读解析：
+ * 状态 device = 已授权；unauthorized = 手机还没允许这台电脑；offline 等
+ * 其他状态不冒充可用设备。daemon 横幅与表头不是设备。 */
+void transport_parse_adb_devices(const char *output, TransportUsbProbe *out)
+{
+    const char *p;
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->adb_available = 1;
+    if (!output) return;
+    p = output;
+    while (*p) {
+        const char *line_end = strchr(p, '\n');
+        const char *a, *b, *serial_end, *state, *state_end;
+        size_t len;
+        int i, ok = 1;
+        if (!line_end) line_end = p + strlen(p);
+        a = p;
+        b = line_end;
+        while (a < b && (*a == ' ' || *a == '\t' || *a == '\r')) a++;
+        while (b > a && (b[-1] == ' ' || b[-1] == '\t' || b[-1] == '\r')) b--;
+        len = (size_t)(b - a);
+        p = *line_end ? line_end + 1 : line_end;
+        if (len == 0) continue;
+        if (len >= 24 && strncmp(a, "List of devices attached", 24) == 0) continue;
+        if (*a == '*') continue;                 /* daemon 启动横幅 */
+        serial_end = a;
+        while (serial_end < b && *serial_end != ' ' && *serial_end != '\t') serial_end++;
+        if (serial_end == a || serial_end - a > 100) continue;
+        for (i = 0; i < (int)(serial_end - a); i++)
+            if (!adb_serial_char_ok(a[i])) { ok = 0; break; }
+        if (!ok) continue;
+        state = serial_end;
+        while (state < b && (*state == ' ' || *state == '\t')) state++;
+        if (state >= b) continue;
+        state_end = state;
+        while (state_end < b && *state_end != ' ' && *state_end != '\t') state_end++;
+        if ((size_t)(state_end - state) == 6 && strncmp(state, "device", 6) == 0) {
+            if (out->count < TRANSPORT_USB_MAX_DEVICES) {
+                size_t n = (size_t)(serial_end - a);
+                memcpy(out->serials[out->count], a, n);
+                out->serials[out->count][n] = 0;
+                out->count++;
+            }
+        } else if ((size_t)(state_end - state) == 12
+                   && strncmp(state, "unauthorized", 12) == 0) {
+            out->saw_unauthorized = 1;
+        }
+    }
+}
+
+/* 只读探测当前 USB 手机条件。复用本适配器自己的 ADB 作业与 server
+ * （不接管、不杀已有 5037 server），探测结束立即释放本次拉起的进程；
+ * 不配对、不授权、不修改任何设备配置。调用方在后台线程调用以免卡住界面。 */
+int transport_usb_probe(TransportUsbProbe *out)
+{
+    char exe[MAX_PATH];
+    char result[4096];
+    DWORD found;
+    LONG saved;
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    saved = cancelled;
+    cancelled = 0;
+    transport_cleanup();                 /* 空闲时的残留状态先收干净 */
+    found = SearchPathA(NULL, "adb.exe", NULL, MAX_PATH, exe, NULL);
+    if (!found || found >= MAX_PATH) { cancelled = saved; return 1; }
+    if (!adb_prepare()) { transport_cleanup(); cancelled = saved; return 1; }
+    result[0] = 0;
+    if (!adb_run("devices", result, sizeof(result))) {
+        transport_cleanup();
+        cancelled = saved;
+        return 1;
+    }
+    transport_parse_adb_devices(result, out);
+    transport_cleanup();
+    cancelled = saved;
+    return 1;
+}

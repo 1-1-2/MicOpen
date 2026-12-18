@@ -37,6 +37,28 @@ static int g_mon_device_count;
 static wchar_t g_mon_last_selected[MON_DEVICE_ID];
 static UiDirectAdapter g_direct_adapters[16];
 static int g_direct_count;
+static HANDLE g_usb_thread;
+static int g_pending_connect;      /* 第二实例 / CLI --connect 等 USB 探测完成后再连 */
+static wchar_t g_pending_usb_serial[UI_USB_SERIAL_MAX];
+
+static void widen_ascii(const char *src, wchar_t *dst, int cap)
+{
+    int i = 0;
+    if (!dst || cap <= 0) return;
+    if (src) {
+        for (; src[i] && i < cap - 1; i++) dst[i] = (wchar_t)(unsigned char)src[i];
+    }
+    dst[i] = 0;
+}
+
+static int wide_eq_ascii(const wchar_t *w, const char *a)
+{
+    int i;
+    if (!w || !a) return 0;
+    for (i = 0; w[i] || a[i]; i++)
+        if ((unsigned char)w[i] != (unsigned char)a[i]) return 0;
+    return 1;
+}
 
 /* ---------------------------------------------------------------- 日志回调 */
 static void eng_log_cb(const char *line, int kind)
@@ -145,6 +167,75 @@ void ui_current_direct_summary(UiDirectSummary *out, const char *local_ipv4)
         ui_direct_summary(&f, NULL, local_ipv4, out);
 }
 
+/* 应用级适配：把 g_ui 里的表单快照与最近一次只读探测结果投影成纯显示输入。 */
+void ui_current_bt_view(UiBluetoothView *out)
+{
+    UiBtDevice devs[UI_BT_MAX_PAIRED];
+    UiBluetoothForm f;
+    int i, n = g_ui.bt_count;
+    if (!out) return;
+    if (n < 0) n = 0;
+    if (n > UI_BT_MAX_PAIRED) n = UI_BT_MAX_PAIRED;
+    memset(devs, 0, sizeof(devs));
+    for (i = 0; i < n; i++) {
+        wcsncpy(devs[i].name, g_ui.bt_devices[i].name, 127);
+        devs[i].name[127] = 0;
+        widen_ascii(g_ui.bt_devices[i].address, devs[i].address, 16);
+    }
+    memset(&f, 0, sizeof(f));
+    f.devices = devs;
+    f.count = n;
+    wcsncpy(f.selected, g_ui.form_bt_addr, 15);
+    f.selected[15] = 0;
+    f.manual = g_ui.bt_manual;
+    wcsncpy(f.manual_text, g_ui.form_bt_manual, 63);
+    f.manual_text[63] = 0;
+    ui_bluetooth_view(&f, out);
+}
+
+void ui_current_usb_view(UiUsbView *out)
+{
+    UiUsbProbe p;
+    UiUsbForm f;
+    int i, n;
+    if (!out) return;
+    memset(&p, 0, sizeof(p));
+    p.adb_available = g_ui.usb_probe.adb_available;
+    p.saw_unauthorized = g_ui.usb_probe.saw_unauthorized;
+    n = g_ui.usb_probe.count;
+    if (n < 0) n = 0;
+    if (n > UI_USB_MAX_DEVICES) n = UI_USB_MAX_DEVICES;
+    p.count = n;
+    for (i = 0; i < n; i++)
+        widen_ascii(g_ui.usb_probe.serials[i], p.serials[i], UI_USB_SERIAL_MAX);
+    p.checking = g_ui.usb_probe_busy;
+    memset(&f, 0, sizeof(f));
+    f.probe = (g_ui.usb_probed || g_ui.usb_probe_busy) ? &p : NULL;
+    wcsncpy(f.selected, g_ui.form_usb_serial, UI_USB_SERIAL_MAX - 1);
+    f.selected[UI_USB_SERIAL_MAX - 1] = 0;
+    ui_usb_view(&f, out);
+}
+
+void ui_current_error_view(UiErrorView *out)
+{
+    UiStateInput st;
+    ui_state_input(&st);
+    ui_error_view(&st, out);
+}
+
+int ui_current_lock_summary(UiSummaryRow *rows, int capacity)
+{
+    UiStateInput st;
+    UiWifiValidation v;
+    UiBluetoothView bt;
+    UiUsbView uv;
+    ui_state_input(&st);
+    ui_current_wifi_validation(&v);
+    ui_current_bt_view(&bt);
+    ui_current_usb_view(&uv);
+    return ui_lock_summary_rows(&st, &v, &bt, &uv, rows, capacity);
+}
+
 /* 列出无线 + 有线物理网卡及频段提示；不打开 WLAN 连接、不修改任何网络配置。
  * 只有无线且不承载默认路由/上网的网卡可选；选择保持按网卡名，失效则自动选第一块可用无线网卡。 */
 static void refresh_direct_adapters(void)
@@ -196,6 +287,7 @@ static void form_sync_from_controls(void)
     if (g_ui.edit_media) GetWindowTextW(g_ui.edit_media, g_ui.form_media, 32);
     if (g_ui.edit_ssid) GetWindowTextW(g_ui.edit_ssid, g_ui.form_ssid, 96);
     if (g_ui.edit_pass) GetWindowTextW(g_ui.edit_pass, g_ui.form_pass, 96);
+    if (g_ui.edit_bt) GetWindowTextW(g_ui.edit_bt, g_ui.form_bt_manual, 64);
 }
 
 /* ---------------------------------------------------------------- 输入框摆放 */
@@ -290,6 +382,7 @@ static void place_edits(void)
 {
     int base = !g_ui.running && g_ui.transport == TRANSPORT_MODE_WIFI;
     int base_direct = !g_ui.running && g_ui.transport == TRANSPORT_MODE_DIRECT;
+    int bt_edit = !g_ui.running && g_ui.transport == TRANSPORT_MODE_BLUETOOTH && g_ui.bt_manual;
     int dg = g_ui.diag_open && !IsRectEmpty(&g_lo.diag_panel);
     show_edit(g_ui.edit_host, base && rect_onscreen(g_lo.ed_host) &&
               !(dg && rect_overlap(g_lo.ed_host, g_lo.diag_panel)), g_lo.ed_host);
@@ -301,6 +394,8 @@ static void place_edits(void)
               !(dg && rect_overlap(g_lo.ed_ssid, g_lo.diag_panel)), g_lo.ed_ssid);
     show_edit(g_ui.edit_pass, base_direct && rect_onscreen(g_lo.ed_pass) &&
               !(dg && rect_overlap(g_lo.ed_pass, g_lo.diag_panel)), g_lo.ed_pass);
+    show_edit(g_ui.edit_bt, bt_edit && rect_onscreen(g_lo.ed_bt) &&
+              !(dg && rect_overlap(g_lo.ed_bt, g_lo.diag_panel)), g_lo.ed_bt);
     place_mon_combo();
 }
 
@@ -388,11 +483,16 @@ static void focus_field(UiWifiField field)
     HWND target = NULL;
     if (field == UI_FIELD_NONE) return;
     if (field == UI_FIELD_PORT || field == UI_FIELD_MEDIA) g_ui.advanced_open = 1;
+    if (field == UI_FIELD_BT_MANUAL) {
+        g_ui.bt_manual = 1;
+        g_ui.advanced_open = 1;
+    }
     ui_layout_compute();
     place_edits();
     if (field == UI_FIELD_HOST) target = g_ui.edit_host;
     else if (field == UI_FIELD_PORT) target = g_ui.edit_port;
     else if (field == UI_FIELD_MEDIA) target = g_ui.edit_media;
+    else if (field == UI_FIELD_BT_MANUAL) target = g_ui.edit_bt;
     if (target && IsWindowVisible(target)) {
         SetFocus(target);
         SendMessageW(target, EM_SETSEL, 0, -1);
@@ -419,19 +519,44 @@ static void focus_direct_field(UiDirectField field)
 static int connect_session(void)
 {
     UiWifiValidation v;
+    UiBluetoothView bt;
+    UiUsbView us;
+    char host[256] = { 0 };
+    int port = 8125, media_port = 0;
     if (g_ui.running) return 0;
-    if (g_ui.transport != TRANSPORT_MODE_WIFI) return 0;
     if (g_ui.drv.state != DRV_READY) return 0;
-    ui_current_wifi_validation(&v);
-    if (!v.ok) {
-        focus_field(v.first_bad);
+    if (g_ui.transport == TRANSPORT_MODE_WIFI) {
+        ui_current_wifi_validation(&v);
+        if (!v.ok) {
+            focus_field(v.first_bad);
+            return 0;
+        }
+        snprintf(host, sizeof(host), "%s", v.host_utf8);
+        port = v.port;
+        media_port = v.media_port;
+    } else if (g_ui.transport == TRANSPORT_MODE_BLUETOOTH) {
+        ui_current_bt_view(&bt);
+        if (!bt.ready) {
+            if (bt.focus_manual) focus_field(UI_FIELD_BT_MANUAL);
+            return 0;
+        }
+        snprintf(host, sizeof(host), "%s", bt.endpoint);
+        port = 8125;                     /* 蓝牙 RFCOMM 不需要用户填端口 */
+        media_port = 0;
+    } else if (g_ui.transport == TRANSPORT_MODE_USB) {
+        ui_current_usb_view(&us);
+        if (!us.ready) return 0;
+        WideCharToMultiByte(CP_UTF8, 0, us.selected_serial, -1, host, (int)sizeof(host), NULL, NULL);
+        port = 8125;                     /* ADB forward 由连接层处理，界面不显示端口 */
+        media_port = 0;
+    } else {
         return 0;
     }
     g_ui.error = 0;
     {
         EngLaunch launch;
         char err[256] = { 0 };
-        if (!eng_launch_init(&launch, g_ui.transport, v.host_utf8, v.port, v.media_port,
+        if (!eng_launch_init(&launch, g_ui.transport, host, port, media_port,
                              rate_of(g_ui.seg_rate), buf_ms_of(g_ui.buf_idx), g_ui.gain_db10,
                              g_args.feed_write ? DEV_FEED_WRITE : DEV_FEED_IOCTL,
                              err, sizeof(err))) {
@@ -552,6 +677,10 @@ static void toggle_connection(void)
     if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
         if (g_ui.drv.state != DRV_READY) return;
         start_direct_join();
+        return;
+    }
+    if (g_ui.transport == TRANSPORT_MODE_BLUETOOTH || g_ui.transport == TRANSPORT_MODE_USB) {
+        connect_session();
         return;
     }
     if (g_ui.transport != TRANSPORT_MODE_WIFI) return;
@@ -705,6 +834,90 @@ static void recheck_driver(void)
     place_edits();
 }
 
+/* ------------------------------------------------- 蓝牙 / USB 探测 */
+static void bt_refresh(void)
+{
+    TransportDevice devs[UI_BT_MAX_PAIRED];
+    int n, i, found = 0;
+    char line[128];
+    memset(devs, 0, sizeof(devs));
+    n = transport_paired_devices(devs, UI_BT_MAX_PAIRED);
+    if (n < 0) n = 0;
+    if (n > UI_BT_MAX_PAIRED) n = UI_BT_MAX_PAIRED;
+    for (i = 0; i < n; i++) g_ui.bt_devices[i] = devs[i];
+    g_ui.bt_count = n;
+    g_ui.bt_probed = 1;
+    for (i = 0; i < n; i++) {
+        if (g_ui.form_bt_addr[0] && wide_eq_ascii(g_ui.form_bt_addr, devs[i].address)) found = 1;
+    }
+    if (!found) {
+        if (n > 0) widen_ascii(devs[0].address, g_ui.form_bt_addr, 16);
+        else g_ui.form_bt_addr[0] = 0;
+    }
+    snprintf(line, sizeof(line), "蓝牙：找到 %d 台已配对设备", n);
+    ui_log_add(line, 0);
+}
+
+static void usb_reconcile_selection(void)
+{
+    int n = g_ui.usb_probe.count;
+    int i, found = 0;
+    if (n < 0) n = 0;
+    if (n > UI_USB_MAX_DEVICES) n = UI_USB_MAX_DEVICES;
+    for (i = 0; i < n; i++)
+        if (g_ui.form_usb_serial[0]
+            && wide_eq_ascii(g_ui.form_usb_serial, g_ui.usb_probe.serials[i])) found = 1;
+    if (!found) {
+        if (n == 1) widen_ascii(g_ui.usb_probe.serials[0], g_ui.form_usb_serial, UI_USB_SERIAL_MAX);
+        else g_ui.form_usb_serial[0] = 0;
+    }
+}
+
+static DWORD WINAPI usb_probe_worker(LPVOID unused)
+{
+    TransportUsbProbe *p = (TransportUsbProbe *)calloc(1, sizeof(*p));
+    (void)unused;
+    if (p) {
+        transport_usb_probe(p);
+        if (!PostMessageW(g_ui.hwnd, WM_APP + 5, 0, (LPARAM)p)) free(p);
+    } else {
+        PostMessageW(g_ui.hwnd, WM_APP + 5, 0, 0);
+    }
+    return 0;
+}
+
+static void usb_probe_start(void)
+{
+    if (g_ui.usb_probe_busy || !g_ui.hwnd) return;
+    if (g_usb_thread) { CloseHandle(g_usb_thread); g_usb_thread = NULL; }
+    g_ui.usb_probe_busy = 1;
+    g_usb_thread = CreateThread(NULL, 0, usb_probe_worker, NULL, 0, NULL);
+    if (!g_usb_thread) g_ui.usb_probe_busy = 0;
+    ui_log_add("USB：正在检查 ADB 与设备", 0);
+}
+
+static void open_bluetooth_settings(void)
+{
+    HINSTANCE r = ShellExecuteW(g_ui.hwnd, L"open", L"ms-settings:bluetooth", NULL, NULL, SW_SHOWNORMAL);
+    if ((INT_PTR)r <= 32)
+        ShellExecuteW(g_ui.hwnd, L"open", L"control.exe", L"bthprops.cpl", NULL, SW_SHOWNORMAL);
+}
+
+/* 第二实例 / 启动参数里的 12 位蓝牙地址作为「手动地址」预填，保持旧命令行用法。 */
+static void bt_apply_external_host(const wchar_t *host)
+{
+    wchar_t norm[16], err[128];
+    int ok = 0;
+    if (!host || !host[0]) return;
+    ui_bt_address_validate(host, norm, 16, err, 128, &ok);
+    if (!ok) return;
+    g_ui.bt_manual = 1;
+    g_ui.advanced_open = 1;
+    wcsncpy(g_ui.form_bt_manual, host, 63);
+    g_ui.form_bt_manual[63] = 0;
+    if (g_ui.edit_bt) SetWindowTextW(g_ui.edit_bt, g_ui.form_bt_manual);
+}
+
 /* ---------------------------------------------------------------- 滑动控件 */
 static void slider_apply(int x)
 {
@@ -803,7 +1016,24 @@ static void scroll_v_to(int y)
 /* ---------------------------------------------------------------- 交互 */
 void ui_on_click(int id, int x, int y)
 {
-    switch (id) {
+    if (id >= ID_BT_DEV0 && id < ID_BT_DEV0 + UI_BT_MAX_PAIRED) {
+        int idx = id - ID_BT_DEV0;
+        if (!g_ui.running && idx >= 0 && idx < g_ui.bt_count) {
+            widen_ascii(g_ui.bt_devices[idx].address, g_ui.form_bt_addr, 16);
+            g_ui.bt_manual = 0;
+            g_ui.error = 0;
+            ui_log_add("已选择已配对的蓝牙手机", 0);
+        }
+    } else if (id >= ID_USB_DEV0 && id < ID_USB_DEV0 + UI_USB_MAX_DEVICES) {
+        int idx = id - ID_USB_DEV0;
+        if (!g_ui.running && idx >= 0 && idx < g_ui.usb_probe.count
+            && idx < UI_USB_MAX_DEVICES
+            && g_ui.usb_probe.serials[idx][0]) {
+            widen_ascii(g_ui.usb_probe.serials[idx], g_ui.form_usb_serial, UI_USB_SERIAL_MAX);
+            g_ui.error = 0;
+            ui_log_add("已选择 USB 手机", 0);
+        }
+    } else switch (id) {
     case ID_MIN: ShowWindow(g_ui.hwnd, SW_MINIMIZE); return;
     case ID_MAX: ShowWindow(g_ui.hwnd, IsZoomed(g_ui.hwnd) ? SW_RESTORE : SW_MAXIMIZE); return;
     case ID_CLOSE: DestroyWindow(g_ui.hwnd); return;
@@ -820,10 +1050,34 @@ void ui_on_click(int id, int x, int y)
                 g_ui.transport = nt;
                 g_ui.error = 0;
                 g_ui.direct_error[0] = 0;
+                g_ui.advanced_open = 0;
+                g_ui.usb_help_open = 0;
                 if (nt == TRANSPORT_MODE_DIRECT) refresh_direct_adapters();
+                if (nt == TRANSPORT_MODE_BLUETOOTH) bt_refresh();
+                else if (nt == TRANSPORT_MODE_USB) usb_probe_start();
                 ui_log_add("已切换连接方式", 0);
             }
         }
+        break;
+    case ID_BT_MANUAL:
+        if (!g_ui.running) {
+            g_ui.bt_manual = !g_ui.bt_manual;
+            if (g_ui.edit_bt) SetWindowTextW(g_ui.edit_bt, g_ui.form_bt_manual);
+            ui_log_add(g_ui.bt_manual ? "蓝牙：改用手动 12 位地址"
+                                      : "蓝牙：从已配对设备中选择", 0);
+        }
+        break;
+    case ID_BT_RECHECK:
+        if (!g_ui.running) bt_refresh();
+        break;
+    case ID_BT_OPEN_SETTINGS:
+        open_bluetooth_settings();
+        break;
+    case ID_USB_RECHECK:
+        if (!g_ui.running) usb_probe_start();
+        break;
+    case ID_USB_HELP:
+        g_ui.usb_help_open = !g_ui.usb_help_open;
         break;
     case ID_PASS_TOGGLE:
         if (!g_ui.running && g_ui.transport == TRANSPORT_MODE_DIRECT) {
@@ -1022,6 +1276,8 @@ static unsigned long layout_signature(void)
         s |= (unsigned long)(js.phase & 7) << 26;
         s |= (unsigned long)(js.engine_started ? 1 : 0) << 29;
     }
+    s |= (unsigned long)(g_ui.bt_manual ? 1 : 0) << 30;
+    s |= (unsigned long)(g_ui.usb_help_open ? 1 : 0) << 31;
     return s;
 }
 
@@ -1056,11 +1312,14 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             WS_CHILD | ES_AUTOHSCROLL | ES_LEFT, 0, 0, 10, 10, hwnd, (HMENU)103, NULL, NULL);
         g_ui.edit_pass = CreateWindowExW(0, L"EDIT", L"",
             WS_CHILD | ES_AUTOHSCROLL | ES_LEFT | ES_PASSWORD, 0, 0, 10, 10, hwnd, (HMENU)104, NULL, NULL);
+        g_ui.edit_bt = CreateWindowExW(0, L"EDIT", L"",
+            WS_CHILD | ES_AUTOHSCROLL | ES_LEFT, 0, 0, 10, 10, hwnd, (HMENU)105, NULL, NULL);
         SetWindowTheme(g_ui.edit_host, L" ", L" ");
         SetWindowTheme(g_ui.edit_port, L" ", L" ");
         SetWindowTheme(g_ui.edit_media, L" ", L" ");
         SetWindowTheme(g_ui.edit_ssid, L" ", L" ");
         SetWindowTheme(g_ui.edit_pass, L" ", L" ");
+        SetWindowTheme(g_ui.edit_bt, L" ", L" ");
         {
             HFONT f = ui_font(16, FW_NORMAL, 1);
             SendMessageW(g_ui.edit_host, WM_SETFONT, (WPARAM)f, TRUE);
@@ -1068,11 +1327,13 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             SendMessageW(g_ui.edit_media, WM_SETFONT, (WPARAM)f, TRUE);
             SendMessageW(g_ui.edit_ssid, WM_SETFONT, (WPARAM)f, TRUE);
             SendMessageW(g_ui.edit_pass, WM_SETFONT, (WPARAM)f, TRUE);
+            SendMessageW(g_ui.edit_bt, WM_SETFONT, (WPARAM)f, TRUE);
             SendMessageW(g_ui.edit_host, EM_SETLIMITTEXT, 255, 0);
             SendMessageW(g_ui.edit_port, EM_SETLIMITTEXT, 15, 0);
             SendMessageW(g_ui.edit_media, EM_SETLIMITTEXT, 15, 0);
             SendMessageW(g_ui.edit_ssid, EM_SETLIMITTEXT, 64, 0);
             SendMessageW(g_ui.edit_pass, EM_SETLIMITTEXT, 63, 0);
+            SendMessageW(g_ui.edit_bt, EM_SETLIMITTEXT, 63, 0);
         }
         monitor_init();
         monitor_snapshot(&g_ui.mon);
@@ -1123,7 +1384,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         if (code == EN_CHANGE && (id == 100 || id == 101 || id == 102 ||
-                                  id == 103 || id == 104)) {
+                                  id == 103 || id == 104 || id == 105)) {
             form_sync_from_controls();
             if (g_ui.error) {
                 g_ui.error = 0;
@@ -1261,6 +1522,41 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_APP + 4:
         monitor_show(hwnd);
         return 0;
+    case WM_APP + 5: {
+        TransportUsbProbe *p = (TransportUsbProbe *)lp;
+        int want_connect = g_pending_connect;
+        g_pending_connect = 0;
+        g_ui.usb_probe_busy = 0;
+        if (p) {
+            g_ui.usb_probe = *p;
+            free(p);
+            g_ui.usb_probed = 1;
+            usb_reconcile_selection();
+            ui_log_add("USB：设备检查完成", 0);
+        } else {
+            ui_log_add("USB：设备检查失败", 1);
+        }
+        if (want_connect) {
+            if (g_pending_usb_serial[0]) {
+                int i, n = g_ui.usb_probe.count;
+                if (n > UI_USB_MAX_DEVICES) n = UI_USB_MAX_DEVICES;
+                for (i = 0; i < n; i++) {
+                    if (wide_eq_ascii(g_pending_usb_serial, g_ui.usb_probe.serials[i])) {
+                        widen_ascii(g_ui.usb_probe.serials[i], g_ui.form_usb_serial, UI_USB_SERIAL_MAX);
+                        break;
+                    }
+                }
+            }
+            g_pending_usb_serial[0] = 0;
+        }
+        ui_layout_compute();
+        place_edits();
+        g_dirty = 1;
+        InvalidateRect(hwnd, NULL, FALSE);
+        if (want_connect && !g_ui.running && g_ui.transport == TRANSPORT_MODE_USB)
+            toggle_connection();
+        return 0;
+    }
     case WM_MOUSEWHEEL: {
         int d = GET_WHEEL_DELTA_WPARAM(wp);
         POINT point = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
@@ -1411,6 +1707,12 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_DESTROY:
         KillTimer(hwnd, 1);
+        if (g_usb_thread) {
+            transport_cancel();            /* 让后台探测尽快结束并回收它自己的 ADB 进程 */
+            WaitForSingleObject(g_usb_thread, 1500);
+            CloseHandle(g_usb_thread);
+            g_usb_thread = NULL;
+        }
         mic_join_session_stop();
         eng_stop();
         monitor_shutdown();
@@ -1434,7 +1736,13 @@ static void on_forwarded(const wchar_t *cmdline)
         if (a.driver_pack) drv_set_external_pack(a.driver_pack);
         if (a.connect && !g_ui.running) {
             wchar_t port[16];
-            if (a.transport >= 0 && a.transport <= 3) g_ui.transport = a.transport;
+            if (a.transport >= 0 && a.transport <= 3) {
+                g_ui.transport = a.transport;
+                g_ui.advanced_open = 0;
+                g_ui.usb_help_open = 0;
+                g_ui.error = 0;
+                g_ui.direct_error[0] = 0;
+            }
             _snwprintf(port, 16, L"%d", a.port); port[15] = 0;
             SetWindowTextW(g_ui.edit_port, port);
         }
@@ -1446,9 +1754,24 @@ static void on_forwarded(const wchar_t *cmdline)
             SetWindowTextW(g_ui.edit_media, buf);
         }
         form_sync_from_controls();
+        if (g_ui.transport == TRANSPORT_MODE_BLUETOOTH) {
+            bt_refresh();
+            if (a.host_pos) bt_apply_external_host(a.host_pos);
+        }
         ui_layout_compute();
         place_edits();
-        if (a.connect) PostMessageW(g_ui.hwnd, WM_APP + 2, 0, 0);
+        if (a.connect) {
+            if (g_ui.transport == TRANSPORT_MODE_USB) {
+                g_pending_connect = 1;
+                if (a.host_pos) {
+                    wcsncpy(g_pending_usb_serial, a.host_pos, UI_USB_SERIAL_MAX - 1);
+                    g_pending_usb_serial[UI_USB_SERIAL_MAX - 1] = 0;
+                } else g_pending_usb_serial[0] = 0;
+                usb_probe_start();
+            } else {
+                PostMessageW(g_ui.hwnd, WM_APP + 2, 0, 0);
+            }
+        }
     }
     LocalFree(argv);
 }
@@ -1570,6 +1893,17 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE prev, LPSTR cmd, int show)
     cli_apply_to_ui(&g_args);
     form_sync_from_controls();
     if (g_ui.transport == TRANSPORT_MODE_DIRECT) refresh_direct_adapters();
+    if (g_ui.transport == TRANSPORT_MODE_BLUETOOTH) {
+        bt_refresh();
+        if (g_args.host_pos) bt_apply_external_host(g_args.host_pos);
+    } else if (g_ui.transport == TRANSPORT_MODE_USB && g_args.connect) {
+        g_pending_connect = 1;
+        if (g_args.host_pos) {
+            wcsncpy(g_pending_usb_serial, g_args.host_pos, UI_USB_SERIAL_MAX - 1);
+            g_pending_usb_serial[UI_USB_SERIAL_MAX - 1] = 0;
+        } else g_pending_usb_serial[0] = 0;
+        usb_probe_start();
+    }
 
     drv_detect(&g_ui.drv, 1);
     if (g_ui.drv.state == DRV_READY) {
@@ -1588,7 +1922,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE prev, LPSTR cmd, int show)
     ShowWindow(hwnd, show);
     UpdateWindow(hwnd);
 
-    if (g_args.connect && g_args.host_pos) PostMessageW(hwnd, WM_APP + 2, 0, 0);
+    if (g_args.connect && g_args.host_pos && g_ui.transport != TRANSPORT_MODE_USB)
+        PostMessageW(hwnd, WM_APP + 2, 0, 0);
 
     while (GetMessageW(&m, NULL, 0, 0) > 0) {
         if (monitor_handle_message(&m)) continue;

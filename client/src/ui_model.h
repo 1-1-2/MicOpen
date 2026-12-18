@@ -1,8 +1,9 @@
 /* ui_model.h — 04 Windows 主框架的「显示选择」测试接缝
  *
- * 这里只做展示派生：输入现有连接/引擎/驱动状态与 Wi-Fi 表单，输出界面要显示的
- * 主状态、接力句、主操作、禁用原因、校验结果和主表读数文案。它不保存任何连接
- * 事实，也不启动/停止会话；真正的状态仍归引擎、驱动检测与 UI 输入控件所有。
+ * 这里只做展示派生：输入现有连接/引擎/驱动状态与 Wi-Fi / 无线直连 / 蓝牙 / USB
+ * 表单及最近一次设备探测结果，输出界面要显示的主状态、接力句、主操作、禁用原因、
+ * 校验结果、只读摘要和主表读数文案。它不保存任何连接事实，也不启动/停止会话；
+ * 真正的状态仍归引擎、驱动检测与 UI 输入控件所有。
  */
 #ifndef MICLINK_UI_MODEL_H
 #define MICLINK_UI_MODEL_H
@@ -32,7 +33,9 @@ typedef enum {
     UI_FIELD_NONE = 0,
     UI_FIELD_HOST,
     UI_FIELD_PORT,
-    UI_FIELD_MEDIA
+    UI_FIELD_MEDIA,
+    UI_FIELD_BT_MANUAL,         /* 蓝牙高级：手动 12 位地址 */
+    UI_FIELD_USB_DEVICE         /* USB 多台：选择序列号 */
 } UiWifiField;
 
 typedef enum {
@@ -102,7 +105,81 @@ typedef struct {
     char host_utf8[512];           /* 校验通过并 trim 后可直接交给启动单的地址 */
     int port;                      /* ok 时的控制端口 */
     int media_port;                /* ok 时：0 = 留空（随机） */
+    int rate;                      /* 表单里的采样率（48000 / 16000 / 8000） */
+    int buffer_ms;                 /* 表单里的缓冲（26 / 60 / 120） */
 } UiWifiValidation;
+
+/* ---------------------------------------------------------- 蓝牙 / USB 表单 */
+/* 这些结构只承载「当前界面输入 + 一次设备探测结果」的只读投影，
+ * 连接事实仍只属于引擎与 UI 输入控件。 */
+
+typedef struct {
+    wchar_t name[128];
+    wchar_t address[16];           /* 12 位大写十六进制（无分隔符） */
+} UiBtDevice;
+
+typedef struct {
+    const UiBtDevice *devices;     /* 已配对设备快照 */
+    int count;
+    wchar_t selected[16];          /* 选中的已配对设备地址；空 = 未选 */
+    int manual;                    /* 高级里的「改用手动输入 12 位蓝牙地址」 */
+    wchar_t manual_text[64];       /* 手动地址原始输入（可带冒号、连字符、空格） */
+} UiBluetoothForm;
+
+typedef struct {
+    wchar_t manual_error[128];     /* 手动地址就地错误；非手动或合法时为空 */
+    wchar_t manual_normalized[16]; /* 合法的手动地址：12 位大写十六进制 */
+    int manual_ok;
+    int manual;                    /* 1 = 这次会话用的是高级里的手动地址 */
+    int ready;                     /* 可以连接 */
+    wchar_t guard[256];            /* 主按钮旁「为什么现在不能点」；ready 时为空 */
+    wchar_t target[128];           /* 只读摘要用：已配对设备名或手动地址 */
+    char endpoint[16];             /* ready 时交给启动单的 12 位大写十六进制 */
+    int focus_manual;              /* 点击被拦的主按钮时把焦点带回手动地址 */
+} UiBluetoothView;
+
+typedef enum {
+    UI_USB_UNCHECKED = 0,          /* 还没检查过 */
+    UI_USB_CHECKING,               /* 正在后台检查 */
+    UI_USB_NO_ADB,                 /* 找不到 adb.exe 或 ADB 不能工作 */
+    UI_USB_UNAUTHORIZED,           /* 有设备但还没允许这台电脑 */
+    UI_USB_NO_DEVICE,              /* 没有发现开启 USB 调试的手机 */
+    UI_USB_ONE,                    /* 唯一一台已授权设备，自动选中 */
+    UI_USB_MULTI                   /* 多台已授权设备，必须选序列号 */
+} UiUsbState;
+
+typedef struct {
+    int adb_available;             /* 1 = 找到 adb.exe 且能列出设备 */
+    int saw_unauthorized;          /* 1 = 看到了未授权设备 */
+    int count;                     /* 已授权设备数（0..UI_USB_MAX_DEVICES） */
+    wchar_t serials[UI_USB_MAX_DEVICES][UI_USB_SERIAL_MAX];
+    int checking;                  /* 1 = 后台正在重新检查 */
+} UiUsbProbe;
+
+typedef struct {
+    const UiUsbProbe *probe;       /* 最近一次探测；NULL = 还没检查 */
+    wchar_t selected[UI_USB_SERIAL_MAX]; /* 多台时用户选中的序列号 */
+} UiUsbForm;
+
+typedef struct {
+    UiUsbState state;
+    int ready;
+    wchar_t guard[256];
+    wchar_t selected_serial[UI_USB_SERIAL_MAX]; /* ready 时交给启动单的序列号 */
+    wchar_t title[128];            /* 状态抬头（就地说明） */
+    wchar_t detail[384];           /* 事实与下一步 */
+} UiUsbView;
+
+typedef struct {
+    wchar_t label[32];
+    wchar_t value[160];
+} UiSummaryRow;
+
+typedef struct {
+    wchar_t fact[256];
+    wchar_t cause[256];
+    wchar_t next[256];
+} UiErrorView;
 
 /* 无线直连（手机建组、电脑加入）表单与网卡候选；纯输入，不是连接事实。 */
 typedef struct {
@@ -216,6 +293,22 @@ UiMainState ui_main_state(const UiStateInput *in);
 void ui_relay_view(const UiStateInput *in, UiRelayView *out);
 void ui_primary_view(const UiStateInput *in, const UiWifiValidation *wifi,
                      const UiDirectValidation *direct, UiPrimaryView *out);
+/* 同时带蓝牙 / USB 派生的主操作视图；ui_primary_view 等价于 bt=usb=NULL。 */
+void ui_primary_view_full(const UiStateInput *in, const UiWifiValidation *wifi,
+                          const UiDirectValidation *direct,
+                          const UiBluetoothView *bt, const UiUsbView *usb,
+                          UiPrimaryView *out);
+/* 手动 12 位蓝牙地址：允许冒号/连字符/空白作分隔，规范化成 12 位大写十六进制。 */
+void ui_bt_address_validate(const wchar_t *text, wchar_t *normalized, int ncap,
+                            wchar_t *error, int ecap, int *ok);
+void ui_bluetooth_view(const UiBluetoothForm *form, UiBluetoothView *out);
+void ui_usb_view(const UiUsbForm *form, UiUsbView *out);
+/* 就地错误的事实 / 原因 / 下一步（按当前方式）；原始错误码只留在排查日志。 */
+void ui_error_view(const UiStateInput *in, UiErrorView *out);
+/* 连接期间只读摘要行：只列当前方式真正用到的字段（Wi-Fi 4 行 / 蓝牙 1 行 / USB 1 行）。 */
+int ui_lock_summary_rows(const UiStateInput *in, const UiWifiValidation *wifi,
+                         const UiBluetoothView *bt, const UiUsbView *usb,
+                         UiSummaryRow *rows, int capacity);
 void ui_channel_view(const UiStateInput *in, float phone_db, float signal_db,
                      float peak_db, UiChannelView *out);
 void ui_output_view(const UiStateInput *in, UiOutputView *out);

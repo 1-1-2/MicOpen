@@ -368,6 +368,9 @@ void cli_set_defaults(CliArgs *a);
 /* ------------------------------------------------------------- 界面 */
 #define LOG_LINES 200
 #define LOG_LEN   640
+#define UI_BT_MAX_PAIRED   32   /* 蓝牙已配对设备快照上限（与旧菜单一致） */
+#define UI_USB_MAX_DEVICES TRANSPORT_USB_MAX_DEVICES
+#define UI_USB_SERIAL_MAX  TRANSPORT_USB_SERIAL_MAX
 
 typedef struct { char text[LOG_LEN]; wchar_t ts[16]; int kind; } LogLine;
 
@@ -376,6 +379,7 @@ typedef struct {
     HWND  edit_host, edit_port, edit_media;
     HWND  cb_mon_device;       /* 监听输出设备下拉（主栏快捷控制） */
     HWND  edit_ssid, edit_pass;
+    HWND  edit_bt;             /* 蓝牙高级：手动 12 位地址（id 105） */
     HBRUSH br_card;
     HBRUSH br_sunken;           /* 输入框底色刷（= paper_hi，随主题重建） */
     UINT  dpi;
@@ -404,6 +408,18 @@ typedef struct {
     int   direct_show_pass;    /* 口令输入框当前是否明文显示 */
     int   direct_sel;          /* 当前选中的网卡下标（main.c 的候选缓存） */
     char  direct_error[256];   /* 最近一次加入失败的原始原因（只给映射/排查，无口令） */
+    /* 04 蓝牙 / USB 接入：表单快照 + 最近一次只读探测结果（不是连接事实） */
+    wchar_t form_bt_addr[16];      /* 选中的已配对设备地址（12 位大写十六进制） */
+    int   bt_manual;               /* 高级：改用手动 12 位蓝牙地址 */
+    wchar_t form_bt_manual[64];    /* 手动蓝牙地址原始输入 */
+    TransportDevice bt_devices[UI_BT_MAX_PAIRED];
+    int   bt_count;
+    int   bt_probed;
+    TransportUsbProbe usb_probe;   /* 最近一次 transport_usb_probe 的结果 */
+    int   usb_probed;
+    int   usb_probe_busy;          /* 后台探测线程正在运行 */
+    wchar_t form_usb_serial[UI_USB_SERIAL_MAX]; /* 多台时选中的序列号 */
+    int   usb_help_open;           /* USB「怎么准备 ADB」展开 */
     int   stat_half;           /* 500ms 节拍计数 */
     LogLine logs[LOG_LINES];
     int   log_head, log_count;
@@ -434,7 +450,12 @@ enum {
     ID_PASS_TOGGLE,
     ID_ADAPTER0, ID_ADAPTER1, ID_ADAPTER2, ID_ADAPTER3,
     ID_ADAPTER4, ID_ADAPTER5, ID_ADAPTER6, ID_ADAPTER7,
-    ID_MAX_
+    ID_BT_MANUAL, ID_BT_RECHECK, ID_BT_OPEN_SETTINGS,
+    ID_BT_DEV0,                /* +0..+UI_BT_MAX_PAIRED-1：已配对设备行 */
+    ID_USB_RECHECK = ID_BT_DEV0 + UI_BT_MAX_PAIRED,
+    ID_USB_HELP,
+    ID_USB_DEV0,               /* +0..+UI_USB_MAX_DEVICES-1：多台设备行 */
+    ID_MAX_ = ID_USB_DEV0 + UI_USB_MAX_DEVICES
 };
 
 /* 界面模块（详见各 .h） */

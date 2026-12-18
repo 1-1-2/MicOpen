@@ -343,6 +343,25 @@ try:
     time.sleep(.2)
     assert u.IsWindowVisible(host), 'Wi-Fi address field did not return after leaving 无线直连'
     print('PASS direct join form visibility, masked passphrase toggle, invalid submit and return to Wi-Fi')
+    # 04 Bluetooth / USB access: only the current method's fields are shown.
+    # This test never pairs, connects or authorizes a real device.
+    bt_edit = u.GetDlgItem(main, 105)
+    assert bt_edit and not u.IsWindowVisible(bt_edit), 'manual Bluetooth field must start hidden'
+    click(220, 216)  # 蓝牙
+    time.sleep(.4)
+    assert not u.IsWindowVisible(host), 'Wi-Fi address field stayed visible on Bluetooth'
+    assert not u.IsWindowVisible(bt_edit), 'manual Bluetooth field must stay under 更多连接设置'
+    capture_window(main, 'gui-bt-access.png')
+    click(293, 216)  # USB
+    time.sleep(.5)
+    assert not u.IsWindowVisible(host), 'Wi-Fi address field stayed visible on USB'
+    capture_window(main, 'gui-usb-access.png')
+    time.sleep(.5)
+    assert p.poll() is None, 'GUI exited after probing USB conditions'
+    click(74, 216)  # back to Wi-Fi
+    time.sleep(.2)
+    assert u.IsWindowVisible(host), 'Wi-Fi address field did not return after leaving USB'
+    print('PASS Bluetooth/USB access shows only current-method fields and returns to Wi-Fi')
     u.PostMessageW(main, 0x8003, 0, 0)  # WM_APP + 3
     help_window = None
     for _ in range(50):
