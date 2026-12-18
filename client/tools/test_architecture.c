@@ -11,11 +11,15 @@
  */
 #include "../src/app.h"
 #include "../src/transport.h"
+#include "../src/join.h"
+#include "../src/join_session.h"
 #include "../src/monitor.h"
 #include "../src/devio.h"
 #include "../src/opusdec.h"
+#include <ws2tcpip.h>
 #include <stdio.h>
 #include <string.h>
+#include <wchar.h>
 
 static int g_failures;
 static int g_checks;
@@ -82,6 +86,8 @@ static const CapsExpectation k_expected[] = {
     { TRANSPORT_MODE_USB, "usb", TRANSPORT_MEDIA_CONTROL_STREAM, 1, 0, 0, 1 },
     /* hidden TCP diagnostic mode */
     { TRANSPORT_MODE_TCP_DIAGNOSTIC, "tcp-diagnostic", TRANSPORT_MEDIA_CONTROL_STREAM, 1, 0, 0, 1 },
+    /* formal phone-GO join: media/receipt bind + TCP source use the P2P IPv4 */
+    { TRANSPORT_MODE_DIRECT_JOIN, "direct-join", TRANSPORT_MEDIA_UDP, 0, 1, 1, 1 },
 };
 
 static void test_transport_mapping(void)
@@ -152,6 +158,30 @@ static void test_transport_mapping(void)
         check(!ok && conn.sock == INVALID_SOCKET && error[0] != 0,
               "unknown transport mode rejected without connecting");
     }
+    {
+        TransportChoice bound, ignored;
+        TransportConnection conn;
+        char error[256];
+        int ok;
+        check(transport_select_direct_join("192.168.49.164", &bound)
+              && bound.mode == TRANSPORT_MODE_DIRECT_JOIN
+              && bound.caps.media == TRANSPORT_MEDIA_UDP
+              && bound.caps.echo_bypass == 1
+              && strcmp(bound.caps.media_bind, "192.168.49.164") == 0
+              && strcmp(bound.caps.echo_bind, "192.168.49.164") == 0,
+              "direct-join choice binds media and receipt sockets to the P2P IPv4");
+        memset(&ignored, 0xA5, sizeof(ignored));
+        check(!transport_select_direct_join("", &ignored)
+              && !transport_select_direct_join("not-an-ip", &ignored)
+              && !transport_select_direct_join("192.168.49.1:8125", &ignored),
+              "direct-join choice rejects empty/invalid local P2P address (never falls back to all addresses)");
+        error[0] = 0;
+        memset(&conn, 0xA5, sizeof(conn));
+        ok = transport_connect_session(TRANSPORT_MODE_DIRECT_JOIN, "127.0.0.1", 8125,
+                                       &conn, error, sizeof(error));
+        check(!ok && conn.sock == INVALID_SOCKET && error[0] != 0,
+              "direct-join transport refuses to connect without an explicit local P2P bind");
+    }
 }
 
 /* ------------------------------------------------------- 启动单构造与校验 */
@@ -188,6 +218,33 @@ static void test_launch_sheet(void)
         char label[160];
         error[0] = 0;
         memset(&l, 0xA5, sizeof(l));
+        if (mode == TRANSPORT_MODE_DIRECT_JOIN) {
+            TransportChoice bound;
+            snprintf(label, sizeof(label),
+                     "generic launch init refuses direct-join mode %d without local P2P address", mode);
+            check(!eng_launch_init(&l, mode, "192.168.1.20", 8125, 5004, 16000, 26, 55,
+                                   DEV_FEED_WRITE, error, sizeof(error))
+                  && error[0] != 0,
+                  label);
+            error[0] = 0;
+            memset(&l, 0xA5, sizeof(l));
+            transport_select_direct_join("127.0.0.2", &bound);
+            snprintf(label, sizeof(label),
+                     "direct-join launch init mode %d carries bound caps and fields", mode);
+            check(eng_launch_init_direct_join(&l, "127.0.0.2", "192.168.49.1", 8125, 5004,
+                                              16000, 26, 55, DEV_FEED_WRITE,
+                                              error, sizeof(error))
+                  && l.connection.mode == mode
+                  && memcmp(&l.connection.caps, &bound.caps, sizeof(bound.caps)) == 0
+                  && strcmp(l.host, "192.168.49.1") == 0
+                  && l.port == 8125 && l.media_port == 5004
+                  && l.rate == 16000 && l.buffer_ms == 26
+                  && l.gain_db10 == 55 && l.feed == DEV_FEED_WRITE,
+                  label);
+            snprintf(label, sizeof(label), "launch check mode %d accepts the bound direct-join sheet", mode);
+            check(eng_launch_check(&l, error, sizeof(error)), label);
+            continue;
+        }
         transport_select(mode, &expected);
         snprintf(label, sizeof(label), "launch init mode %d carries connection, caps and fields", mode);
         check(eng_launch_init(&l, mode, "192.168.1.20", 8125, 5004, 16000, 26, 55,
@@ -205,6 +262,30 @@ static void test_launch_sheet(void)
 
     check(make_valid_launch(&base), "build base valid launch sheet");
     check(eng_launch_check(&base, error, sizeof(error)), "accepts base valid launch sheet");
+
+    /* 正式无线直连加入的本地绑定是启动单的一部分，任何缺失/错配都必须拒绝。 */
+    {
+        EngLaunch dj, bad;
+        error[0] = 0;
+        check(eng_launch_init_direct_join(&dj, "127.0.0.2", "127.0.0.1", 8125, 0,
+                                          48000, 60, 0, DEV_FEED_IOCTL, error, sizeof(error))
+              && eng_launch_check(&dj, error, sizeof(error)),
+              "accepts a valid bound direct-join launch sheet");
+        bad = dj; bad.connection.caps.media_bind[0] = 0;
+        expect_rejected(bad, "direct-join sheet without media bind address");
+        bad = dj; bad.connection.caps.echo_bind[0] = 0;
+        expect_rejected(bad, "direct-join sheet without receipt bind address");
+        bad = dj; strcpy(bad.connection.caps.echo_bind, "127.0.0.3");
+        expect_rejected(bad, "direct-join sheet with a mismatched receipt bind address");
+        error[0] = 0;
+        check(!eng_launch_init_direct_join(&bad, "", "127.0.0.1", 8125, 0, 48000, 60, 0,
+                                           DEV_FEED_IOCTL, error, sizeof(error)) && error[0] != 0,
+              "direct-join launch init rejects an empty local P2P address");
+        error[0] = 0;
+        check(!eng_launch_init_direct_join(&bad, "not-an-ip", "127.0.0.1", 8125, 0, 48000, 60, 0,
+                                           DEV_FEED_IOCTL, error, sizeof(error)) && error[0] != 0,
+              "direct-join launch init rejects an invalid local P2P address");
+    }
 
     /* 合法的取值端点。 */
     for (i = 0; i < sizeof(rates) / sizeof(rates[0]); i++) {
@@ -474,6 +555,696 @@ static void test_engine_thread_lifecycle(void)
     WSACleanup();
 }
 
+static int udp_bind_specific(const char *ip, int port)
+{
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    SOCKADDR_IN addr;
+    BOOL exclusive = TRUE;
+    int ok = 0;
+    if (s == INVALID_SOCKET) return -1;
+    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&exclusive, sizeof(exclusive));
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((u_short)port);
+    if (InetPtonA(AF_INET, ip, &addr.sin_addr) != 1) { closesocket(s); return -2; }
+    if (bind(s, (SOCKADDR *)&addr, sizeof(addr)) == 0) ok = 1;
+    closesocket(s);
+    return ok;
+}
+
+static int free_adjacent_udp_pair(int *out_port)
+{
+    int attempt;
+    for (attempt = 0; attempt < 64; attempt++) {
+        SOCKET a = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP), b;
+        SOCKADDR_IN addr;
+        int len = sizeof(addr), p;
+        BOOL exclusive = TRUE;
+        if (a == INVALID_SOCKET) return 0;
+        setsockopt(a, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&exclusive, sizeof(exclusive));
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        InetPtonA(AF_INET, "127.0.0.2", &addr.sin_addr);
+        if (bind(a, (SOCKADDR *)&addr, sizeof(addr)) != 0
+            || getsockname(a, (SOCKADDR *)&addr, &len) != 0) {
+            closesocket(a);
+            continue;
+        }
+        p = ntohs(addr.sin_port);
+        if (p <= 0 || p >= 65535) { closesocket(a); continue; }
+        b = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (b == INVALID_SOCKET) { closesocket(a); continue; }
+        setsockopt(b, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&exclusive, sizeof(exclusive));
+        addr.sin_port = htons((u_short)(p + 1));
+        if (bind(b, (SOCKADDR *)&addr, sizeof(addr)) == 0) {
+            closesocket(b);
+            closesocket(a);
+            *out_port = p;
+            return 1;
+        }
+        closesocket(b);
+        closesocket(a);
+    }
+    return 0;
+}
+
+static SOCKET accept_with_timeout(SOCKET listener, DWORD timeout_ms,
+                                  char *peer_ip, int peer_cap)
+{
+    fd_set rf;
+    struct timeval tv;
+    SOCKADDR_IN peer;
+    int len = sizeof(peer);
+    SOCKET s;
+    FD_ZERO(&rf);
+    FD_SET(listener, &rf);
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    if (select(0, &rf, NULL, NULL, &tv) <= 0) return INVALID_SOCKET;
+    s = accept(listener, (SOCKADDR *)&peer, &len);
+    if (s != INVALID_SOCKET && peer_ip && peer_cap > 0) {
+        if (!InetNtopA(AF_INET, &peer.sin_addr, peer_ip, peer_cap)) peer_ip[0] = 0;
+    }
+    return s;
+}
+
+static void test_direct_join_local_binding(void)
+{
+    WSADATA wsa;
+    int wsa_ready, listener_port = 0;
+    SOCKET listener;
+
+    printf("\n== architecture: direct-join local binding (loopback only) ==\n");
+    wsa_ready = WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+    check(wsa_ready, "WSAStartup for direct-join local-binding tests");
+    if (!wsa_ready) return;
+
+    /* 1. Control connection: TCP source must be the selected local P2P IPv4. */
+    listener = listen_loopback(&listener_port);
+    check(listener != INVALID_SOCKET, "open loopback listener for direct-join TCP source bind");
+    if (listener != INVALID_SOCKET) {
+        TransportChoice choice;
+        TransportConnection conn;
+        char error[256] = {0}, peer[16] = {0};
+        SOCKET accepted = INVALID_SOCKET;
+        check(transport_select_direct_join("127.0.0.2", &choice),
+              "build direct-join choice for loopback alias 127.0.0.2");
+        error[0] = 0;
+        check(transport_connect_choice(&choice, "127.0.0.1", listener_port, &conn,
+                                       error, sizeof(error)),
+              "direct-join control connection succeeds from an explicit local address");
+        accepted = accept_with_timeout(listener, 3000, peer, sizeof(peer));
+        check(accepted != INVALID_SOCKET && strcmp(peer, "127.0.0.2") == 0,
+              "direct-join control TCP connection is bound to the P2P local address (accepted peer is 127.0.0.2)");
+        if (accepted != INVALID_SOCKET) closesocket(accepted);
+        if (conn.sock != INVALID_SOCKET) closesocket(conn.sock);
+        closesocket(listener);
+    }
+    listener = listen_loopback(&listener_port);
+    check(listener != INVALID_SOCKET, "open loopback listener for failed local-bind probe");
+    if (listener != INVALID_SOCKET) {
+        TransportChoice choice;
+        TransportConnection conn;
+        char error[256] = {0};
+        fd_set rf;
+        struct timeval tv = {0, 0};
+        memset(&conn, 0, sizeof(conn));
+        transport_select_direct_join("192.0.2.123", &choice);
+        check(!transport_connect_choice(&choice, "127.0.0.1", listener_port, &conn,
+                                        error, sizeof(error))
+              && conn.sock == INVALID_SOCKET && strstr(error, "无法绑定") != NULL,
+              "direct-join control connection fails explicitly when its local P2P address cannot be bound");
+        FD_ZERO(&rf); FD_SET(listener, &rf);
+        check(select(0, &rf, NULL, NULL, &tv) <= 0,
+              "failed control local bind never falls back to connecting from another address");
+        closesocket(listener);
+    }
+
+    /* 2. Engine session: TCP source + media UDP + receipt UDP use the P2P IPv4. */
+    {
+        int media_port = 0;
+        EngLaunch launch;
+        EngineStats st;
+        char error[256] = {0}, peer[16] = {0};
+        SOCKET accepted = INVALID_SOCKET;
+        listener = listen_loopback(&listener_port);
+        check(listener != INVALID_SOCKET && free_adjacent_udp_pair(&media_port) && media_port > 0,
+              "prepare loopback listener and free adjacent media/receipt ports");
+        if (listener != INVALID_SOCKET && media_port > 0) {
+            error[0] = 0;
+            check(eng_launch_init_direct_join(&launch, "127.0.0.2", "127.0.0.1", listener_port,
+                                              media_port, 48000, 60, 0, DEV_FEED_IOCTL,
+                                              error, sizeof(error)),
+                  "build direct-join launch for loopback alias 127.0.0.2");
+            error[0] = 0;
+            check(eng_start(&launch, error, sizeof(error)),
+                  "start direct-join engine session");
+            accepted = accept_with_timeout(listener, 3000, peer, sizeof(peer));
+            check(accepted != INVALID_SOCKET && strcmp(peer, "127.0.0.2") == 0,
+                  "engine control connection uses the bound P2P local IPv4");
+            check(wait_for_engine_state(ST_HANDSHAKE, 3000),
+                  "direct-join engine reaches the handshake state");
+            check(udp_bind_specific("127.0.0.2", media_port) == 0,
+                  "media UDP port is occupied on the P2P address while the session runs");
+            check(udp_bind_specific("127.0.0.1", media_port) == 1,
+                  "media UDP socket is bound to the P2P address, not all local addresses");
+            check(udp_bind_specific("127.0.0.2", media_port + 1) == 0,
+                  "receipt UDP port is occupied on the P2P address while the session runs");
+            check(udp_bind_specific("127.0.0.1", media_port + 1) == 1,
+                  "receipt UDP socket is bound to the P2P address, not all local addresses");
+            eng_stop();
+            eng_snapshot(&st);
+            check(st.state == ST_IDLE, "explicit stop after direct-join session leaves ST_IDLE");
+            check(udp_bind_specific("127.0.0.2", media_port) == 1
+                  && udp_bind_specific("127.0.0.2", media_port + 1) == 1,
+                  "direct-join stop releases both bound UDP sockets");
+            if (accepted != INVALID_SOCKET) closesocket(accepted);
+            closesocket(listener);
+        }
+    }
+
+    /* 3. Media bind failure: explicit error, no silent all-address fallback. */
+    {
+        int media_port = free_udp_port();
+        EngLaunch bad;
+        EngineStats st;
+        char error[256] = {0};
+        check(media_port > 0, "find a free UDP port for the local-bind failure probe");
+        if (media_port > 0) {
+            error[0] = 0;
+            check(eng_launch_init_direct_join(&bad, "192.0.2.123", "127.0.0.1",
+                                              closed_loopback_tcp_port(), media_port,
+                                              48000, 60, 0, DEV_FEED_IOCTL,
+                                              error, sizeof(error)),
+                  "build direct-join launch with an unassigned local P2P address");
+            error[0] = 0;
+            check(eng_start(&bad, error, sizeof(error)),
+                  "start launch so the worker validates the explicit media bind");
+            check(wait_for_engine_state(ST_ERROR, 3000),
+                  "unbindable local P2P address reaches ST_ERROR");
+            eng_snapshot(&st);
+            check(st.state == ST_ERROR
+                  && strstr(st.last_error, "无法绑定本地地址 192.0.2.123") != NULL
+                  && strstr(st.last_error, "不会回退") != NULL,
+                  "media bind failure names the P2P address and refuses fallback to all local addresses");
+            check(udp_bind_specific("127.0.0.1", media_port) == 1 && can_bind_udp_port(media_port),
+                  "failed media bind did not leave a wildcard socket and releases its port");
+        }
+    }
+
+    /* 4. Receipt bind failure: explicit failure for a bound session (no degrade). */
+    {
+        int media_port = 0;
+        SOCKET squatter = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        SOCKADDR_IN addr;
+        BOOL exclusive = TRUE;
+        EngLaunch bad;
+        EngineStats st;
+        char error[256] = {0};
+        check(free_adjacent_udp_pair(&media_port) && media_port > 0,
+              "find adjacent media/receipt ports for the receipt-bind failure probe");
+        if (media_port > 0 && squatter != INVALID_SOCKET) {
+            setsockopt(squatter, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                       (char *)&exclusive, sizeof(exclusive));
+            memset(&addr, 0, sizeof(addr));
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons((u_short)(media_port + 1));
+            InetPtonA(AF_INET, "127.0.0.2", &addr.sin_addr);
+            check(bind(squatter, (SOCKADDR *)&addr, sizeof(addr)) == 0,
+                  "occupy the receipt port on the P2P address");
+            error[0] = 0;
+            check(eng_launch_init_direct_join(&bad, "127.0.0.2", "127.0.0.1",
+                                              closed_loopback_tcp_port(), media_port,
+                                              48000, 60, 0, DEV_FEED_IOCTL,
+                                              error, sizeof(error)),
+                  "build direct-join launch with an occupied receipt port");
+            error[0] = 0;
+            check(eng_start(&bad, error, sizeof(error)),
+                  "start launch so the worker validates the explicit receipt bind");
+            check(wait_for_engine_state(ST_ERROR, 3000),
+                  "receipt bind failure reaches ST_ERROR");
+            eng_snapshot(&st);
+            check(st.state == ST_ERROR && strstr(st.last_error, "回执") != NULL
+                  && strstr(st.last_error, "127.0.0.2") != NULL
+                  && strstr(st.last_error, "不会回退") != NULL,
+                  "receipt bind failure is explicit, names the P2P address, and does not silently degrade");
+            closesocket(squatter);
+            check(udp_bind_specific("127.0.0.2", media_port) == 1
+                  && udp_bind_specific("127.0.0.2", media_port + 1) == 1,
+                  "receipt bind failure releases the media socket and the receipt port");
+        } else if (squatter != INVALID_SOCKET) {
+            closesocket(squatter);
+        }
+    }
+    WSACleanup();
+}
+
+/* ---- injected WLAN/system seam for the whole join-session lifecycle ---- */
+static struct {
+    int open_calls, close_calls, set_calls, connect_calls, disconnect_calls, delete_calls;
+    DWORD set_rc, connect_rc, delete_rc;
+    wchar_t last_created[128], deleted_name[128];
+    int query_calls, query_should_fail, slow_query;
+    char ipv4[16], gateway[16];
+    unsigned prefix;
+    int set_metric_calls, fw_apply_calls;
+} g_js;
+
+static DWORD WINAPI js_open(DWORD version, PVOID reserved, PDWORD negotiated, PHANDLE handle)
+{
+    (void)version; (void)reserved;
+    g_js.open_calls++;
+    if (negotiated) *negotiated = 2;
+    if (handle) *handle = (HANDLE)(ULONG_PTR)0x4A534E;
+    return ERROR_SUCCESS;
+}
+static DWORD WINAPI js_close(HANDLE h, PVOID reserved)
+{
+    (void)h; (void)reserved;
+    g_js.close_calls++;
+    return ERROR_SUCCESS;
+}
+static DWORD WINAPI js_set_profile(HANDLE h, const GUID *guid, DWORD flags, LPCWSTR xml,
+                                   LPCWSTR security, WINBOOL overwrite, PVOID reserved,
+                                   DWORD *reason)
+{
+    (void)h; (void)guid; (void)flags; (void)xml; (void)security; (void)overwrite;
+    (void)reserved;
+    g_js.set_calls++;
+    if (reason) *reason = 0;
+    return g_js.set_rc;
+}
+static DWORD WINAPI js_connect(HANDLE h, const GUID *guid,
+                               PWLAN_CONNECTION_PARAMETERS params, PVOID reserved)
+{
+    (void)h; (void)guid; (void)reserved;
+    g_js.connect_calls++;
+    if (params && params->strProfile) {
+        wcsncpy(g_js.last_created, params->strProfile, 127);
+        g_js.last_created[127] = 0;
+    }
+    return g_js.connect_rc;
+}
+static DWORD WINAPI js_query(HANDLE h, const GUID *guid, WLAN_INTF_OPCODE op, PVOID reserved,
+                             PDWORD size, PVOID *data, WLAN_OPCODE_VALUE_TYPE *vt)
+{
+    (void)h; (void)guid; (void)op; (void)reserved; (void)size; (void)data; (void)vt;
+    return ERROR_ACCESS_DENIED;
+}
+static DWORD WINAPI js_disconnect(HANDLE h, const GUID *guid, PVOID reserved)
+{
+    (void)h; (void)guid; (void)reserved;
+    g_js.disconnect_calls++;
+    return ERROR_SUCCESS;
+}
+static DWORD WINAPI js_delete_profile(HANDLE h, const GUID *guid, LPCWSTR name, PVOID reserved)
+{
+    (void)h; (void)guid; (void)reserved;
+    g_js.delete_calls++;
+    if (name) { wcsncpy(g_js.deleted_name, name, 127); g_js.deleted_name[127] = 0; }
+    return g_js.delete_rc;
+}
+static VOID WINAPI js_free(PVOID p) { (void)p; }
+
+static int js_enum_ifaces(MicJoinIface *out, int cap)
+{
+    if (!out || cap < 2) return -1;
+    memset(out, 0, (size_t)cap * sizeof(*out));
+    strcpy(out[0].name, "WLAN 2");
+    strcpy(out[0].guid, "{251fbe41-09f7-487e-b1df-48723c9fa875}");
+    out[0].index = 4;
+    out[0].wireless = 1;
+    strcpy(out[1].name, "Ethernet");
+    out[1].wireless = 0;
+    return 2;
+}
+static int js_query_ipv4(unsigned index, char *ipv4, int ipv4cap, unsigned *prefix,
+                         char *gateway, int gatewaycap)
+{
+    (void)index;
+    g_js.query_calls++;
+    if (g_js.query_should_fail) return 0;
+    if (ipv4 && ipv4cap > 0) snprintf(ipv4, (size_t)ipv4cap, "%s", g_js.ipv4);
+    if (prefix) *prefix = g_js.prefix;
+    if (gateway && gatewaycap > 0) snprintf(gateway, (size_t)gatewaycap, "%s", g_js.gateway);
+    return 1;
+}
+static int js_default_routes(unsigned index, unsigned *other, unsigned *selfm, int *self_has)
+{
+    (void)index;
+    if (other) *other = 35;
+    if (selfm) *selfm = 55;
+    if (self_has) *self_has = 1;
+    return 0;
+}
+static int js_get_metric(unsigned index, unsigned *metric)
+{
+    (void)index;
+    if (metric) *metric = 45;
+    return 0;
+}
+static int js_set_metric(unsigned index, unsigned metric)
+{
+    (void)index; (void)metric;
+    g_js.set_metric_calls++;
+    return 0;
+}
+static void js_sleep_ms(unsigned ms)
+{
+    if (g_js.slow_query) Sleep(ms ? ms : 5);
+}
+static int js_fw_exists(const char *rule_name, int *exists, char *error, int cap)
+{
+    (void)rule_name; (void)error; (void)cap;
+    if (exists) *exists = 0;
+    return 0;
+}
+static int js_fw_apply(const char *rule_name, const char *subnet, unsigned port, int add,
+                       char *error, int cap)
+{
+    (void)rule_name; (void)subnet; (void)port; (void)add; (void)error; (void)cap;
+    g_js.fw_apply_calls++;
+    return 0;
+}
+
+static MicJoinWlanApi g_js_wlan;
+static MicJoinSystemApi g_js_sys;
+
+static void js_install(void)
+{
+    memset(&g_js, 0, sizeof(g_js));
+    g_js.set_rc = ERROR_SUCCESS;
+    g_js.connect_rc = ERROR_SUCCESS;
+    g_js.delete_rc = ERROR_SUCCESS;
+    strcpy(g_js.ipv4, "127.0.0.2");
+    strcpy(g_js.gateway, "127.0.0.1");
+    g_js.prefix = 8;
+    memset(&g_js_wlan, 0, sizeof(g_js_wlan));
+    g_js_wlan.open = js_open;
+    g_js_wlan.close = js_close;
+    g_js_wlan.set_profile = js_set_profile;
+    g_js_wlan.connect = js_connect;
+    g_js_wlan.query_interface = js_query;
+    g_js_wlan.disconnect = js_disconnect;
+    g_js_wlan.delete_profile = js_delete_profile;
+    g_js_wlan.free_memory = js_free;
+    memset(&g_js_sys, 0, sizeof(g_js_sys));
+    g_js_sys.query_ipv4 = js_query_ipv4;
+    g_js_sys.default_routes = js_default_routes;
+    g_js_sys.get_metric = js_get_metric;
+    g_js_sys.set_metric = js_set_metric;
+    g_js_sys.sleep_ms = js_sleep_ms;
+    g_js_sys.firewall_apply = js_fw_apply;
+    g_js_sys.firewall_exists = js_fw_exists;
+    g_js_sys.enum_ifaces = js_enum_ifaces;
+    mic_join_set_wlan_api(&g_js_wlan);
+    mic_join_set_system_api(&g_js_sys);
+}
+
+static void js_uninstall(void)
+{
+    mic_join_set_wlan_api(NULL);
+    mic_join_set_system_api(NULL);
+}
+
+static int wait_join_phase(int want, DWORD timeout_ms)
+{
+    DWORD started = GetTickCount();
+    for (;;) {
+        MicJoinSessionStatus s;
+        mic_join_session_status(&s);
+        if (s.phase == want) return 1;
+        if ((DWORD)(GetTickCount() - started) >= timeout_ms) return 0;
+        Sleep(10);
+    }
+}
+
+static void make_join_session_config(MicJoinSessionConfig *cfg, int port)
+{
+    mic_join_session_config_init(cfg);
+    strcpy(cfg->interface_name, "WLAN 2");
+    strcpy(cfg->ssid, "DIRECT-4X-bbbb");
+    strcpy(cfg->passphrase, "cVN2YHmq");
+    cfg->port = port;
+}
+
+static void test_join_session_lifecycle(void)
+{
+    WSADATA wsa;
+    int wsa_ready, listener_port = 0;
+    SOCKET listener;
+    MicJoinSessionConfig cfg;
+    MicJoinSessionConfig defaults;
+
+    printf("\n== architecture: join session lifecycle (injected WLAN/system, loopback engine) ==\n");
+    wsa_ready = WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+    check(wsa_ready, "WSAStartup for join-session lifecycle tests");
+    if (!wsa_ready) return;
+    mic_join_session_config_init(&defaults);
+    check(defaults.port == 8125 && defaults.media_port == 0 && defaults.rate == 48000
+          && defaults.buffer_ms == 60 && defaults.gain_db10 == 0
+          && defaults.feed == DEV_FEED_IOCTL && defaults.non_broadcast == 1
+          && defaults.host[0] == 0,
+          "join-session config defaults are 8125/random/48k/60ms/0dB/ioctl/non-broadcast/no host");
+
+    listener = listen_loopback(&listener_port);
+    check(listener != INVALID_SOCKET, "open loopback listener for join-session lifecycle");
+    if (listener != INVALID_SOCKET) {
+        MicJoinSessionStatus st;
+        EngineStats est;
+        char error[256] = {0}, peer[16] = {0};
+        wchar_t first_name[128] = {0}, second_name[128] = {0};
+        SOCKET accepted;
+        int media_port = 0;
+
+        js_install();
+        make_join_session_config(&cfg, listener_port);
+        error[0] = 0;
+        check(mic_join_session_start(&cfg, error, sizeof(error)),
+              "start asynchronous join session");
+        accepted = accept_with_timeout(listener, 3000, peer, sizeof(peer));
+        check(accepted != INVALID_SOCKET && strcmp(peer, "127.0.0.2") == 0,
+              "join session engine connects from the bound P2P local IPv4");
+        check(wait_join_phase(MIC_JOIN_SESSION_ACTIVE, 3000),
+              "join session reaches ACTIVE after the engine connects");
+        mic_join_session_status(&st);
+        check(st.phase == MIC_JOIN_SESSION_ACTIVE && st.engine_started == 1
+              && st.canceled == 0 && st.error[0] == 0
+              && strcmp(st.local_ipv4, "127.0.0.2") == 0
+              && strcmp(st.host, "127.0.0.1") == 0,
+              "join status carries P2P IPv4, derived phone host and engine state");
+        check(g_js.set_calls == 1 && g_js.connect_calls == 1 && g_js.delete_calls == 0
+              && g_js.disconnect_calls == 0 && g_js.open_calls == 1 && g_js.close_calls == 1,
+              "profile and WLAN handle stay alive while the join session is ACTIVE");
+        if (g_js.last_created[0]) wcsncpy(first_name, g_js.last_created, 127);
+        check(first_name[0] && wcscmp(first_name, L"DIRECT-4X-bbbb") != 0,
+              "join session uses an owned profile name, not the SSID");
+        error[0] = 0;
+        check(!mic_join_session_start(&cfg, error, sizeof(error)) && error[0] != 0,
+              "a second join start is refused while the session is ACTIVE");
+        eng_snapshot(&est);
+        media_port = est.media_port;
+        mic_join_session_stop();
+        mic_join_session_status(&st);
+        check(st.phase == MIC_JOIN_SESSION_IDLE && st.engine_started == 0
+              && st.canceled == 0 && st.error[0] == 0,
+              "stop returns the join session to a clean IDLE state");
+        check(g_js.delete_calls == 1 && g_js.disconnect_calls == 1
+              && wcscmp(g_js.deleted_name, first_name) == 0
+              && wcscmp(g_js.deleted_name, L"DIRECT-4X-bbbb") != 0,
+              "stop disconnects only the selected NIC and deletes only the owned profile");
+        check(g_js.fw_apply_calls == 0 && g_js.set_metric_calls == 0,
+              "normal join/stop path changes no unrelated firewall rule or metric");
+        if (media_port > 0 && media_port < 65535) {
+            check(udp_bind_specific("127.0.0.2", media_port) == 1
+                  && udp_bind_specific("127.0.0.2", media_port + 1) == 1,
+                  "join-session stop releases engine media and receipt sockets");
+        }
+        if (accepted != INVALID_SOCKET) closesocket(accepted);
+
+        /* Repeat join: fresh owned profile, same bound behavior. */
+        error[0] = 0;
+        check(mic_join_session_start(&cfg, error, sizeof(error)),
+              "join session can start again after stop");
+        accepted = accept_with_timeout(listener, 3000, peer, sizeof(peer));
+        check(accepted != INVALID_SOCKET && strcmp(peer, "127.0.0.2") == 0,
+              "repeated join session still binds the engine to the P2P local IPv4");
+        check(wait_join_phase(MIC_JOIN_SESSION_ACTIVE, 3000),
+              "repeated join session reaches ACTIVE");
+        if (g_js.last_created[0]) wcsncpy(second_name, g_js.last_created, 127);
+        check(second_name[0] && wcscmp(second_name, first_name) != 0 && g_js.set_calls == 2,
+              "repeated join creates a fresh owned profile name");
+        mic_join_session_stop();
+        mic_join_session_status(&st);
+        check(st.phase == MIC_JOIN_SESSION_IDLE && g_js.delete_calls == 2
+              && wcscmp(g_js.deleted_name, second_name) == 0,
+              "repeated join stop deletes only its own new profile");
+        if (accepted != INVALID_SOCKET) closesocket(accepted);
+        closesocket(listener);
+        js_uninstall();
+    }
+    WSACleanup();
+}
+
+static void test_join_session_failure_and_cancel(void)
+{
+    WSADATA wsa;
+    int wsa_ready, listener_port = 0, deletes_before;
+    SOCKET listener, accepted;
+    MicJoinSessionConfig cfg;
+    MicJoinSessionStatus st;
+    char error[256] = {0}, peer[16] = {0};
+    wchar_t first_name[128] = {0}, retry_name[128] = {0};
+    DWORD started;
+
+    printf("\n== architecture: join session failure, cancel and retry ==\n");
+    wsa_ready = WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+    check(wsa_ready, "WSAStartup for join-session failure/cancel tests");
+    if (!wsa_ready) return;
+    listener = listen_loopback(&listener_port);
+    check(listener != INVALID_SOCKET, "open loopback listener for failure/cancel tests");
+    if (listener == INVALID_SOCKET) { WSACleanup(); return; }
+    make_join_session_config(&cfg, listener_port);
+    js_install();
+
+    /* Association failure: worker rolls back automatically, no engine started. */
+    g_js.connect_rc = ERROR_ACCESS_DENIED;
+    error[0] = 0;
+    check(mic_join_session_start(&cfg, error, sizeof(error)),
+          "start join session that fails at WPA2 association");
+    check(wait_join_phase(MIC_JOIN_SESSION_ERROR, 3000),
+          "failed join session reaches ERROR without caller stop");
+    mic_join_session_status(&st);
+    check(st.phase == MIC_JOIN_SESSION_ERROR && st.engine_started == 0 && st.error[0] != 0,
+          "failed join session reports its error and has no engine");
+    check(g_js.delete_calls == 1 && g_js.disconnect_calls == 1
+          && wcscmp(g_js.deleted_name, g_js.last_created) == 0
+          && wcscmp(g_js.deleted_name, L"DIRECT-4X-bbbb") != 0,
+          "failed join rolls back and deletes only the owned profile");
+    wcsncpy(first_name, g_js.last_created, 127);
+    mic_join_session_stop();
+    mic_join_session_status(&st);
+    check(st.phase == MIC_JOIN_SESSION_IDLE && st.error[0] == 0,
+          "stop after failure reaps the worker and clears to IDLE");
+
+    /* Retry after failure succeeds with a fresh profile. */
+    g_js.connect_rc = ERROR_SUCCESS;
+    error[0] = 0;
+    check(mic_join_session_start(&cfg, error, sizeof(error)),
+          "join session can retry after a failed join");
+    accepted = accept_with_timeout(listener, 3000, peer, sizeof(peer));
+    check(accepted != INVALID_SOCKET && strcmp(peer, "127.0.0.2") == 0,
+          "retry after failure binds the engine to the P2P local IPv4");
+    check(wait_join_phase(MIC_JOIN_SESSION_ACTIVE, 3000),
+          "retry after failure reaches ACTIVE");
+    wcsncpy(retry_name, g_js.last_created, 127);
+    check(retry_name[0] && wcscmp(retry_name, first_name) != 0 && g_js.set_calls == 2,
+          "retry after failure creates a fresh owned profile name");
+    mic_join_session_stop();
+    check(g_js.delete_calls == 2 && wcscmp(g_js.deleted_name, retry_name) == 0,
+          "stopping the retry deletes only the retry's profile");
+    if (accepted != INVALID_SOCKET) closesocket(accepted);
+
+    /* Cancel while the join is waiting for IPv4. */
+    deletes_before = g_js.delete_calls;
+    g_js.query_should_fail = 1;
+    g_js.slow_query = 1;
+    g_js.query_calls = 0;
+    error[0] = 0;
+    check(mic_join_session_start(&cfg, error, sizeof(error)),
+          "start join session that will wait for IPv4");
+    started = GetTickCount();
+    while (g_js.query_calls == 0 && GetTickCount() - started < 2000) Sleep(10);
+    check(g_js.query_calls > 0, "join worker enters the IPv4 wait");
+    mic_join_session_cancel();
+    check(wait_join_phase(MIC_JOIN_SESSION_IDLE, 3000),
+          "cancelled join session returns to IDLE");
+    mic_join_session_status(&st);
+    check(st.phase == MIC_JOIN_SESSION_IDLE && st.canceled == 1 && st.engine_started == 0,
+          "cancelled join reports canceled with no engine started");
+    check(g_js.delete_calls == deletes_before + 1
+          && wcscmp(g_js.deleted_name, g_js.last_created) == 0,
+          "cancellation during IPv4 wait rolls back and deletes only the owned profile");
+    mic_join_session_stop();
+    mic_join_session_status(&st);
+    check(st.phase == MIC_JOIN_SESSION_IDLE && st.canceled == 0 && st.error[0] == 0,
+          "stop reaps the cancelled join worker cleanly");
+
+    /* Retry after cancellation must succeed. */
+    g_js.query_should_fail = 0;
+    g_js.slow_query = 0;
+    g_js.connect_rc = ERROR_SUCCESS;
+    error[0] = 0;
+    check(mic_join_session_start(&cfg, error, sizeof(error)),
+          "join session can start again after cancellation");
+    accepted = accept_with_timeout(listener, 3000, peer, sizeof(peer));
+    check(accepted != INVALID_SOCKET && wait_join_phase(MIC_JOIN_SESSION_ACTIVE, 3000),
+          "retry after cancellation reaches ACTIVE");
+    mic_join_session_stop();
+    check(g_js.delete_calls == deletes_before + 2,
+          "stopping retry after cancellation deletes only that attempt's profile");
+    if (accepted != INVALID_SOCKET) closesocket(accepted);
+    closesocket(listener);
+    js_uninstall();
+    WSACleanup();
+}
+
+static void test_join_session_engine_failure_rollback(void)
+{
+    WSADATA wsa;
+    int wsa_ready, listener_port = 0;
+    SOCKET listener, accepted;
+    MicJoinSessionConfig cfg;
+    MicJoinSessionStatus st;
+    char error[256] = {0}, peer[16] = {0};
+    wchar_t first_name[128] = {0};
+
+    printf("\n== architecture: join session engine-failure rollback ==\n");
+    wsa_ready = WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+    check(wsa_ready, "WSAStartup for engine-failure rollback test");
+    if (!wsa_ready) return;
+    listener = listen_loopback(&listener_port);
+    check(listener != INVALID_SOCKET, "open loopback listener for engine-failure test");
+    if (listener == INVALID_SOCKET) { WSACleanup(); return; }
+    make_join_session_config(&cfg, listener_port);
+    js_install();
+    error[0] = 0;
+    check(mic_join_session_start(&cfg, error, sizeof(error)),
+          "start join session for engine-failure rollback");
+    accepted = accept_with_timeout(listener, 3000, peer, sizeof(peer));
+    check(accepted != INVALID_SOCKET && strcmp(peer, "127.0.0.2") == 0,
+          "engine connects from bound P2P address before peer closes");
+    wcsncpy(first_name, g_js.last_created, 127);
+    if (accepted != INVALID_SOCKET) closesocket(accepted); /* peer closes mid-session */
+    check(wait_join_phase(MIC_JOIN_SESSION_ERROR, 3000),
+          "engine failure drives the join session to ERROR");
+    mic_join_session_status(&st);
+    check(st.phase == MIC_JOIN_SESSION_ERROR && st.engine_started == 0 && st.error[0] != 0,
+          "engine failure is reported and the engine has been stopped");
+    check(g_js.delete_calls == 1 && g_js.disconnect_calls == 1
+          && wcscmp(g_js.deleted_name, first_name) == 0,
+          "engine failure rolls back only this attempt's owned profile");
+    mic_join_session_stop();
+    mic_join_session_status(&st);
+    check(st.phase == MIC_JOIN_SESSION_IDLE && st.error[0] == 0,
+          "stop clears the failed session to IDLE");
+
+    /* Retry after engine failure. */
+    error[0] = 0;
+    check(mic_join_session_start(&cfg, error, sizeof(error)),
+          "join session retries after engine failure");
+    accepted = accept_with_timeout(listener, 3000, peer, sizeof(peer));
+    check(accepted != INVALID_SOCKET && wait_join_phase(MIC_JOIN_SESSION_ACTIVE, 3000),
+          "retry after engine failure reaches ACTIVE");
+    mic_join_session_stop();
+    check(g_js.delete_calls == 2 && wcscmp(g_js.deleted_name, g_js.last_created) == 0,
+          "retry after engine failure cleans up its own profile");
+    if (accepted != INVALID_SOCKET) closesocket(accepted);
+    closesocket(listener);
+    js_uninstall();
+    WSACleanup();
+}
+
 int main(void)
 {
     printf("== architecture: transport capability handoff ==\n");
@@ -481,6 +1252,11 @@ int main(void)
     printf("\n== architecture: engine launch sheet ==\n");
     test_launch_sheet();
     test_engine_thread_lifecycle();
+    test_direct_join_local_binding();
+    test_join_session_lifecycle();
+    test_join_session_failure_and_cancel();
+    test_join_session_engine_failure_rollback();
+    mic_join_session_stop();
     printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

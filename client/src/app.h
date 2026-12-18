@@ -208,6 +208,12 @@ typedef struct {
 int  eng_launch_init(EngLaunch *out, int transport_mode, const char *host,
                      int port, int media_port, int rate, int buffer_ms,
                      int gain_db10, DevFeedMode feed, char *error, int cap);
+/* “手机建组、电脑加入”的启动单：connection.mode = TRANSPORT_MODE_DIRECT_JOIN，
+ * 控制/媒体/回执都显式绑定 local_ipv4（P2P 地址），host 是手机 P2P 地址。
+ * 没有本地 P2P 地址时不可构造，避免静默退回所有本地地址。 */
+int  eng_launch_init_direct_join(EngLaunch *out, const char *local_ipv4, const char *host,
+                                 int port, int media_port, int rate, int buffer_ms,
+                                 int gain_db10, DevFeedMode feed, char *error, int cap);
 /* 启动单校验（纯函数，不改运行状态）：返回 1 合法；0 时 error 写明原因。 */
 int  eng_launch_check(const EngLaunch *launch, char *error, int cap);
 /* 校验一次并启动会话。失败返回 0 且 error 写明原因。

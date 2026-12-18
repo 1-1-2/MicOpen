@@ -26,7 +26,7 @@ $target = "$out/test_join.dll"
 
 if ($zig) {
     & $zig cc -target x86_64-windows-gnu -shared -std=c99 -O2 -DMICLINK_JOIN_TEST `
-        $fixture $join -o $target -lwlanapi -liphlpapi -lole32 -lws2_32
+        $fixture $join -o $target -lwlanapi -liphlpapi -lole32 -loleaut32 -lws2_32
     if ($LASTEXITCODE -ne 0) { throw 'join test fixture build failed (zig cc)' }
 } else {
     $cc = $env:CC
@@ -34,7 +34,7 @@ if ($zig) {
     if (-not $cc) {
         throw 'No C compiler found: install mingw-w64 gcc, or provide a portable zig (set ZIG) or gcc (set CC)'
     }
-    & $cc -shared -std=c99 -O2 -DMICLINK_JOIN_TEST $fixture $join -o $target -lwlanapi -liphlpapi -lole32 -lws2_32
+    & $cc -shared -std=c99 -O2 -DMICLINK_JOIN_TEST $fixture $join -o $target -lwlanapi -liphlpapi -lole32 -loleaut32 -lws2_32
     if ($LASTEXITCODE -ne 0) { throw 'join test fixture build failed (gcc)' }
 }
 Write-Host "built: $target"

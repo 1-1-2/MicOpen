@@ -113,10 +113,13 @@ APP_SRC=(
     src/ui_voicemeter.c
     src/ui_help.c
     src/drvbridge.c
+    src/join.c
+    src/join_session.c
 )
 APP_LIBS=(
     -lgdi32 -luser32 -lws2_32 -lbthprops -luxtheme -ldwmapi -lshell32 -lole32 -lwinmm
     -lsetupapi -lcrypt32 -lnewdev -ladvapi32 -lcomctl32 -luuid
+    -lwlanapi -liphlpapi -loleaut32
 )
 # 安装器：菜单/参数解析 + 安装逻辑 + 驱动包解压 + 设备句柄探测（L1 判据）。
 # 刻意不编 UI/网络/Opus —— 它只做驱动装/卸/查。

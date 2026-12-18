@@ -58,10 +58,10 @@ static int save_state(const MicJoinIface *nic, const char *ssid,
         return cli_error("state-write", -1);
     fprintf(f, "IFACE=%s\nSSID=%s\nMEDIA_PORT=%u\nSUBNET=%s\n"
                "PROFILE_ADDED=%d\nFIREWALL_ADDED=%d\nMETRIC_CHANGED=%d\n"
-               "ORIGINAL_METRIC=%u\n",
+               "ORIGINAL_METRIC=%u\nPROFILE_NAME=%s\n",
             nic->name, ssid, (unsigned)media_port, subnet ? subnet : "",
             c->profile_added, c->firewall_added, c->metric_changed,
-            c->original_metric);
+            c->original_metric, c->profile_name);
     if (fclose(f) != 0)
         return cli_error("state-close", -1);
     printf("STATE_FILE=%s\n", path);
@@ -114,6 +114,7 @@ static int do_rollback(const char *path)
     MicJoinIface list[JOIN_CLI_MAX_IFACES];
     MicJoinChanges c;
     char err[512];
+    char profile_name[64] = {0};
     int n, idx = -1, pick, rc;
 
     if (!f)
@@ -129,6 +130,7 @@ static int do_rollback(const char *path)
         fclose(f);
         return cli_error("state-parse", -1);
     }
+    (void)read_state_text(f, "PROFILE_NAME=", profile_name, sizeof(profile_name));
     fclose(f);
 
     n = mic_join_enum(list, JOIN_CLI_MAX_IFACES);
@@ -145,6 +147,9 @@ static int do_rollback(const char *path)
     c.original_metric = orig_metric;
     c.media_port = port;
     snprintf(c.firewall_subnet, sizeof(c.firewall_subnet), "%s", subnet);
+    /* Optional trailing field: old state files fall back to the SSID name. */
+    if (profile_name[0])
+        snprintf(c.profile_name, sizeof(c.profile_name), "%s", profile_name);
 
     err[0] = '\0';
     rc = mic_join_rollback(&list[idx], ssid, &c, err, sizeof(err));

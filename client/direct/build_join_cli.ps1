@@ -28,7 +28,7 @@ $src = @(
 $exe = Join-Path $out 'join_cli.exe'
 
 & $zig cc -target x86_64-windows-gnu -std=c99 -O2 -Wall -Wextra `
-    $src -o $exe -lwlanapi -liphlpapi -lole32 -lws2_32
+    $src -o $exe -lwlanapi -liphlpapi -lole32 -loleaut32 -lws2_32
 if ($LASTEXITCODE -ne 0) { throw "zig compile failed, exit=$LASTEXITCODE" }
 
 Write-Output "JOIN_CLI=$exe"

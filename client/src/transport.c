@@ -34,6 +34,8 @@ static const TransportCapabilities transport_caps[TRANSPORT_MODE_COUNT] = {
     { TRANSPORT_MEDIA_CONTROL_STREAM, 1, 0, 0, 1, "", "", "", 0 },
     /* mode 4: hidden TCP diagnostic transport (replay tests only) */
     { TRANSPORT_MEDIA_CONTROL_STREAM, 1, 0, 0, 1, "", "", "", 0 },
+    /* mode 5: formal phone-GO join; binds are filled per selected P2P IPv4 */
+    { TRANSPORT_MEDIA_UDP, 0, 1, 1, 1, "", "", "无线直连", 1 },
 };
 
 static int caps_for_mode(int mode, TransportCapabilities *out)
@@ -52,6 +54,42 @@ int transport_select(int mode, TransportChoice *out)
     memset(out, 0, sizeof(*out));
     if (!caps_for_mode(mode, &out->caps)) return 0;
     out->mode = mode;
+    return 1;
+}
+
+static int ipv4_literal(const char *s)
+{
+    int part = 0, digits = 0;
+    unsigned value = 0;
+    const char *p = s;
+    if (!s || !*s) return 0;
+    for (;;) {
+        if (*p >= '0' && *p <= '9') {
+            if (++digits > 3) return 0;
+            value = value * 10u + (unsigned)(*p - '0');
+            if (value > 255u) return 0;
+            p++;
+            continue;
+        }
+        if (digits == 0) return 0;
+        part++;
+        if (part == 4) return *p == 0;
+        if (*p != '.') return 0;
+        p++;
+        digits = 0;
+        value = 0;
+    }
+}
+
+int transport_select_direct_join(const char *local_ipv4, TransportChoice *out)
+{
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!ipv4_literal(local_ipv4)) return 0;
+    out->mode = TRANSPORT_MODE_DIRECT_JOIN;
+    out->caps = transport_caps[TRANSPORT_MODE_DIRECT_JOIN];
+    snprintf(out->caps.media_bind, sizeof(out->caps.media_bind), "%s", local_ipv4);
+    snprintf(out->caps.echo_bind, sizeof(out->caps.echo_bind), "%s", local_ipv4);
     return 1;
 }
 /* Load once from the executable directory, including concurrent UI/engine
@@ -263,20 +301,38 @@ void transport_cleanup(void)
     }
     adb_server_port = 0; adb_exe[0] = 0;
 }
-int transport_connect_session(int mode, const char *endpoint, int port,
-                              TransportConnection *out, char *error, int cap)
+int transport_connect_choice(const TransportChoice *choice, const char *endpoint, int port,
+                             TransportConnection *out, char *error, int cap)
 {
     SOCKET sock = INVALID_SOCKET;
     TransportCapabilities caps;
+    int mode;
     if (!out) {
         if (error && cap > 0) snprintf(error, cap, "内部错误：缺少连接结果");
         return 0;
     }
     out->sock = INVALID_SOCKET;
     memset(&out->caps, 0, sizeof(out->caps));
+    if (!choice) {
+        if (error && cap > 0) snprintf(error, cap, "内部错误：缺少连接选择");
+        return 0;
+    }
+    mode = choice->mode;
     if (!caps_for_mode(mode, &caps)) {
         if (error && cap > 0) snprintf(error, cap, "未知连接方式 %d", mode);
         return 0;
+    }
+    if (mode == TRANSPORT_MODE_DIRECT_JOIN) {
+        TransportChoice expected;
+        if (!transport_select_direct_join(choice->caps.media_bind, &expected)
+            || memcmp(&expected.caps, &choice->caps, sizeof(expected.caps)) != 0) {
+            out->caps = caps; /* unbound base description; the launch is rejected */
+            if (error && cap > 0)
+                snprintf(error, cap,
+                         "无线直连加入缺少有效的本机 P2P 绑定地址（不会回退到所有本地地址）");
+            return 0;
+        }
+        caps = choice->caps;
     }
     out->caps = caps;
     if (mode == 2) {
@@ -299,9 +355,16 @@ int transport_connect_session(int mode, const char *endpoint, int port,
     } else {
         SOCKADDR_IN addr;
         char direct_remote[16], direct_local[16] = {0};
+        const char *local_bind = NULL;
         if (mode == 1) {
             if (!direct_open(direct_remote, direct_local, error, cap)) return 0;
             endpoint = direct_remote;
+            local_bind = direct_local;
+        } else if (mode == TRANSPORT_MODE_DIRECT_JOIN) {
+            /* Formal phone-GO join: the phone P2P IP is the endpoint and the
+             * selected NIC's P2P IPv4 is the TCP source. Never connect from
+             * every local address when this bind fails. */
+            local_bind = caps.media_bind;
         }
         if (mode == 3) {
             char args[256], result[1024], serial[128]; int i; char *end;
@@ -332,12 +395,15 @@ int transport_connect_session(int mode, const char *endpoint, int port,
             DWORD started=GetTickCount();int last_error=0;
             do {
                 sock=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
-                if (sock!=INVALID_SOCKET && mode==1) {
+                if (sock!=INVALID_SOCKET && local_bind && local_bind[0]) {
                     SOCKADDR_IN source;
                     memset(&source,0,sizeof(source));source.sin_family=AF_INET;
-                    InetPtonA(AF_INET,direct_local,&source.sin_addr);
+                    InetPtonA(AF_INET,local_bind,&source.sin_addr);
                     if (bind(sock,(SOCKADDR*)&source,sizeof(source))) {
-                        snprintf(error,cap,"无法绑定无线直连接口 WSA=%d",WSAGetLastError());
+                        if (error && cap > 0)
+                            snprintf(error,cap,
+                                     "无法绑定本地无线直连地址 %s（WSA=%d，不会回退到其他地址）",
+                                     local_bind, WSAGetLastError());
                         closesocket(sock);return 0;
                     }
                 }
@@ -362,6 +428,23 @@ int transport_connect_session(int mode, const char *endpoint, int port,
 adb_error:
     snprintf(error,cap,"ADB未就绪：检查PATH中的adb.exe、USB调试授权及设备序列号；auto要求仅一台USB设备");
     return 0;
+}
+
+int transport_connect_session(int mode, const char *endpoint, int port,
+                              TransportConnection *out, char *error, int cap)
+{
+    TransportChoice choice;
+    if (!out) {
+        if (error && cap > 0) snprintf(error, cap, "内部错误：缺少连接结果");
+        return 0;
+    }
+    if (!transport_select(mode, &choice)) {
+        out->sock = INVALID_SOCKET;
+        memset(&out->caps, 0, sizeof(out->caps));
+        if (error && cap > 0) snprintf(error, cap, "未知连接方式 %d", mode);
+        return 0;
+    }
+    return transport_connect_choice(&choice, endpoint, port, out, error, cap);
 }
 
 /* 兼容旧调用（ADB 生命周期探针等）：只关心连接本身。 */

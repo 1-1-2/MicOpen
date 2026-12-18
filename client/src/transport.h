@@ -9,7 +9,8 @@
 #define TRANSPORT_MODE_BLUETOOTH       2
 #define TRANSPORT_MODE_USB             3
 #define TRANSPORT_MODE_TCP_DIAGNOSTIC  4
-#define TRANSPORT_MODE_COUNT           5
+#define TRANSPORT_MODE_DIRECT_JOIN     5  /* formal phone-GO join, bound to the P2P IPv4 */
+#define TRANSPORT_MODE_COUNT           6
 
 typedef enum {
     TRANSPORT_MEDIA_UDP = 0,            /* 媒体：独立 UDP 数据报，发往本机媒体端口 */
@@ -42,10 +43,17 @@ void transport_set_logger(MicDirectLog logger);
 void transport_configure_direct(HWND owner, const MicDirectTheme *theme);
 /* 模式 → 会话能力（连接层的唯一映射）。未知模式返回 0，out 清零。 */
 int transport_select(int mode, TransportChoice *out);
+/* 正式“手机建组、电脑加入”：把本机 P2P IPv4 同时写入媒体、回执和控制
+ * 连接的本地绑定。无效/空地址返回 0；绝不产生空绑定（所有地址）的能力。 */
+int transport_select_direct_join(const char *local_ipv4, TransportChoice *out);
 /* 建立会话并同时交出连接与能力说明。返回 1 成功 / 0 失败；失败时
  * out->sock 为 INVALID_SOCKET，out->caps 仍填好该模式的能力说明。 */
 int transport_connect_session(int mode, const char *endpoint, int port,
                               TransportConnection *out, char *error, int cap);
+/* 用已构造好的 choice（含本地绑定能力）建立会话；引擎用它传递 P2P 本地
+ * 地址，使控制连接也从该地址发出。模式 5 缺少显式本地地址会明确失败。 */
+int transport_connect_choice(const TransportChoice *choice, const char *endpoint,
+                             int port, TransportConnection *out, char *error, int cap);
 /* 兼容旧调用（ADB 生命周期探针等）：只返回连接，丢弃能力说明。 */
 SOCKET transport_connect(int mode, const char *endpoint, int port, char *error, int cap);
 void transport_prepare(void);

@@ -595,36 +595,70 @@ static unsigned __stdcall worker(void *arg)
         if (getsockname(g_udp, (SOCKADDR *)&ba, &bal) == 0) bound = ntohs(ba.sin_port);
         g_st.media_port = bound;
         g_st.media_fixed = (g_launch.media_port > 0);
-        elog("UDP 已绑定媒体端口 %d（%s）", bound,
-             g_launch.media_port > 0 ? "--media-port 指定" : "系统随机分配");
+        if (caps.media_bind[0]) {
+            elog("UDP 已绑定媒体地址 %s 端口 %d（%s）", caps.media_bind, bound,
+                 g_launch.media_port > 0 ? "--media-port 指定" : "系统随机分配");
+        } else {
+            elog("UDP 已绑定媒体端口 %d（%s）", bound,
+                 g_launch.media_port > 0 ? "--media-port 指定" : "系统随机分配");
+        }
     }
 
     /* R-38w：旁路对账端口 = media_port+1。bind 失败只降级（不启用回执），
-     * 绝不影响主链路 —— 这个通道纯属附加观测。 */
+     * 绝不影响主链路 —— 这个通道纯属附加观测。正式无线直连加入显式绑定
+     * P2P 地址时例外：回执 socket 绑定失败必须明确失败，不能静默降级或
+     * 退回所有本地地址。 */
     g_echo_state = 0;
     g_echo_probes = 0;
     g_echo_warned = 0;
-    if (caps.echo_bypass && g_st.media_port > 0 && g_st.media_port < 65535) {
-        SOCKADDR_IN sa2;
-        char bind_error[128];
-        int bind_ok = 1;
-        g_side = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        if (g_side != INVALID_SOCKET) {
-            BOOL exclusive = TRUE;
-            setsockopt(g_side, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
-                       (char *)&exclusive, sizeof(exclusive));
-            bind_ok = fill_bind_addr(caps.echo_bind, &sa2, bind_error,
-                                     sizeof(bind_error), "回执");
-            sa2.sin_port = htons((u_short)(g_st.media_port + 1));
-            if (bind_ok && bind(g_side, (SOCKADDR *)&sa2, sizeof(sa2)) == 0) {
+    if (caps.echo_bypass) {
+        int require_bound = caps.echo_bind[0] != 0;
+        if (g_st.media_port <= 0 || g_st.media_port >= 65535) {
+            if (require_bound) {
+                snprintf(g_st.last_error, sizeof(g_st.last_error),
+                         "回执端口不可用（媒体端口 %d 超出范围；显式绑定 %s，不会回退到其他地址）",
+                         g_st.media_port, caps.echo_bind);
+                failed = 1;
+                goto out;
+            }
+        } else {
+            SOCKADDR_IN sa2;
+            char bind_error[160] = {0};
+            int bind_ok = 1;
+            g_side = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            if (g_side == INVALID_SOCKET) {
+                snprintf(bind_error, sizeof(bind_error), "WSA=%d", WSAGetLastError());
+                bind_ok = 0;
+            } else {
+                BOOL exclusive = TRUE;
+                setsockopt(g_side, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                           (char *)&exclusive, sizeof(exclusive));
+                bind_ok = fill_bind_addr(caps.echo_bind, &sa2, bind_error,
+                                         sizeof(bind_error), "回执");
+                if (bind_ok) {
+                    sa2.sin_port = htons((u_short)(g_st.media_port + 1));
+                    if (bind(g_side, (SOCKADDR *)&sa2, sizeof(sa2)) != 0) {
+                        snprintf(bind_error, sizeof(bind_error), "WSA=%d", WSAGetLastError());
+                        bind_ok = 0;
+                    }
+                }
+            }
+            if (bind_ok) {
                 elog("对账通道已就绪（UDP %d，仅回执不主动发包）", g_st.media_port + 1);
             } else {
-                if (bind_ok)
-                    snprintf(bind_error, sizeof(bind_error), "WSA=%d", WSAGetLastError());
+                if (g_side != INVALID_SOCKET) {
+                    closesocket(g_side);
+                    g_side = INVALID_SOCKET;
+                }
+                if (require_bound) {
+                    snprintf(g_st.last_error, sizeof(g_st.last_error),
+                             "UDP 无法绑定回执本地地址 %s（端口 %d）：%s（不会回退到其他地址）",
+                             caps.echo_bind, g_st.media_port + 1, bind_error);
+                    failed = 1;
+                    goto out;
+                }
                 elog_warn("对账通道不可用（UDP %d 绑定失败，%s）：不影响录音",
                           g_st.media_port + 1, bind_error);
-                closesocket(g_side);
-                g_side = INVALID_SOCKET;
             }
         }
     }
@@ -633,8 +667,8 @@ static unsigned __stdcall worker(void *arg)
      *    不再是截断兜底） */
     {
         TransportConnection connection;
-        if (!transport_connect_session(g_launch.connection.mode, host, port, &connection,
-                                       g_st.last_error, sizeof(g_st.last_error))) {
+        if (!transport_connect_choice(&g_launch.connection, host, port, &connection,
+                                      g_st.last_error, sizeof(g_st.last_error))) {
             failed = 1;
             goto out;
         }
@@ -868,17 +902,11 @@ static int launch_error(char *error, int cap, const char *fmt, ...)
     return 0;
 }
 
-int eng_launch_init(EngLaunch *out, int transport_mode, const char *host,
-                    int port, int media_port, int rate, int buffer_ms,
-                    int gain_db10, DevFeedMode feed, char *error, int cap)
+static int fill_launch_sheet(EngLaunch *out, const TransportChoice *choice, const char *host,
+                             int port, int media_port, int rate, int buffer_ms,
+                             int gain_db10, DevFeedMode feed, char *error, int cap)
 {
-    TransportChoice choice;
-    if (error && cap > 0) error[0] = 0;
-    if (!out) return launch_error(error, cap, "启动单为空");
-    memset(out, 0, sizeof(*out));
-    if (!transport_select(transport_mode, &choice))
-        return launch_error(error, cap, "未知连接方式 %d", transport_mode);
-    out->connection = choice;
+    out->connection = *choice;
     if (host) {
         if (strlen(host) >= sizeof(out->host))
             return launch_error(error, cap, "主机地址过长（最多 %u 字节）",
@@ -894,13 +922,50 @@ int eng_launch_init(EngLaunch *out, int transport_mode, const char *host,
     return 1;
 }
 
+int eng_launch_init(EngLaunch *out, int transport_mode, const char *host,
+                    int port, int media_port, int rate, int buffer_ms,
+                    int gain_db10, DevFeedMode feed, char *error, int cap)
+{
+    TransportChoice choice;
+    if (error && cap > 0) error[0] = 0;
+    if (!out) return launch_error(error, cap, "启动单为空");
+    memset(out, 0, sizeof(*out));
+    if (transport_mode == TRANSPORT_MODE_DIRECT_JOIN)
+        return launch_error(error, cap,
+                            "无线直连加入必须有本机 P2P 绑定地址，请使用 eng_launch_init_direct_join");
+    if (!transport_select(transport_mode, &choice))
+        return launch_error(error, cap, "未知连接方式 %d", transport_mode);
+    return fill_launch_sheet(out, &choice, host, port, media_port, rate, buffer_ms,
+                             gain_db10, feed, error, cap);
+}
+
+int eng_launch_init_direct_join(EngLaunch *out, const char *local_ipv4, const char *host,
+                                int port, int media_port, int rate, int buffer_ms,
+                                int gain_db10, DevFeedMode feed, char *error, int cap)
+{
+    TransportChoice choice;
+    if (error && cap > 0) error[0] = 0;
+    if (!out) return launch_error(error, cap, "启动单为空");
+    memset(out, 0, sizeof(*out));
+    if (!transport_select_direct_join(local_ipv4, &choice))
+        return launch_error(error, cap,
+                            "无线直连加入需要有效的本机 P2P IPv4 地址（不会回退到所有本地地址）");
+    return fill_launch_sheet(out, &choice, host, port, media_port, rate, buffer_ms,
+                             gain_db10, feed, error, cap);
+}
+
 int eng_launch_check(const EngLaunch *launch, char *error, int cap)
 {
     TransportChoice expected;
     if (error && cap > 0) error[0] = 0;
     if (!launch) return launch_error(error, cap, "启动单为空");
-    if (!transport_select(launch->connection.mode, &expected))
+    if (launch->connection.mode == TRANSPORT_MODE_DIRECT_JOIN) {
+        if (!transport_select_direct_join(launch->connection.caps.media_bind, &expected))
+            return launch_error(error, cap,
+                                "无线直连加入缺少有效的本机 P2P 绑定地址（不会回退到所有本地地址）");
+    } else if (!transport_select(launch->connection.mode, &expected)) {
         return launch_error(error, cap, "未知连接方式 %d", launch->connection.mode);
+    }
     if (memcmp(&expected.caps, &launch->connection.caps, sizeof(expected.caps)) != 0)
         return launch_error(error, cap, "启动单的会话能力与连接方式不匹配");
     if (!launch->host[0])

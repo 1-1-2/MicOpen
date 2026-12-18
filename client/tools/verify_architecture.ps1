@@ -117,7 +117,8 @@ $sources = @(
     'src/main.c', 'src/transport.c', 'src/engine.c', 'src/monitor_ui.c', 'src/devio.c',
     'src/opusdec.c', 'src/drvpkg.c', 'src/drvinst.c', 'src/singleinst.c', 'src/cli.c',
     'src/theme.c', 'src/ui_draw.c', 'src/ui_switch.c', 'src/ui_layout.c',
-    'src/ui_voicemeter.c', 'src/ui_help.c', 'src/drvbridge.c'
+    'src/ui_voicemeter.c', 'src/ui_help.c', 'src/drvbridge.c',
+    'src/join.c', 'src/join_session.c'
 )
 $buildArgs = @(
     'cc', '-Os', '-s', '-mwindows', '-std=c99', '-Wall', '-Wno-unused-function',
@@ -127,14 +128,17 @@ $buildArgs = @(
     'build\monitor.o', 'build\app_res.o',
     '-Ldeps/opus/lib', '-lopus', '-lgdi32', '-luser32', '-lws2_32', '-lbthprops',
     '-luxtheme', '-ldwmapi', '-lshell32', '-lole32', '-lwinmm', '-lsetupapi',
-    '-lcrypt32', '-lnewdev', '-ladvapi32', '-lcomctl32', '-luuid'
+    '-lcrypt32', '-lnewdev', '-ladvapi32', '-lcomctl32', '-luuid',
+    '-lwlanapi', '-liphlpapi', '-loleaut32'
 )
 
 $testCompileArgs = @(
     'cc', '-Os', '-std=c99', '-Wall', '-Wno-unused-function',
+    '-DMICLINK_JOIN_TEST',
     '-o', 'build\test_architecture.exe',
     'tools\test_architecture.c', 'src\transport.c', 'src\engine.c',
-    '-lws2_32', '-lbthprops', '-lwinmm'
+    'src\join.c', 'src\join_session.c',
+    '-lws2_32', '-lbthprops', '-lwinmm', '-lwlanapi', '-liphlpapi', '-lole32', '-loleaut32'
 )
 
 foreach ($need in @('build\monitor.o', 'build\app_res.o', 'deps\opus\lib\libopus.a')) {

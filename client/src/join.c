@@ -10,6 +10,9 @@
  */
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
 #include <winsock2.h>
 #include <windows.h>
 #include <wlanapi.h>
@@ -18,6 +21,9 @@
 #include <iphlpapi.h>
 #include <ws2tcpip.h>
 #include <objbase.h>
+#include <oleauto.h>
+#include <initguid.h>
+#include <netfw.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -170,10 +176,12 @@ int mic_join_pick(const MicJoinIface *list, int count, const char *requested,
     for (i = 0; i < count; i++) {
         if (strcmp(list[i].name, requested) != 0) continue;
         if (!list[i].wireless) return MIC_JOIN_PICK_NOT_WIRELESS;
-        /* A valid P2P NIC may also carry a higher-metric default route from the
-         * phone's DHCP.  Only refuse the NIC that currently carries the best
-         * (internet) default route. */
-        if (list[i].internet && !allow_internet_override)
+        /* The product never selects a NIC that already carries any default
+         * route (not merely the best/internet route): joining must not change
+         * the current default route or touch the internet NIC.  The explicit
+         * override exists only for the historical diagnostic CLI. */
+        if ((list[i].carries_default_route || list[i].internet) &&
+            !allow_internet_override)
             return MIC_JOIN_PICK_INTERNET_NIC;
         *out_index = i;
         return MIC_JOIN_PICK_OK;
@@ -207,21 +215,25 @@ static int xml_escape(const char *src, char *dst, int cap)
     return 0;
 }
 
-int mic_join_profile_xml(const char *ssid, const char *passphrase, int non_broadcast,
-                         char *xml, int cap)
+int mic_join_profile_xml_named(const char *profile_name, const char *ssid,
+                               const char *passphrase, int non_broadcast,
+                               char *xml, int cap)
 {
-    char esc_ssid[512], esc_pass[512];
-    size_t sl, pl;
+    char esc_name[1024], esc_ssid[512], esc_pass[512];
+    size_t nl, sl, pl;
     int n;
     const char *p;
 
-    if (!ssid || !passphrase || !xml || cap <= 0) return -1;
+    if (!profile_name || !ssid || !passphrase || !xml || cap <= 0) return -1;
+    nl = strlen(profile_name);
     sl = strlen(ssid);
     pl = strlen(passphrase);
+    if (nl < 1 || nl > 255) return -1;
     if (sl < 1 || sl > 32) return -2;
     if (pl < 8 || pl > 63) return -3;
     for (p = passphrase; *p; p++)
         if ((unsigned char)*p < 0x20 || (unsigned char)*p > 0x7E) return -3;
+    if (xml_escape(profile_name, esc_name, (int)sizeof(esc_name))) return -4;
     if (xml_escape(ssid, esc_ssid, (int)sizeof(esc_ssid))) return -4;
     if (xml_escape(passphrase, esc_pass, (int)sizeof(esc_pass))) return -4;
 
@@ -246,11 +258,19 @@ int mic_join_profile_xml(const char *ssid, const char *passphrase, int non_broad
         "    </sharedKey>\r\n"
         "  </security></MSM>\r\n"
         "</WLANProfile>\r\n",
-        esc_ssid, esc_ssid,
+        esc_name, esc_ssid,
         non_broadcast ? "<nonBroadcast>true</nonBroadcast>" : "",
         esc_pass);
     if (n < 0 || n >= cap) return -5;
     return 0;
+}
+
+int mic_join_profile_xml(const char *ssid, const char *passphrase, int non_broadcast,
+                         char *xml, int cap)
+{
+    /* Legacy callers used the SSID as the profile name.  The product path uses
+     * mic_join_profile_xml_named() with its own per-attempt profile name. */
+    return mic_join_profile_xml_named(ssid, ssid, passphrase, non_broadcast, xml, cap);
 }
 
 int mic_join_route_needs_metric(unsigned primary_metric, unsigned p2p_metric,
@@ -320,55 +340,373 @@ int mic_join_rollback_plan(const MicJoinChanges *changes, int *actions, int cap)
 
 /* ------------------------------------------------------------ runtime */
 
-static int run_cmd(const wchar_t *cmd)
+/* ---- Real system seam: IPv4/prefix/gateway, route metric, firewall ---- */
+
+static int real_query_ipv4(unsigned index, char *ipv4, int ipv4cap, unsigned *prefix,
+                           char *gateway, int gatewaycap)
 {
-    STARTUPINFOW si;
-    PROCESS_INFORMATION pi;
-    wchar_t buf[1024];
-    DWORD code = 1;
-    memset(&si, 0, sizeof(si));
-    si.cb = sizeof(si);
-    memset(&pi, 0, sizeof(pi));
-    wcsncpy(buf, cmd, 1023);
-    buf[1023] = 0;
-    if (!CreateProcessW(NULL, buf, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
+    ULONG size = 0;
+    IP_ADAPTER_ADDRESSES *buf, *a;
+    DWORD r;
+    int found = 0;
+
+    if (ipv4 && ipv4cap > 0) ipv4[0] = 0;
+    if (gateway && gatewaycap > 0) gateway[0] = 0;
+    if (prefix) *prefix = 0;
+    r = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                                     GAA_FLAG_SKIP_DNS_SERVER, NULL, NULL, &size);
+    if (r != ERROR_BUFFER_OVERFLOW || size == 0) return 0;
+    buf = (IP_ADAPTER_ADDRESSES *)malloc(size);
+    if (!buf) return -1;
+    r = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                                     GAA_FLAG_SKIP_DNS_SERVER, NULL, buf, &size);
+    if (r != NO_ERROR) { free(buf); return -1; }
+    for (a = buf; a; a = a->Next) {
+        IP_ADAPTER_UNICAST_ADDRESS *u;
+        if (a->IfIndex != index) continue;
+        for (u = a->FirstUnicastAddress; u; u = u->Next) {
+            SOCKADDR_IN *sin;
+            char ip[16];
+            if (!u->Address.lpSockaddr || u->Address.lpSockaddr->sa_family != AF_INET) continue;
+            sin = (SOCKADDR_IN *)u->Address.lpSockaddr;
+            if (!InetNtopA(AF_INET, &sin->sin_addr, ip, sizeof(ip))) continue;
+            if (strncmp(ip, "169.254.", 8) == 0) continue;
+            if (ipv4 && ipv4cap > 0) snprintf(ipv4, (size_t)ipv4cap, "%s", ip);
+            if (prefix) *prefix = (unsigned)u->OnLinkPrefixLength;
+            found = 1;
+            break;
+        }
+        break;
+    }
+    free(buf);
+    if (found && gateway && gatewaycap > 0) {
+        PMIB_IPFORWARD_TABLE2 table = NULL;
+        if (GetIpForwardTable2(AF_INET, &table) == NO_ERROR && table) {
+            unsigned best = 0xFFFFFFFFu;
+            char bestgw[16] = {0};
+            ULONG i;
+            for (i = 0; i < table->NumEntries; i++) {
+                MIB_IPFORWARD_ROW2 *row = &table->Table[i];
+                unsigned eff;
+                char gws[16];
+                if (row->DestinationPrefix.PrefixLength != 0) continue;
+                if (row->NextHop.si_family != AF_INET) continue;
+                if (row->NextHop.Ipv4.sin_addr.S_un.S_addr == 0) continue;
+                if (row->InterfaceIndex != index) continue;
+                if (!InetNtopA(AF_INET, &row->NextHop.Ipv4.sin_addr, gws, sizeof(gws))) continue;
+                eff = row->Metric + interface_metric(row->InterfaceIndex);
+                if (eff < best) {
+                    best = eff;
+                    snprintf(bestgw, sizeof(bestgw), "%s", gws);
+                }
+            }
+            FreeMibTable(table);
+            if (bestgw[0]) snprintf(gateway, (size_t)gatewaycap, "%s", bestgw);
+        }
+    }
+    return found ? 1 : 0;
+}
+
+static int real_default_routes(unsigned self_index, unsigned *other_metric,
+                               unsigned *self_metric, int *self_has)
+{
+    return default_routes(self_index, other_metric, self_metric, self_has);
+}
+
+static int real_get_metric(unsigned index, unsigned *metric)
+{
+    MIB_IPINTERFACE_ROW row;
+    if (!metric) return -1;
+    memset(&row, 0, sizeof(row));
+    row.Family = AF_INET;
+    row.InterfaceIndex = index;
+    if (GetIpInterfaceEntry(&row) != NO_ERROR) return -1;
+    *metric = row.Metric;
+    return 0;
+}
+
+static int real_set_metric(unsigned index, unsigned metric)
+{
+    MIB_IPINTERFACE_ROW row;
+    memset(&row, 0, sizeof(row));
+    row.Family = AF_INET;
+    row.InterfaceIndex = index;
+    if (GetIpInterfaceEntry(&row) != NO_ERROR) return -1;
+    row.Metric = metric;
+    return SetIpInterfaceEntry(&row) == NO_ERROR ? 0 : -1;
+}
+
+static void real_sleep_ms(unsigned ms) { Sleep(ms); }
+
+static BSTR bstr_from_utf8(const char *s)
+{
+    int n;
+    wchar_t *w;
+    BSTR b = NULL;
+    if (!s) return NULL;
+    n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    if (n <= 0) return NULL;
+    w = (wchar_t *)malloc((size_t)n * sizeof(wchar_t));
+    if (!w) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n) > 0) b = SysAllocString(w);
+    free(w);
+    return b;
+}
+
+static int firewall_get_rules(INetFwRules **out, int *com_inited, char *error, int cap)
+{
+    HRESULT hr;
+    INetFwPolicy2 *policy = NULL;
+    *out = NULL;
+    *com_inited = 0;
+    hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    if (SUCCEEDED(hr)) *com_inited = 1;
+    else if (hr != RPC_E_CHANGED_MODE) {
+        snprintf(error, (size_t)cap, "COM 初始化失败 HRESULT=0x%08lX", (unsigned long)hr);
         return -1;
-    WaitForSingleObject(pi.hProcess, 15000);
-    GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return (int)code;
+    }
+    hr = CoCreateInstance(&CLSID_NetFwPolicy2, NULL, CLSCTX_INPROC_SERVER,
+                          &IID_INetFwPolicy2, (void **)&policy);
+    if (FAILED(hr) || !policy) {
+        if (*com_inited) CoUninitialize();
+        *com_inited = 0;
+        snprintf(error, (size_t)cap, "无法访问 Windows 防火墙策略 HRESULT=0x%08lX",
+                 (unsigned long)hr);
+        return -1;
+    }
+    hr = policy->lpVtbl->get_Rules(policy, out);
+    policy->lpVtbl->Release(policy);
+    if (FAILED(hr) || !*out) {
+        if (*com_inited) CoUninitialize();
+        *com_inited = 0;
+        snprintf(error, (size_t)cap, "无法读取 Windows 防火墙规则 HRESULT=0x%08lX",
+                 (unsigned long)hr);
+        return -1;
+    }
+    return 0;
+}
+
+static void firewall_put_rules(INetFwRules *rules, int com_inited)
+{
+    if (rules) rules->lpVtbl->Release(rules);
+    if (com_inited) CoUninitialize();
+}
+
+static int firewall_item_missing(HRESULT hr)
+{
+    return hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ||
+           hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) ||
+           hr == HRESULT_FROM_WIN32(ERROR_UNKNOWN_PROPERTY);
+}
+
+/* Windows Firewall COM API only: no netsh / PowerShell / helper process. */
+static int real_firewall_exists(const char *rule_name, int *exists, char *error, int cap)
+{
+    INetFwRules *rules = NULL;
+    INetFwRule *rule = NULL;
+    BSTR name;
+    HRESULT hr;
+    int com_inited = 0;
+    if (!rule_name || !exists) return -1;
+    *exists = 0;
+    if (firewall_get_rules(&rules, &com_inited, error, cap)) return -1;
+    name = bstr_from_utf8(rule_name);
+    if (!name) {
+        snprintf(error, (size_t)cap, "防火墙规则名转换失败");
+        firewall_put_rules(rules, com_inited);
+        return -1;
+    }
+    hr = rules->lpVtbl->Item(rules, name, &rule);
+    SysFreeString(name);
+    if (SUCCEEDED(hr) && rule) {
+        *exists = 1;
+        rule->lpVtbl->Release(rule);
+    } else if (firewall_item_missing(hr)) {
+        *exists = 0;
+    } else {
+        snprintf(error, (size_t)cap, "读取防火墙规则失败 HRESULT=0x%08lX",
+                 (unsigned long)hr);
+        firewall_put_rules(rules, com_inited);
+        return -1;
+    }
+    firewall_put_rules(rules, com_inited);
+    return 0;
+}
+
+static int real_firewall_apply(const char *rule_name, const char *subnet,
+                               unsigned port, int add, char *error, int cap)
+{
+    INetFwRules *rules = NULL;
+    BSTR bname = NULL;
+    HRESULT hr = S_OK;
+    int com_inited = 0;
+    if (!rule_name || !subnet) return -1;
+    if (firewall_get_rules(&rules, &com_inited, error, cap)) return -1;
+    bname = bstr_from_utf8(rule_name);
+    if (!bname) {
+        snprintf(error, (size_t)cap, "防火墙规则名转换失败");
+        firewall_put_rules(rules, com_inited);
+        return -1;
+    }
+    if (add) {
+        INetFwRule *rule = NULL;
+        BSTR bdesc = NULL, bports = NULL, bscope = NULL;
+        char port_text[16];
+        snprintf(port_text, sizeof(port_text), "%u", port);
+        hr = CoCreateInstance(&CLSID_NetFwRule, NULL, CLSCTX_INPROC_SERVER,
+                              &IID_INetFwRule, (void **)&rule);
+        if (SUCCEEDED(hr) && rule) {
+            bdesc = bstr_from_utf8("MicLink 无线直连加入（本次会话）");
+            bports = bstr_from_utf8(port_text);
+            bscope = bstr_from_utf8(subnet);
+            if (!bdesc || !bports || !bscope) hr = E_OUTOFMEMORY;
+        }
+        if (SUCCEEDED(hr) && rule) hr = rule->lpVtbl->put_Name(rule, bname);
+        if (SUCCEEDED(hr)) hr = rule->lpVtbl->put_Description(rule, bdesc);
+        if (SUCCEEDED(hr)) hr = rule->lpVtbl->put_Enabled(rule, VARIANT_TRUE);
+        if (SUCCEEDED(hr)) hr = rule->lpVtbl->put_Direction(rule, NET_FW_RULE_DIR_IN);
+        if (SUCCEEDED(hr)) hr = rule->lpVtbl->put_Action(rule, NET_FW_ACTION_ALLOW);
+        if (SUCCEEDED(hr)) hr = rule->lpVtbl->put_Protocol(rule, NET_FW_IP_PROTOCOL_UDP);
+        if (SUCCEEDED(hr)) hr = rule->lpVtbl->put_LocalPorts(rule, bports);
+        if (SUCCEEDED(hr)) hr = rule->lpVtbl->put_RemoteAddresses(rule, bscope);
+        if (SUCCEEDED(hr)) hr = rule->lpVtbl->put_Profiles(rule, NET_FW_PROFILE2_ALL);
+        if (SUCCEEDED(hr)) hr = rules->lpVtbl->Add(rules, rule);
+        if (rule) rule->lpVtbl->Release(rule);
+        if (bdesc) SysFreeString(bdesc);
+        if (bports) SysFreeString(bports);
+        if (bscope) SysFreeString(bscope);
+        if (FAILED(hr)) {
+            snprintf(error, (size_t)cap,
+                     "添加防火墙规则 %s 失败（需要管理员权限？HRESULT=0x%08lX）",
+                     rule_name, (unsigned long)hr);
+            SysFreeString(bname);
+            firewall_put_rules(rules, com_inited);
+            return -3;
+        }
+    } else {
+        INetFwRule *rule = NULL;
+        hr = rules->lpVtbl->Item(rules, bname, &rule);
+        if (SUCCEEDED(hr) && rule) {
+            rule->lpVtbl->Release(rule);
+            hr = rules->lpVtbl->Remove(rules, bname);
+        } else if (firewall_item_missing(hr)) {
+            hr = S_OK; /* already gone: directed cleanup is idempotent */
+        }
+        if (FAILED(hr)) {
+            snprintf(error, (size_t)cap,
+                     "删除防火墙规则 %s 失败（需要管理员权限？HRESULT=0x%08lX）",
+                     rule_name, (unsigned long)hr);
+            SysFreeString(bname);
+            firewall_put_rules(rules, com_inited);
+            return -3;
+        }
+    }
+    SysFreeString(bname);
+    firewall_put_rules(rules, com_inited);
+    return 0;
+}
+
+#ifdef MICLINK_JOIN_TEST
+static const MicJoinSystemApi k_real_system_api = {
+    real_query_ipv4, real_default_routes, real_get_metric, real_set_metric,
+    real_sleep_ms, real_firewall_apply, real_firewall_exists, mic_join_enum
+};
+#endif
+static MicJoinSystemApi g_sys = {
+    real_query_ipv4, real_default_routes, real_get_metric, real_set_metric,
+    real_sleep_ms, real_firewall_apply, real_firewall_exists, mic_join_enum
+};
+#ifdef MICLINK_JOIN_TEST
+void mic_join_set_system_api(const MicJoinSystemApi *api)
+{
+    g_sys = api ? *api : k_real_system_api;
+}
+#endif
+
+int mic_join_enumerate(MicJoinIface *out, int cap)
+{
+    if (!g_sys.enum_ifaces) return -1;
+    return g_sys.enum_ifaces(out, cap);
+}
+
+int mic_join_interface_info(unsigned index, char *ipv4, int ipv4cap,
+                            unsigned *prefix, char *gateway, int gatewaycap)
+{
+    char ip[16] = {0}, gw[16] = {0};
+    unsigned pfx = 0, parsed = 0;
+    int r;
+    if (!ipv4 || ipv4cap <= 0) return -1;
+    ipv4[0] = 0;
+    if (prefix) *prefix = 0;
+    if (gateway && gatewaycap > 0) gateway[0] = 0;
+    r = g_sys.query_ipv4(index, ip, (int)sizeof(ip), &pfx, gw, (int)sizeof(gw));
+    if (r != 1) return r;
+    if (!ip[0] || !parse_ipv4(ip, &parsed)) return -1;
+    if ((int)strlen(ip) >= ipv4cap) return -1;
+    strcpy(ipv4, ip);
+    if (prefix) *prefix = pfx;
+    if (gateway && gatewaycap > 0) {
+        if ((int)strlen(gw) >= gatewaycap) return -1;
+        strcpy(gateway, gw);
+    }
+    return 1;
+}
+
+const char *mic_join_pick_reason(int code)
+{
+    switch (code) {
+    case MIC_JOIN_PICK_OK: return "可以使用所选无线网卡";
+    case MIC_JOIN_PICK_BAD_ARG: return "请填写手机组名、口令并选择本机无线网卡";
+    case MIC_JOIN_PICK_NOT_FOUND: return "找不到所选无线网卡";
+    case MIC_JOIN_PICK_NOT_WIRELESS: return "所选网卡不是无线网卡";
+    case MIC_JOIN_PICK_INTERNET_NIC: return "所选网卡承载默认路由或正在上网，不能用于加入手机组";
+    default: return "无法使用所选无线网卡";
+    }
+}
+
+int mic_join_subnet_cidr(const char *ipv4, unsigned prefix, char *out, int cap)
+{
+    unsigned addr, mask, net;
+    int n;
+    if (!ipv4 || !out || cap <= 0) return -1;
+    if (!parse_ipv4(ipv4, &addr) || prefix < 8 || prefix > 32) return -1;
+    mask = prefix == 32 ? 0xFFFFFFFFu : (0xFFFFFFFFu << (32 - prefix));
+    net = addr & mask;
+    n = snprintf(out, (size_t)cap, "%u.%u.%u.%u/%u",
+                 (net >> 24) & 0xFFu, (net >> 16) & 0xFFu,
+                 (net >> 8) & 0xFFu, net & 0xFFu, prefix);
+    return (n >= 0 && n < cap) ? 0 : -2;
 }
 
 int mic_join_firewall_apply(const char *subnet, unsigned port, int add,
                             char *error, int cap)
 {
     char name[128], scope[64];
-    wchar_t wname[128], wscope[64], cmd[1024];
-    int rc;
+    int exists = 0, rc;
     if (error && cap > 0) error[0] = 0;
     if (mic_join_firewall_rule_name(port, name, (int)sizeof(name))) {
-        snprintf(error, cap, "防火墙规则名/端口无效");
+        if (error && cap > 0) snprintf(error, (size_t)cap, "防火墙规则名/端口无效");
         return -1;
     }
     if (mic_join_firewall_scope(subnet, scope, (int)sizeof(scope))) {
-        snprintf(error, cap, "防火墙远端作用域必须是私网/组子网（例如 192.168.49.0/24）");
+        if (error && cap > 0)
+            snprintf(error, (size_t)cap,
+                     "防火墙远端作用域必须是私网/组子网（例如 192.168.49.0/24）");
         return -2;
     }
-    to_wide(name, wname, 128);
-    to_wide(scope, wscope, 64);
-    if (add)
-        swprintf(cmd, 1024,
-            L"netsh advfirewall firewall add rule name=\"%ls\" dir=in action=allow "
-            L"protocol=UDP localport=%u remoteip=%ls",
-            wname, port, wscope);
-    else
-        swprintf(cmd, 1024,
-            L"netsh advfirewall firewall delete rule name=\"%ls\"", wname);
-    rc = run_cmd(cmd);
+    if (add) {
+        if (g_sys.firewall_exists(name, &exists, error, cap) != 0) return -3;
+        if (exists) {
+            if (error && cap > 0)
+                snprintf(error, (size_t)cap, "防火墙规则 %s 已存在，未覆盖", name);
+            return -4;
+        }
+    }
+    rc = g_sys.firewall_apply(name, scope, port, add, error, cap);
     if (rc != 0) {
-        snprintf(error, cap, "%s防火墙规则失败（需要管理员权限？退出码 %d）",
-                 add ? "创建" : "删除", rc);
+        if (error && cap > 0 && !error[0])
+            snprintf(error, (size_t)cap, "%s防火墙规则失败（代码 %d）",
+                     add ? "创建" : "删除", rc);
         return -3;
     }
     return 0;
@@ -400,59 +738,96 @@ void mic_join_set_wlan_api(const MicJoinWlanApi *api)
 }
 #endif
 
-int mic_join_connect(const MicJoinIface *nic, const char *ssid, const char *passphrase,
-                     int non_broadcast, int allow_internet_override, MicJoinChanges *changes,
-                     char *ipv4, int ipv4cap, char *error, int cap)
+static int join_cancel_pending(const volatile LONG *cancel)
+{
+    return cancel && InterlockedCompareExchange((volatile LONG *)cancel, 0, 0) != 0;
+}
+
+static void join_canceled_error(char *error, int cap)
+{
+    if (error && cap > 0) snprintf(error, (size_t)cap, "已取消加入");
+}
+
+int mic_join_connect_ex(const MicJoinIface *nic, const char *ssid, const char *passphrase,
+                        int non_broadcast, int allow_internet_override,
+                        const volatile LONG *cancel, MicJoinChanges *changes,
+                        char *ipv4, int ipv4cap, char *error, int cap)
 {
     char xml[2048];
-    wchar_t wxml[2048], wssid[64];
+    wchar_t wxml[2048], wprofile[128];
+    static LONG profile_seq;
     GUID g;
     HANDLE h = NULL;
     DWORD neg = 0, r, reason = 0;
     DOT11_SSID dot;
     WLAN_CONNECTION_PARAMETERS p;
-    int got = 0, i, k;
+    int got = 0, i;
 
     if (error && cap > 0) error[0] = 0;
     if (ipv4 && ipv4cap > 0) ipv4[0] = 0;
     if (!nic || !ssid || !passphrase || !changes) {
-        snprintf(error, cap, "参数错误");
+        if (error && cap > 0) snprintf(error, (size_t)cap, "参数错误");
         return -1;
     }
     memset(changes, 0, sizeof(*changes));
+    if (join_cancel_pending(cancel)) {
+        join_canceled_error(error, cap);
+        return -12;
+    }
     if (!nic->wireless) {
-        snprintf(error, cap, "所选接口不是无线网卡");
+        if (error && cap > 0) snprintf(error, (size_t)cap, "所选接口不是无线网卡");
         return -10;
     }
-    if (nic->internet && !allow_internet_override) {
-        snprintf(error, cap,
-            "拒绝在承载默认路由/上网的网卡上加入：单网卡加入 P2P 会中断上网；"
-            "如确需覆盖请显式标记 internet_nic_override=true");
+    if ((nic->carries_default_route || nic->internet) && !allow_internet_override) {
+        if (error && cap > 0)
+            snprintf(error, (size_t)cap,
+                "所选网卡承载默认路由或正在上网，不能用于加入手机组"
+                "（不会改变默认路由或断开上网网卡）");
         return -11;
     }
-    if (mic_join_profile_xml(ssid, passphrase, non_broadcast, xml, (int)sizeof(xml))) {
-        snprintf(error, cap, "WPA2-PSK profile XML 生成失败（SSID 或口令不合法）");
+
+    /* Each attempt owns a fresh profile name: the SSID (and any pre-existing
+     * profile with that name) is never overwritten or deleted by rollback. */
+    {
+        LONG seq = InterlockedIncrement(&profile_seq);
+        snprintf(changes->profile_name, sizeof(changes->profile_name),
+                 "MicLink-Join-%08lX-%08lX",
+                 (unsigned long)GetCurrentProcessId(),
+                 (unsigned long)(GetTickCount() ^ ((unsigned long)seq << 16)));
+    }
+    if (mic_join_profile_xml_named(changes->profile_name, ssid, passphrase, non_broadcast,
+                                   xml, (int)sizeof(xml))) {
+        if (error && cap > 0)
+            snprintf(error, (size_t)cap, "WPA2-PSK profile XML 生成失败（SSID 或口令不合法）");
         return -2;
     }
     if (parse_guid(nic->guid, &g)) {
-        snprintf(error, cap, "接口 GUID 无效");
+        if (error && cap > 0) snprintf(error, (size_t)cap, "接口 GUID 无效");
         return -3;
     }
     r = g_wlan.open(2, NULL, &neg, &h);
     if (r != ERROR_SUCCESS || !h) {
-        snprintf(error, cap, "WLAN 服务不可用 (%lu)", (unsigned long)r);
+        if (error && cap > 0)
+            snprintf(error, (size_t)cap, "WLAN 服务不可用 (%lu)", (unsigned long)r);
         return -4;
     }
     to_wide(xml, wxml, 2048);
-    to_wide(ssid, wssid, 64);
+    if (to_wide(changes->profile_name, wprofile, 128)) {
+        if (error && cap > 0) snprintf(error, (size_t)cap, "profile 名称无效");
+        g_wlan.close(h, NULL);
+        return -3;
+    }
 
-    /* Official signature: ..., bOverwrite, pReserved, pdwReasonCode.  The last
-     * two arguments were previously swapped, which made WlanSetProfile return
-     * ERROR_INVALID_PARAMETER every time. */
-    r = g_wlan.set_profile(h, &g, 0, wxml, NULL, TRUE, NULL, &reason);
+    /* Official signature: ..., bOverwrite, pReserved, pdwReasonCode.  Use
+     * bOverwrite=FALSE so a name collision can never overwrite a profile this
+     * attempt does not own. */
+    r = g_wlan.set_profile(h, &g, 0, wxml, NULL, FALSE, NULL, &reason);
     if (r != ERROR_SUCCESS) {
-        snprintf(error, cap, "添加 profile 到所选接口失败 (%lu, reason=%lu)",
-                 (unsigned long)r, (unsigned long)reason);
+        if (error && cap > 0)
+            snprintf(error, (size_t)cap,
+                     "添加本次尝试的 profile 到所选接口失败 (%lu, reason=%lu)%s",
+                     (unsigned long)r, (unsigned long)reason,
+                     r == ERROR_ALREADY_EXISTS ? "；同名 profile 已存在，未覆盖" : "");
         g_wlan.close(h, NULL);
         return -5;
     }
@@ -467,28 +842,40 @@ int mic_join_connect(const MicJoinIface *nic, const char *ssid, const char *pass
     }
     memset(&p, 0, sizeof(p));
     p.wlanConnectionMode = wlan_connection_mode_profile;
-    p.strProfile = wssid;
+    p.strProfile = wprofile;
     p.pDot11Ssid = &dot;
     p.dot11BssType = dot11_BSS_type_any;
     r = g_wlan.connect(h, &g, &p, NULL);
     if (r != ERROR_SUCCESS) {
-        snprintf(error, cap, "发起 WPA2-PSK 关联失败 (%lu)", (unsigned long)r);
+        if (error && cap > 0)
+            snprintf(error, (size_t)cap, "发起 WPA2-PSK 关联失败 (%lu)", (unsigned long)r);
         g_wlan.close(h, NULL);
         return -6;
     }
 
     /* Bounded wait for an IPv4 address on the selected interface (20 s). */
     for (i = 0; i < 100 && !got; i++) {
-        MicJoinIface list[32];
-        int n = mic_join_enum(list, 32);
-        for (k = 0; k < n; k++) {
-            if (list[k].index == nic->index && list[k].has_ipv4) {
-                got = 1;
-                if (ipv4 && ipv4cap > 0) snprintf(ipv4, ipv4cap, "%s", list[k].ipv4);
-                break;
-            }
+        char candidate[16] = {0}, gw[16] = {0};
+        unsigned pfx = 0;
+        int q;
+        if (join_cancel_pending(cancel)) {
+            join_canceled_error(error, cap);
+            g_wlan.close(h, NULL);
+            return -12;
         }
-        if (!got) Sleep(200);
+        q = g_sys.query_ipv4(nic->index, candidate, (int)sizeof(candidate),
+                             &pfx, gw, (int)sizeof(gw));
+        if (q == 1 && candidate[0]) {
+            got = 1;
+            if (ipv4 && ipv4cap > 0) snprintf(ipv4, (size_t)ipv4cap, "%s", candidate);
+            break;
+        }
+        g_sys.sleep_ms(200);
+    }
+    if (join_cancel_pending(cancel)) {
+        join_canceled_error(error, cap);
+        g_wlan.close(h, NULL);
+        return -12;
     }
     if (!got) {
         int connected = 0;
@@ -496,6 +883,12 @@ int mic_join_connect(const MicJoinIface *nic, const char *ssid, const char *pass
         DWORD sz = sizeof(*ca);
         WLAN_OPCODE_VALUE_TYPE vt;
         for (i = 0; i < 50 && !connected; i++) {
+            if (join_cancel_pending(cancel)) {
+                join_canceled_error(error, cap);
+                g_wlan.close(h, NULL);
+                return -12;
+            }
+            sz = sizeof(*ca);
             r = g_wlan.query_interface(h, &g, wlan_intf_opcode_current_connection, NULL, &sz,
                                        (PVOID *)&ca, &vt);
             if (r == ERROR_SUCCESS && ca) {
@@ -503,11 +896,12 @@ int mic_join_connect(const MicJoinIface *nic, const char *ssid, const char *pass
                 g_wlan.free_memory(ca);
                 ca = NULL;
             }
-            if (!connected) Sleep(200);
+            if (!connected) g_sys.sleep_ms(200);
         }
-        snprintf(error, cap, connected
-            ? "已关联但未获得 IPv4（DHCP 失败）"
-            : "扫描不到 SSID 或关联失败（频段/隐藏/口令/接口能力）");
+        if (error && cap > 0)
+            snprintf(error, (size_t)cap, connected
+                ? "已关联但未获得 IPv4（DHCP 失败）"
+                : "扫描不到 SSID 或关联失败（频段/隐藏/口令/接口能力）");
         g_wlan.close(h, NULL);
         return connected ? -8 : -7;
     }
@@ -517,30 +911,37 @@ int mic_join_connect(const MicJoinIface *nic, const char *ssid, const char *pass
     {
         unsigned other = 0xFFFFFFFFu, selfm = 0xFFFFFFFFu, nm = 0;
         int selfhas = 0;
-        default_routes(nic->index, &other, &selfm, &selfhas);
+        if (g_sys.default_routes(nic->index, &other, &selfm, &selfhas) != 0) {
+            if (error && cap > 0)
+                snprintf(error, (size_t)cap,
+                         "无法检查默认路由，未继续加入（不会冒险改变默认路由）");
+            g_wlan.close(h, NULL);
+            return -13;
+        }
         if (selfhas && mic_join_route_needs_metric(other, selfm, &nm) == 1) {
-            MIB_IPINTERFACE_ROW row;
-            memset(&row, 0, sizeof(row));
-            row.Family = AF_INET;
-            row.InterfaceIndex = nic->index;
-            if (GetIpInterfaceEntry(&row) == NO_ERROR) {
-                unsigned orig = row.Metric;
-                row.Metric = nm;
-                if (SetIpInterfaceEntry(&row) == NO_ERROR) {
-                    changes->metric_changed = 1;
-                    changes->original_metric = orig;
-                } else {
-                    snprintf(error, cap,
-                        "P2P 默认路由 metric 低于上网主路由，且调整所选接口 metric 失败 (%lu)",
-                        GetLastError());
-                    g_wlan.close(h, NULL);
-                    return -9;
-                }
+            unsigned orig = 0;
+            if (g_sys.get_metric(nic->index, &orig) != 0 ||
+                g_sys.set_metric(nic->index, nm) != 0) {
+                if (error && cap > 0)
+                    snprintf(error, (size_t)cap,
+                        "P2P 默认路由 metric 低于上网主路由，且调整所选接口 metric 失败");
+                g_wlan.close(h, NULL);
+                return -9;
             }
+            changes->metric_changed = 1;
+            changes->original_metric = orig;
         }
     }
     g_wlan.close(h, NULL);
     return 0;
+}
+
+int mic_join_connect(const MicJoinIface *nic, const char *ssid, const char *passphrase,
+                     int non_broadcast, int allow_internet_override, MicJoinChanges *changes,
+                     char *ipv4, int ipv4cap, char *error, int cap)
+{
+    return mic_join_connect_ex(nic, ssid, passphrase, non_broadcast, allow_internet_override,
+                               NULL, changes, ipv4, ipv4cap, error, cap);
 }
 
 int mic_join_rollback(const MicJoinIface *nic, const char *ssid,
@@ -551,39 +952,39 @@ int mic_join_rollback(const MicJoinIface *nic, const char *ssid,
     if (error && cap > 0) error[0] = 0;
     if (!nic || !changes) return -1;
     if (parse_guid(nic->guid, &g)) {
-        snprintf(error, cap, "接口 GUID 无效");
+        if (error && cap > 0) snprintf(error, (size_t)cap, "接口 GUID 无效");
         return -2;
     }
     if (changes->profile_added) {
         HANDLE h = NULL;
         DWORD neg = 0;
-        if (g_wlan.open(2, NULL, &neg, &h) == ERROR_SUCCESS) {
-            wchar_t wssid[64];
-            to_wide(ssid ? ssid : "", wssid, 64);
-            g_wlan.disconnect(h, &g, NULL);            /* selected interface only */
-            g_wlan.delete_profile(h, &g, wssid, NULL);  /* selected interface only */
+        if (g_wlan.open(2, NULL, &neg, &h) == ERROR_SUCCESS && h) {
+            wchar_t wname[256];
+            const char *profile = changes->profile_name[0] ? changes->profile_name
+                                                            : (ssid ? ssid : "");
+            if (to_wide(profile, wname, 256)) {
+                rc = -3;
+            } else {
+                DWORD dr = g_wlan.disconnect(h, &g, NULL);   /* selected interface only */
+                DWORD rr;
+                (void)dr; /* already disconnected is fine; deletion proves ownership */
+                rr = g_wlan.delete_profile(h, &g, wname, NULL); /* only our profile */
+                if (rr != ERROR_SUCCESS && rr != ERROR_NOT_FOUND) rc = -3;
+            }
             g_wlan.close(h, NULL);
         } else {
             rc = -3;
         }
     }
     if (changes->firewall_added && changes->media_port) {
-        char e[128] = {0};
+        char e[160] = {0};
         if (mic_join_firewall_apply(changes->firewall_subnet, changes->media_port, 0,
                                     e, (int)sizeof(e))) rc = -4;
     }
     if (changes->metric_changed) {
-        MIB_IPINTERFACE_ROW row;
-        memset(&row, 0, sizeof(row));
-        row.Family = AF_INET;
-        row.InterfaceIndex = nic->index;
-        if (GetIpInterfaceEntry(&row) == NO_ERROR) {
-            row.Metric = changes->original_metric;
-            if (SetIpInterfaceEntry(&row) != NO_ERROR) rc = -5;
-        } else {
-            rc = -5;
-        }
+        if (g_sys.set_metric(nic->index, changes->original_metric) != 0) rc = -5;
     }
-    if (rc && error && cap > 0) snprintf(error, cap, "定向回滚部分失败（%d）", rc);
+    if (rc && error && cap > 0)
+        snprintf(error, (size_t)cap, "定向回滚部分失败（%d）", rc);
     return rc;
 }
