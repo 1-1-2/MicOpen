@@ -157,7 +157,8 @@ fun MainUiState.transmitInput(nowElapsedMs: Long): TransmitInput = TransmitInput
     sessionStartElapsedMs = sessionStartElapsedMs,
     nowElapsedMs = nowElapsedMs,
     listeningAddress = listeningAddress,
-    controlPortText = controlPortText
+    controlPortText = controlPortText,
+    directGroup = directGroup
 )
 
 /**
@@ -170,10 +171,14 @@ fun MainUiState.transmitInput(nowElapsedMs: Long): TransmitInput = TransmitInput
 class MainViewModel : ViewModel() {
     private var pendingDirectPeer: String? = null
     private var pendingDirectRefresh = false
+    private var pendingDirectReread = false
     private var selectionStore: ((TransportSelection) -> Unit)? = null
     private var clearSelectionStore: (() -> Unit)? = null
     fun connectDirectPeer(id: String) { pendingDirectPeer = id }
     fun refreshDirectPeers() { pendingDirectRefresh = true }
+
+    /** 无线直连“再读取一次”：下一次轮询只让会话重新读系统组信息，不建组、不改任何设置。 */
+    fun requestDirectReread() { pendingDirectReread = true }
 
     /**
      * 连接方式切换（未运行时）：落盘并更新界面选择。
@@ -695,6 +700,7 @@ class MainViewModel : ViewModel() {
         val svc = service
         pendingDirectPeer?.let { id -> pendingDirectPeer = null; svc?.connectDirectPeer(id) }
         if (pendingDirectRefresh) { pendingDirectRefresh = false; svc?.refreshDirectPeers() }
+        if (pendingDirectReread) { pendingDirectReread = false; svc?.rereadDirectGroup() }
         if (svc == null) {
             // 服务断开（停止/崩溃）：清会话时长与协商采样率，不显示上一会话的残留值
             clearSessionTelemetry()
@@ -834,6 +840,8 @@ class MainViewModel : ViewModel() {
             state = state,
             detail = detail,
             revalidating = false,
+            // 只有仍在进行的会话才保留手机建组凭证；错误 / 停止后绝不残留口令。
+            directGroup = if (Transmit.isLiveState(state)) uiState.directGroup else null,
             // 已经确认停止后，迟到的非终端状态（重复的推流/已连上回调）不能把
             //「正在停止…」打回发送中；只有终端状态会走上面的 finishStop。
             stopping = uiState.stopping,

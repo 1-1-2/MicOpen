@@ -265,6 +265,31 @@ class DirectSession(
         }
     }
 
+    /**
+     * 手机建组后的显式「再读取一次」：只重新读取系统当前的组信息，不建组、不改角色、
+     * 不动配对或持久组。系统这次给出口令就发布真实口令；仍然没有就明确说仍未提供，
+     * 绝不用空串或编造值填充。关闭后才到的回调直接丢弃。
+     */
+    fun rereadGroupInfo() {
+        if (!phoneGo || closed || !createdInSession) return
+        if (phase != Phase.WAITING_IP && phase != Phase.READY) return
+        try {
+            platform.requestGroupInfo { group ->
+                if (closed) return@requestGroupInfo
+                if (group == null || group.networkName.isNullOrBlank()) {
+                    log("reread: group info unavailable")
+                    message("当前读不到直连组信息，请停止后重新建组")
+                    return@requestGroupInfo
+                }
+                observeCredential(group, reread = true)
+            }
+        } catch (_: SecurityException) {
+            message("读取直连组需要附近 Wi-Fi 设备权限，请检查权限后再试")
+        } catch (e: RuntimeException) {
+            message("读取直连组失败：${e.message}")
+        }
+    }
+
     // ------------------------------------------------------------------
     // 系统事件
     // ------------------------------------------------------------------
@@ -487,7 +512,7 @@ class DirectSession(
     // 组凭证（仅手机建组）：组名 + 非空口令才发布；有限等待后明确兜底
     // ------------------------------------------------------------------
 
-    private fun observeCredential(group: DirectGroupInfo) {
+    private fun observeCredential(group: DirectGroupInfo, reread: Boolean = false) {
         val name = group.networkName?.takeIf { it.isNotBlank() } ?: return
         credentialName = name
         val pass = group.passphrase?.takeIf { it.isNotBlank() }
@@ -495,12 +520,37 @@ class DirectSession(
             passphraseTask?.cancel()
             passphraseTask = null
             passphraseScheduled = false
-            if (credentialPublishedName == name && credentialPublishedWithPassphrase) return
+            if (credentialPublishedName == name && credentialPublishedWithPassphrase) {
+                if (reread) log("reread: credential unchanged ssid=$name")
+                return
+            }
             credentialPublishedName = name
             credentialPublishedWithPassphrase = true
             // 日志只记 SSID 与频段提示，绝不记录口令。
-            log("group announced ssid=$name band=$bandHint")
+            log((if (reread) "reread group announced" else "group announced") + " ssid=$name band=$bandHint")
             groupInfo(DirectGroupCredential(name, pass, bandHint))
+            return
+        }
+        if (reread) {
+            if (credentialPublishedName == name) {
+                if (credentialPublishedWithPassphrase) {
+                    // 已经发布过真实口令：系统这次没读出来，也不能把已知口令改成缺失。
+                    log("reread: passphrase absent now; keeping announced credential ssid=$name")
+                    return
+                }
+                log("reread: passphrase still unavailable ssid=$name")
+                message("系统仍然没有提供口令，请到手机的 设置 › WLAN › 高级 › 无线直连 里查看这次建组的密码。")
+                return
+            }
+            // 显式再读取仍拿不到口令：立刻给出缺失结论（有限等待不再延长），绝不伪造。
+            passphraseTask?.cancel()
+            passphraseTask = null
+            passphraseScheduled = false
+            credentialPublishedName = name
+            credentialPublishedWithPassphrase = false
+            log("reread: passphrase unavailable ssid=$name")
+            message("系统未提供口令，请在手机 设置 › WLAN › 高级 › 无线直连 中查看这次建组的密码")
+            groupInfo(DirectGroupCredential(name, null, bandHint))
             return
         }
         if (credentialPublishedName == name) return
@@ -515,7 +565,7 @@ class DirectSession(
             credentialPublishedName = pending
             credentialPublishedWithPassphrase = false
             log("group passphrase unavailable after ${PASSPHRASE_WAIT_MS}ms; ssid=$pending")
-            message("系统未提供口令，请在系统 WLAN 直连设置中查看本机热点口令")
+            message("系统未提供口令，请在手机 设置 › WLAN › 高级 › 无线直连 中查看这次建组的密码")
             // 绝不把空字符串当口令发布：passphrase = null 表示系统未提供。
             groupInfo(DirectGroupCredential(pending, null, bandHint))
         }

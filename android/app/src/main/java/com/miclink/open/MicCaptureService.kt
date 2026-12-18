@@ -289,6 +289,8 @@ class MicCaptureService : Service() {
     fun directConnecting(): Boolean = directSession?.isConnecting == true
     fun connectDirectPeer(id: String) { directSession?.connect(id) }
     fun refreshDirectPeers() { directSession?.discover() }
+    /** 手机建组后“再读取一次”口令：只让会话重读系统组信息，不建组也不改设置。 */
+    fun rereadDirectGroup() { directSession?.rereadGroupInfo() }
     /** 本次启动请求携带的完整选择；未启动时为 null。 */
     fun sessionSelection(): TransportSelection? = connectionSelection
     /** 手机建组时展示给用户的组名/口令（无组时为 null）。 */

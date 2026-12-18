@@ -337,6 +337,123 @@ class DirectSessionTest {
         assertEquals(2, h.credentials.size)
     }
 
+    @Test fun rereadWithPassphraseStillMissingKeepsMissingAndNeverFabricates() {
+        val h = harness(true) {
+            configureGoCreate(passphrase = null)
+        }
+        h.start()
+        h.fake.advance(5_000)
+        assertEquals(1, h.credentials.size)
+        assertNull(h.credentials.single().passphrase)
+        assertEquals("MicLink-GO", h.credentials.single().networkName)
+
+        h.session.rereadGroupInfo()
+
+        // 系统仍没有给出口令：不发布空串，也不编造另一个“口令”，只明确告知仍未提供。
+        assertEquals(1, h.credentials.size)
+        assertNull(h.credentials.single().passphrase)
+        assertTrue(h.messages.any { it.contains("仍然没有提供口令") })
+        assertTrue(h.credentials.none { it.passphrase == "" || it.passphrase?.isBlank() == true })
+        h.fake.advance(60_000)
+        assertEquals(1, h.credentials.size)
+        assertNull(h.credentials.single().passphrase)
+        assertTrue(h.failures.isEmpty())
+        // 再读取只读系统状态：不重复建组，也不移除任何组。
+        assertEquals(1, h.fake.createGroupCount)
+        assertEquals(0, h.fake.removeGroupCount)
+    }
+
+    @Test fun rereadPublishesTheRealPassphraseOnceAndKeepsItOutOfLogs() {
+        val secret = "ReRead-Secret-64"
+        val h = harness(true) {
+            configureGoCreate(passphrase = null)
+        }
+        h.start()
+        h.fake.advance(5_000)
+        assertNull(h.credentials.single().passphrase)
+
+        // 系统后来在组信息里给出了真实口令：再读取一次只读系统，不编造。
+        h.fake.group = h.fake.group!!.copy(passphrase = secret)
+        h.session.rereadGroupInfo()
+
+        assertEquals(2, h.credentials.size)
+        assertEquals("MicLink-GO", h.credentials.last().networkName)
+        assertEquals(secret, h.credentials.last().passphrase)
+        assertTrue(h.messages.none { it.contains(secret) })
+        assertTrue(h.logs.none { it.contains(secret) })
+
+        // 口令没变时再点一次不会重复发布。
+        h.session.rereadGroupInfo()
+        assertEquals(2, h.credentials.size)
+        assertTrue(h.failures.isEmpty())
+        assertEquals(1, h.fake.createGroupCount)
+        assertEquals(0, h.fake.removeGroupCount)
+    }
+
+    @Test fun rereadWithoutCurrentGroupReportsFactAndPublishesNothing() {
+        val h = harness(true) {
+            configureGoCreate(passphrase = null)
+        }
+        h.start()
+        h.fake.advance(5_000)
+        h.fake.group = null
+        h.session.rereadGroupInfo()
+
+        assertEquals(1, h.credentials.size)
+        assertNull(h.credentials.single().passphrase)
+        assertTrue(h.messages.any { it.contains("读不到直连组信息") })
+        assertTrue(h.failures.isEmpty())
+        assertEquals(1, h.fake.createGroupCount)
+        assertEquals(0, h.fake.removeGroupCount)
+    }
+
+    @Test fun rereadReturningNoPassphraseDoesNotEraseOneAlreadyAnnounced() {
+        val h = harness(true) {
+            configureGoCreate(passphrase = "Known-Pass-56")
+        }
+        h.start()
+        assertEquals(1, h.credentials.size)
+        assertEquals("Known-Pass-56", h.credentials.single().passphrase)
+
+        h.fake.group = h.fake.group!!.copy(passphrase = null)
+        h.session.rereadGroupInfo()
+
+        // 系统这次没读出口令：不得把已拿到的真实口令改成缺失或空口令。
+        assertEquals(1, h.credentials.size)
+        assertEquals("Known-Pass-56", h.credentials.single().passphrase)
+        assertTrue(h.logs.none { it.contains("Known-Pass-56") })
+        assertTrue(h.failures.isEmpty())
+    }
+
+    @Test fun rereadCallbackArrivingAfterCloseCannotPublishOrReviveSession() {
+        val secret = "Closed-Late-Secret-77"
+        val h = harness(true) {
+            configureGoCreate(passphrase = null)
+        }
+        h.start()
+        h.fake.advance(5_000)
+        assertEquals(1, h.credentials.size)
+
+        h.fake.deferCallbacks = true
+        h.fake.group = h.fake.group!!.copy(passphrase = secret)
+        h.session.rereadGroupInfo()
+        assertEquals(1, h.fake.pendingCount)
+        h.session.close()
+        h.fake.runAllPending()
+
+        // 关闭后迟到的再读取回调不能把口令带进界面，也不能复活旧会话。
+        assertEquals(1, h.credentials.size)
+        assertNull(h.credentials.single().passphrase)
+        assertTrue(h.logs.none { it.contains(secret) })
+        assertTrue(h.failures.isEmpty())
+        h.fake.emit(DirectSystemEvent.ConnectionChanged)
+        assertEquals(1, h.readyAddresses.size)
+        // 关闭只移除本次 createGroup 创建、归属可确认的组。
+        assertEquals(1, h.fake.removeGroupCount)
+        h.fake.advance(3_000)
+        assertTrue(h.fake.channelClosed)
+    }
+
     @Test fun logsAndMessagesNeverContainThePassphrase() {
         val goSecret = "GoSecret-Pass-987"
         val go = harness(true) {

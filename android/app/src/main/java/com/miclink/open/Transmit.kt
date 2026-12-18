@@ -57,6 +57,31 @@ data class TransmitMute(
     val enabled: Boolean
 )
 
+/**
+ * 无线直连等待电脑时的交接卡（纯展示派生）。
+ *
+ * [passphrase] 为 null 表示系统没有交出口令：界面必须用 [missing] 说明事实、给出
+ * 去系统设置查找的指引和「再读取一次」入口，绝不显示空口令或编造值。
+ */
+data class DirectHandoff(
+    val intro: String,
+    val groupName: String,
+    val passphrase: String?,
+    /** 口令可用时的复制入口文案（复制组名与口令）；缺失时为 null。 */
+    val copyLabel: String?,
+    /** 口令可用时的说明（这次建组生成，停止后失效）。 */
+    val passphraseFoot: String?,
+    /** 仅口令缺失时给出的事实、系统设置指引与再读取入口。 */
+    val missing: DirectPassphraseMissing?,
+    val footNote: String
+)
+
+data class DirectPassphraseMissing(
+    val fact: String,
+    val guidance: String,
+    val rereadLabel: String
+)
+
 data class TransmitInput(
     /** 服务状态字符串（[MicCaptureService.STATE_*]）；空闲 / 已停止不显示发射态。 */
     val state: String = MicCaptureService.STATE_IDLE,
@@ -77,7 +102,9 @@ data class TransmitInput(
     val sessionStartElapsedMs: Long = 0L,
     val nowElapsedMs: Long = 0L,
     val listeningAddress: String = "",
-    val controlPortText: String = ""
+    val controlPortText: String = "",
+    /** 手机建组后系统交出的组名 / 口令（无组时为 null；口令为 null 表示系统未提供）。 */
+    val directGroup: DirectGroupCredential? = null
 )
 
 data class TransmitScreen(
@@ -103,9 +130,11 @@ data class TransmitScreen(
     val errorFact: String?,
     /** 错误屏提供「回到准备，不重新开始」。 */
     val showReturnToPrepare: Boolean,
-    /** 仅 Wi-Fi 等待电脑时：展示电脑要填的本机地址与端口（直连交接卡在后续票）。 */
+    /** 仅 Wi-Fi 等待电脑时：展示电脑要填的本机地址与端口。 */
     val wifiAddress: String?,
-    val wifiPort: String?
+    val wifiPort: String?,
+    /** 仅无线直连等待电脑、且系统已给组名时：手机建组的组名 / 口令交接卡。 */
+    val directHandoff: DirectHandoff?
 )
 
 object Transmit {
@@ -150,6 +179,7 @@ object Transmit {
             null
         }
         val wifi = wifiHandoff(input, phase)
+        val direct = directHandoff(input, phase)
         val timerText = if (
             (phase == TransmitPhase.SENDING || phase == TransmitPhase.ADJUSTING) &&
             input.sessionStartElapsedMs > 0L
@@ -166,7 +196,7 @@ object Transmit {
             timerText = timerText,
             title = relayTitle(phase, mode, debugTone, volume, input.sendMuted),
             turn = turn(phase, input.sendMuted, volume),
-            nextText = relayNext(phase, mode, debugTone, volume, input.sendMuted),
+            nextText = relayNext(phase, mode, debugTone, volume, input.sendMuted, input.directGroup),
             showMainBody = showMainBody,
             rail = rail,
             collect = collect,
@@ -184,7 +214,8 @@ object Transmit {
             errorFact = errorFact,
             showReturnToPrepare = phase == TransmitPhase.ERROR,
             wifiAddress = wifi?.first,
-            wifiPort = wifi?.second
+            wifiPort = wifi?.second,
+            directHandoff = direct
         )
     }
 
@@ -267,7 +298,8 @@ object Transmit {
         mode: ConnectionMode?,
         debugTone: Boolean,
         volume: Int,
-        sendMuted: Boolean
+        sendMuted: Boolean,
+        directGroup: DirectGroupCredential?
     ): String = when (phase) {
         TransmitPhase.STARTING -> when (mode) {
             ConnectionMode.DIRECT -> "正在建立无线直连组，通常只要几秒。"
@@ -282,7 +314,14 @@ object Transmit {
         }
         TransmitPhase.WAITING -> when (mode) {
             ConnectionMode.WIFI -> "在电脑的 MicLink 里选「Wi-Fi」，填入下面的本机地址和端口。"
-            ConnectionMode.DIRECT -> "在电脑的 MicLink 里选「无线直连」，用手机建组的组名和口令加入。"
+            ConnectionMode.DIRECT -> when {
+                directGroup == null ->
+                    "正在向系统读取组名和口令；拿到后，在电脑的 MicLink 里选「无线直连」加入。"
+                directGroup.passphrase.isNullOrBlank() ->
+                    "在电脑的 MicLink 里选「无线直连」，填下面的组名；口令按下面说明到系统设置里查看。"
+                else ->
+                    "在电脑的 MicLink 里选「无线直连」，用手机建组的组名和口令加入。"
+            }
             ConnectionMode.BLUETOOTH -> "在电脑的 MicLink 里选「蓝牙」，再选择这台手机。"
             ConnectionMode.USB -> "MicLink 会自动找到这台手机。没有出现时，确认电脑装了 ADB，手机上允许了 USB 调试。"
             null -> "在电脑的 MicLink 里选择当前连接方式并加入。"
@@ -512,7 +551,7 @@ object Transmit {
     }
 
     // ------------------------------------------------------------------
-    // Wi-Fi 等待交接（直连交接卡属于后续票）
+    // Wi-Fi 等待交接
     // ------------------------------------------------------------------
 
     private fun wifiHandoff(input: TransmitInput, phase: TransmitPhase): Pair<String, String>? {
@@ -531,6 +570,44 @@ object Transmit {
             else -> "—"
         }
         return host to port
+    }
+
+    // ------------------------------------------------------------------
+    // 无线直连等待交接：组名 / 口令（缺失时如实说明，不伪造）
+    // ------------------------------------------------------------------
+
+    private fun directHandoff(input: TransmitInput, phase: TransmitPhase): DirectHandoff? {
+        if (phase != TransmitPhase.WAITING || input.mode != ConnectionMode.DIRECT) return null
+        val group = input.directGroup ?: return null
+        val name = group.networkName.takeIf { it.isNotBlank() } ?: return null
+        val pass = group.passphrase?.takeIf { it.isNotBlank() }
+        val intro = "手机已建组。在电脑的 MicLink 里选「无线直连」，加入："
+        val footNote = "电脑要用手边的无线网卡加入；Wi-Fi Direct 不会自动出现在电脑的网络列表里，请在 MicLink 里填写。"
+        return if (pass != null) {
+            DirectHandoff(
+                intro = intro,
+                groupName = name,
+                passphrase = pass,
+                copyLabel = "复制组名与口令",
+                passphraseFoot = "口令由这次建组生成，停止采集后失效。",
+                missing = null,
+                footNote = footNote
+            )
+        } else {
+            DirectHandoff(
+                intro = intro,
+                groupName = name,
+                passphrase = null,
+                copyLabel = null,
+                passphraseFoot = null,
+                missing = DirectPassphraseMissing(
+                    fact = "系统未提供口令",
+                    guidance = "请到手机的 设置 › WLAN › 高级 › 无线直连 里查看这次建组的密码，再填到电脑上。",
+                    rereadLabel = "再读取一次"
+                ),
+                footNote = footNote
+            )
+        }
     }
 
     /** 推流开始后的会话计时：mm:ss，超过一小时为 h:mm:ss。 */

@@ -10,6 +10,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -31,7 +32,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -51,6 +57,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.miclink.open.DirectHandoff
 import com.miclink.open.MainViewModel
 import com.miclink.open.TransmitMeter
 import com.miclink.open.TransmitMute
@@ -67,7 +74,8 @@ import kotlin.math.roundToInt
  * 04「安静助手」发射态：接力句 + 四站进度 + 两条同尺电平 + 推流音量 / 发送静音 + 唯一主操作。
  *
  * 所有文字、读数、禁用与「轮到谁」都来自 [Transmit.screen] 的展示派生；本文件只绘制。
- * 交接卡、采集设置抽屉、辅助抽屉与排查日志由后续纵向票接入，本屏不预埋假入口。
+ * Wi-Fi 地址交接与无线直连组名 / 口令交接卡在这里呈现；采集设置抽屉、辅助抽屉与
+ * 排查日志由后续纵向票接入，本屏不预埋假入口。
  */
 @Composable
 fun TransmitPage(
@@ -115,6 +123,13 @@ fun TransmitPage(
                         WifiHandoffCard(
                             screen = screen,
                             onCopied = { message -> vm.onMessage(message) }
+                        )
+                    }
+                    if (screen.directHandoff != null) {
+                        DirectHandoffCard(
+                            handoff = screen.directHandoff,
+                            onCopied = { message -> vm.onMessage(message) },
+                            onReread = { vm.requestDirectReread() }
                         )
                     }
                     MeterSection(screen)
@@ -314,7 +329,7 @@ private fun RailNode(node: TransmitRailNode) {
 }
 
 // ------------------------------------------------------------------
-// Wi-Fi 等待交接（直连交接卡由后续票接入）
+// Wi-Fi 等待交接
 // ------------------------------------------------------------------
 
 @Composable
@@ -389,6 +404,194 @@ private fun WifiHandoffCard(screen: TransmitScreen, onCopied: (String) -> Unit) 
             text = "端口在电脑的「更多连接设置」里；电脑上的媒体端口留空即可。",
             style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp, lineHeight = 19.sp),
             color = tokens.text3
+        )
+    }
+}
+
+// ------------------------------------------------------------------
+// 无线直连等待交接：组名 / 口令（可显示/隐藏）+ 复制 / 缺失时指引与再读取
+// ------------------------------------------------------------------
+
+@Composable
+private fun DirectHandoffCard(
+    handoff: DirectHandoff,
+    onCopied: (String) -> Unit,
+    onReread: () -> Unit
+) {
+    val tokens = LocalMicLinkTokens.current
+    val context = LocalContext.current
+    val shape = RoundedCornerShape(12.dp)
+    // 显示/隐藏只是本次界面的瞬态；换组或口令更新后回到隐藏。
+    var passphraseVisible by remember(handoff.groupName, handoff.passphrase) { mutableStateOf(false) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(tokens.bgSunken)
+            .border(1.dp, tokens.border, shape)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = handoff.intro,
+            style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp, lineHeight = 19.sp),
+            color = tokens.text2
+        )
+        DirectHandoffValueRow(label = "组名", value = handoff.groupName)
+        if (handoff.passphrase != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "口令",
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                    color = tokens.text3,
+                    modifier = Modifier.width(40.dp)
+                )
+                Text(
+                    text = if (passphraseVisible) handoff.passphrase else "••••••••",
+                    style = MaterialTheme.typography.headlineSmall.copy(
+                        fontSize = 20.sp,
+                        lineHeight = 27.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.Monospace
+                    ),
+                    color = tokens.text1,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(
+                    onClick = { passphraseVisible = !passphraseVisible },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.semantics {
+                        stateDescription = if (passphraseVisible) "口令已显示" else "口令已隐藏"
+                    }
+                ) {
+                    Text(
+                        text = if (passphraseVisible) "隐藏" else "显示",
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold
+                        ),
+                        color = tokens.accent,
+                        modifier = Modifier.semantics {
+                            contentDescription = if (passphraseVisible) "隐藏口令" else "显示口令"
+                        }
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = handoff.passphraseFoot.orEmpty(),
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp, lineHeight = 19.sp),
+                    color = tokens.text3,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(Modifier.width(8.dp))
+                TextButton(
+                    onClick = {
+                        val passphrase = handoff.passphrase ?: return@TextButton
+                        val text = "组名：${handoff.groupName}\n口令：$passphrase"
+                        context.getSystemService(ClipboardManager::class.java)
+                            ?.setPrimaryClip(ClipData.newPlainText("MicLink 无线直连组信息", text))
+                        onCopied("已复制组名和口令")
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                ) {
+                    Text(
+                        text = handoff.copyLabel.orEmpty(),
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold
+                        ),
+                        color = tokens.accent
+                    )
+                }
+            }
+        } else if (handoff.missing != null) {
+            val missing = handoff.missing
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "口令",
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                    color = tokens.text3,
+                    modifier = Modifier.width(40.dp)
+                )
+                Text(
+                    text = missing.fact,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontSize = 14.sp,
+                        lineHeight = 22.sp,
+                        fontWeight = FontWeight.SemiBold
+                    ),
+                    color = tokens.warn
+                )
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(tokens.accentContainer)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = missing.guidance,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp, lineHeight = 23.sp),
+                    color = tokens.text1
+                )
+                TextButton(
+                    onClick = onReread,
+                    contentPadding = PaddingValues(horizontal = 0.dp, vertical = 0.dp)
+                ) {
+                    Text(
+                        text = missing.rereadLabel,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold
+                        ),
+                        color = tokens.accent
+                    )
+                }
+            }
+        }
+        Text(
+            text = handoff.footNote,
+            style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp, lineHeight = 19.sp),
+            color = tokens.text3
+        )
+    }
+}
+
+@Composable
+private fun DirectHandoffValueRow(label: String, value: String) {
+    val tokens = LocalMicLinkTokens.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+            color = tokens.text3,
+            modifier = Modifier.width(40.dp)
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.headlineSmall.copy(
+                fontSize = 20.sp,
+                lineHeight = 27.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace
+            ),
+            color = tokens.text1,
+            modifier = Modifier.weight(1f)
         )
     }
 }
