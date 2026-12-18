@@ -49,7 +49,7 @@
     <string name="tab_source">音源</string>
     <string name="tab_advanced">高级</string>
     <string name="nav_appearance">外观</string>
-    <string name="nav_about">关于与帮助</string>
+    <string name="nav_about">帮助与关于</string>
 
     <!-- ==================== 采集设置（D-19/D-20：chips 化；D-21：高级卡） ==================== -->
     <string name="capture_group_input">输入</string>
@@ -146,6 +146,7 @@
     <string name="palette_rose">枯玫瑰</string>
     <string name="palette_stone">石灰</string>
     <string name="palette_brand_blue">品牌蓝</string>
+    <string name="palette_calm_paper">暖纸</string>
     <string name="theme_dynamic_unsupported">当前系统（Android 11 及以下）不支持动态取色，已回退到「%1$s」</string>
     <string name="theme_preview_badge">预览</string>
     <string name="theme_preview_address">示例地址 · 192.168.1.5:8125</string>

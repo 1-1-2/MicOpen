@@ -41,9 +41,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -87,8 +90,8 @@ fun PreparationPage(
     onStartClicked: () -> Unit,
     onReauthorizePermissions: () -> Unit,
     onRefreshEnvironment: () -> Unit,
-    onOpenCaptureSettings: () -> Unit = {},
-    onOpenTroubleshooting: () -> Unit = {},
+    onOpenCaptureSettings: (FocusRequester) -> Unit = {},
+    onOpenTroubleshooting: (FocusRequester) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -208,7 +211,12 @@ fun PreparationPage(
             )
             Column {
                 screen.summary.forEach { row ->
-                    SummaryRow(row = row, onClick = onOpenCaptureSettings)
+                    val trigger = remember(row.key) { FocusRequester() }
+                    SummaryRow(
+                        row = row,
+                        onClick = { onOpenCaptureSettings(trigger) },
+                        modifier = Modifier.focusRequester(trigger)
+                    )
                     HorizontalDivider(color = tokens.border)
                 }
             }
@@ -222,11 +230,15 @@ fun PreparationPage(
         }
 
         // 「排查」不占首屏：准备态仅在底部给出一个轻入口；日志与错误细节都在抽屉里。
+        val troubleshootTrigger = remember { FocusRequester() }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.End
         ) {
-            TextButton(onClick = onOpenTroubleshooting) {
+            TextButton(
+                onClick = { onOpenTroubleshooting(troubleshootTrigger) },
+                modifier = Modifier.focusRequester(troubleshootTrigger)
+            ) {
                 Text(
                     text = "排查",
                     style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
@@ -522,11 +534,16 @@ private fun PermissionNoticeCard(
 }
 
 @Composable
-private fun SummaryRow(row: PreparationSummaryRow, onClick: () -> Unit) {
+private fun SummaryRow(
+    row: PreparationSummaryRow,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
     val tokens = LocalMicLinkTokens.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .then(modifier)
             .clickable(role = Role.Button, onClick = onClick)
             .padding(vertical = 9.dp),
         verticalAlignment = Alignment.Top

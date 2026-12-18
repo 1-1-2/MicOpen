@@ -39,6 +39,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -73,8 +75,9 @@ import kotlin.math.roundToInt
  * 04「安静助手」发射态：接力句 + 四站进度 + 两条同尺电平 + 推流音量 / 发送静音 + 唯一主操作。
  *
  * 所有文字、读数、禁用与「轮到谁」都来自 [Transmit.screen] 的展示派生；本文件只绘制。
- * Wi-Fi 地址交接与无线直连组名 / 口令交接卡在这里呈现；采集设置与排查抽屉由
- * 上层 [ConnectPage] 接入，本屏只提供入口。
+ * Wi-Fi 地址交接与无线直连组名 / 口令交接卡在这里呈现；底部入口打开 04 的辅助
+ * 抽屉（采集设置 / 本次连接 / 排查 / 帮助），不把主界面变成设置树。错误现场的
+ * 原始错误码只进「排查」，主界面保留事实、可能原因、下一步与入口。
  */
 @Composable
 fun TransmitPage(
@@ -83,8 +86,10 @@ fun TransmitPage(
     scrollState: ScrollState,
     onStartClicked: () -> Unit,
     onStopRequested: () -> Unit,
-    onOpenCaptureSettings: () -> Unit = {},
-    onOpenTroubleshooting: () -> Unit = {},
+    onOpenCaptureSettings: (FocusRequester) -> Unit = {},
+    onOpenConnection: (FocusRequester) -> Unit = {},
+    onOpenTroubleshooting: (FocusRequester) -> Unit = {},
+    onOpenHelp: (FocusRequester) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val tokens = LocalMicLinkTokens.current
@@ -112,11 +117,15 @@ fun TransmitPage(
                 ErrorCard(screen = screen, onOpenTroubleshooting = onOpenTroubleshooting)
                 QuietButton(
                     label = "回到准备，不重新开始",
-                    onClick = { vm.returnToPreparation() }
+                    onClick = { vm.returnToPreparation() },
+                    modifier = Modifier.fillMaxWidth()
                 )
-                QuietButton(
-                    label = "采集设置",
-                    onClick = onOpenCaptureSettings
+                AuxEntryRow(
+                    entries = listOf(
+                        "采集设置" to onOpenCaptureSettings,
+                        "本次连接" to onOpenConnection,
+                        "帮助" to onOpenHelp
+                    )
                 )
             } else {
                 RelayNextRow(screen)
@@ -145,13 +154,12 @@ fun TransmitPage(
                         onMuteChanged = { vm.onMuteChanged(it) }
                     )
                     Spacer(Modifier.height(2.dp))
-                    QuietButton(
-                        label = "采集设置",
-                        onClick = onOpenCaptureSettings
-                    )
-                    QuietButton(
-                        label = "排查",
-                        onClick = onOpenTroubleshooting
+                    AuxEntryRow(
+                        entries = listOf(
+                            "采集设置" to onOpenCaptureSettings,
+                            "本次连接" to onOpenConnection,
+                            "排查" to onOpenTroubleshooting
+                        )
                     )
                 }
             }
@@ -973,9 +981,10 @@ private fun MuteToggle(mute: TransmitMute, onMuteChanged: (Boolean) -> Unit) {
 // ------------------------------------------------------------------
 
 @Composable
-private fun ErrorCard(screen: TransmitScreen, onOpenTroubleshooting: () -> Unit) {
+private fun ErrorCard(screen: TransmitScreen, onOpenTroubleshooting: (FocusRequester) -> Unit) {
     val tokens = LocalMicLinkTokens.current
     val shape = RoundedCornerShape(12.dp)
+    val troubleshootTrigger = remember { FocusRequester() }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1022,7 +1031,8 @@ private fun ErrorCard(screen: TransmitScreen, onOpenTroubleshooting: () -> Unit)
         Box(
             modifier = Modifier
                 .heightIn(min = 44.dp)
-                .clickable(role = Role.Button, onClick = onOpenTroubleshooting)
+                .focusRequester(troubleshootTrigger)
+                .clickable(role = Role.Button) { onOpenTroubleshooting(troubleshootTrigger) }
                 .padding(horizontal = 2.dp),
             contentAlignment = Alignment.CenterStart
         ) {
@@ -1038,13 +1048,36 @@ private fun ErrorCard(screen: TransmitScreen, onOpenTroubleshooting: () -> Unit)
     }
 }
 
+/**
+ * 页面底部的轻量辅助入口（采集设置 / 本次连接 / 帮助）。
+ * 每个入口各自持有触发焦点：关闭抽屉后焦点回到点开的那个入口。
+ */
 @Composable
-private fun QuietButton(label: String, onClick: () -> Unit) {
+private fun AuxEntryRow(entries: List<Pair<String, (FocusRequester) -> Unit>>) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        entries.forEach { (label, onOpen) ->
+            val trigger = remember(label) { FocusRequester() }
+            QuietButton(
+                label = label,
+                onClick = { onOpen(trigger) },
+                modifier = Modifier
+                    .weight(1f)
+                    .focusRequester(trigger)
+            )
+        }
+    }
+}
+
+@Composable
+private fun QuietButton(label: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
     val tokens = LocalMicLinkTokens.current
     val shape = RoundedCornerShape(12.dp)
     Box(
-        modifier = Modifier
-            .fillMaxWidth()
+        modifier = modifier
             .heightIn(min = 46.dp)
             .clip(shape)
             .background(Color.Transparent)

@@ -14,11 +14,25 @@ import com.miclink.open.Prefs
 data class ThemeState(
     val mode: ThemeMode = ThemePrefs.DEFAULT_MODE,
     val palette: AppPalette = ThemePrefs.DEFAULT_PALETTE,
-    val amoled: Boolean = ThemePrefs.DEFAULT_AMOLED
+    val amoled: Boolean = ThemePrefs.DEFAULT_AMOLED,
+    /** 04 外观：暖纸 / 夜墨 / 跟随系统；[CalmAppearance.CUSTOM] 表示沿用上面的旧字段。 */
+    val appearance: CalmAppearance = ThemePrefs.DEFAULT_APPEARANCE
 )
 
 /**
- * ThemePrefs -- 主题设置的 SharedPreferences 持久化（4 键）。
+ * 把 [ThemeState] 解析成真正交给主题的一组参数。
+ *
+ * 暖纸 / 夜墨 / 跟随系统使用 04 的纸面配色；「更多配色」保留旧主题字段原样生效。
+ */
+fun ThemeState.effective(): EffectiveTheme = when (appearance) {
+    CalmAppearance.PAPER -> EffectiveTheme(ThemeMode.LIGHT, AppPalette.CALM_PAPER, amoled = false)
+    CalmAppearance.NIGHT -> EffectiveTheme(ThemeMode.DARK, AppPalette.CALM_PAPER, amoled = false)
+    CalmAppearance.SYSTEM -> EffectiveTheme(ThemeMode.SYSTEM, AppPalette.CALM_PAPER, amoled = false)
+    CalmAppearance.CUSTOM -> EffectiveTheme(mode, palette, amoled)
+}
+
+/**
+ * ThemePrefs -- 主题设置的 SharedPreferences 持久化（5 键）。
  *
  * 复用 [Prefs] 的同一个文件（`womic_wifi_client_prefs`）：主题与运行参数同属
  * "用户设置"，分文件会让备份（allowBackup）/ 清除数据的行为分裂。
@@ -30,6 +44,10 @@ data class ThemeState(
  * | `theme_palette`| AppPalette.id                 | "dynamic" 或预置种子 id                |
  * | `theme_style`  | PaletteStyle.name             | 与 id **解耦**持久化（见 load）        |
  * | `theme_amoled` | Boolean                       | 仅深色生效（见 ColorSchemes）          |
+ * | `theme_appearance` | CalmAppearance.name       | PAPER / NIGHT / SYSTEM / CUSTOM        |
+ *
+ * 旧版只有前 4 键：升级后若没有 `theme_appearance` 但存在旧键，按 CUSTOM 读取，
+ * 保留用户原来的配色 / 纯黑；全新安装才默认 04 暖纸。
  *
  * style 单独存一键的理由：预置表将来可能调整某个 id 的风格（例如珊瑚橙从活泼
  * 改成低饱和），已保存风格的偏好不应被改表静默覆盖 —— id 负责找回"是哪一档"，
@@ -39,13 +57,26 @@ class ThemePrefs(private val prefs: SharedPreferences) {
 
     /** 读取主题设置；缺项/脏值一律回落默认值（与 Prefs.load() 同策略）。 */
     fun load(): ThemeState {
+        val storedAppearance = prefs.getString(KEY_APPEARANCE, null)
+        val hasLegacyKeys = prefs.contains(KEY_MODE) || prefs.contains(KEY_PALETTE) ||
+            prefs.contains(KEY_STYLE) || prefs.contains(KEY_AMOLED)
+        val appearance = when (storedAppearance) {
+            CalmAppearance.PAPER.name -> CalmAppearance.PAPER
+            CalmAppearance.NIGHT.name -> CalmAppearance.NIGHT
+            CalmAppearance.SYSTEM.name -> CalmAppearance.SYSTEM
+            CalmAppearance.CUSTOM.name -> CalmAppearance.CUSTOM
+            // 升级前只存了旧主题键：保留用户原来的配色 / 纯黑，不悄悄改成暖纸。
+            null -> if (hasLegacyKeys) CalmAppearance.CUSTOM else DEFAULT_APPEARANCE
+            else -> DEFAULT_APPEARANCE
+        }
         return ThemeState(
             mode = ThemeMode.fromName(prefs.getString(KEY_MODE, null)),
             palette = resolvePalette(
                 id = prefs.getString(KEY_PALETTE, null),
                 styleName = prefs.getString(KEY_STYLE, null)
             ),
-            amoled = prefs.getBoolean(KEY_AMOLED, DEFAULT_AMOLED)
+            amoled = prefs.getBoolean(KEY_AMOLED, DEFAULT_AMOLED),
+            appearance = appearance
         )
     }
 
@@ -57,6 +88,7 @@ class ThemePrefs(private val prefs: SharedPreferences) {
             .putString(KEY_PALETTE, state.palette.id)
             .putString(KEY_STYLE, seed?.style?.name ?: "")
             .putBoolean(KEY_AMOLED, state.amoled)
+            .putString(KEY_APPEARANCE, state.appearance.name)
             .apply()
     }
 
@@ -69,6 +101,7 @@ class ThemePrefs(private val prefs: SharedPreferences) {
     private fun resolvePalette(id: String?, styleName: String?): AppPalette {
         if (id == null) return DEFAULT_PALETTE
         if (id == AppPalette.ID_DYNAMIC) return AppPalette.Dynamic
+        if (id == AppPalette.ID_CALM_PAPER) return AppPalette.CALM_PAPER
         val preset = AppPalette.PRESETS.firstOrNull { it.id == id } ?: return DEFAULT_PALETTE
         val style = PaletteStyle.entries.firstOrNull { it.name == styleName }
         return if (style == null || style == preset.style) preset else preset.copy(style = style)
@@ -79,6 +112,7 @@ class ThemePrefs(private val prefs: SharedPreferences) {
         private const val KEY_PALETTE = "theme_palette"
         private const val KEY_STYLE = "theme_style"
         private const val KEY_AMOLED = "theme_amoled"
+        private const val KEY_APPEARANCE = "theme_appearance"
 
         /** 默认主题模式：跟随系统。 */
         val DEFAULT_MODE: ThemeMode = ThemeMode.DEFAULT
@@ -88,6 +122,9 @@ class ThemePrefs(private val prefs: SharedPreferences) {
 
         /** 默认关闭 AMOLED（纯黑是高对比偏好，不是大众默认）。 */
         const val DEFAULT_AMOLED: Boolean = false
+
+        /** 默认 04 外观：暖纸（04 原型默认值）。 */
+        val DEFAULT_APPEARANCE: CalmAppearance = CalmAppearance.DEFAULT
 
         /**
          * 打开主题存储（复用 [Prefs.FILE_NAME] 指代的同一个文件）。
@@ -118,6 +155,9 @@ class ThemePrefs(private val prefs: SharedPreferences) {
             require(!DEFAULT_AMOLED) {
                 "DEFAULT_AMOLED 应为 false（纯黑是偏好项，不是默认）"
             }
+            require(DEFAULT_APPEARANCE == CalmAppearance.PAPER) {
+                "DEFAULT_APPEARANCE($DEFAULT_APPEARANCE) 应为 PAPER（04 暖纸）"
+            }
             // 预置表必须恰好 4 活泼 + 4 低饱和（任务书 T05 文件表）
             require(AppPalette.PRESETS.size == 8) {
                 "预置调色板应为 8 套（4 活泼 + 4 低饱和），实际 ${AppPalette.PRESETS.size}"
@@ -135,6 +175,9 @@ class ThemePrefs(private val prefs: SharedPreferences) {
             }
             require(AppPalette.FALLBACK_SEED.id !in ids) {
                 "回退种子 id(${AppPalette.FALLBACK_SEED.id}) 不应出现在预置表中"
+            }
+            require(AppPalette.CALM_PAPER.id !in ids) {
+                "04 暖纸 id(${AppPalette.ID_CALM_PAPER}) 不应出现在旧版预置表中"
             }
             AppPalette.PRESETS.forEach { preset ->
                 require(preset.labelRes != 0) { "预置 ${preset.id} 缺少展示名资源" }

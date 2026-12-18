@@ -58,6 +58,9 @@ sealed interface AppPalette {
         /** 动态取色的持久化 id。 */
         const val ID_DYNAMIC: String = "dynamic"
 
+        /** 04 暖纸 / 夜墨的持久化 id（不在 8 套预置表里，单独一档）。 */
+        const val ID_CALM_PAPER: String = "calm_paper"
+
         /** 默认动态取色（Android 11 及以下由 ColorSchemes 回退到 [FALLBACK_SEED]）。 */
         val DEFAULT: AppPalette = Dynamic
 
@@ -134,10 +137,23 @@ sealed interface AppPalette {
             style = PaletteStyle.VIBRANT
         )
 
+        /**
+         * 04 暖纸 / 夜墨：外观里的「暖纸 / 夜墨 / 跟随系统」使用这一档。
+         *
+         * 它不参与旧版「配色」的 8 套预置表；[ColorSchemes] 对它有独立的 04 纸面配色。
+         */
+        val CALM_PAPER: Seed = Seed(
+            id = ID_CALM_PAPER,
+            labelRes = R.string.palette_calm_paper,
+            seedColor = Color(0xFFB6522D),
+            style = PaletteStyle.NEUTRAL
+        )
+
         /** 按持久化 id 解析；未知 id 回落 [DEFAULT]（与 ThemeMode.fromName 同策略）。 */
         fun fromId(id: String?): AppPalette {
             if (id == null) return DEFAULT
             if (id == ID_DYNAMIC) return Dynamic
+            if (id == ID_CALM_PAPER) return CALM_PAPER
             return PRESETS.firstOrNull { it.id == id } ?: DEFAULT
         }
     }

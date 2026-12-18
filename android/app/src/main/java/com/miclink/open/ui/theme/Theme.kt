@@ -18,6 +18,8 @@ import com.miclink.open.theme.buildColorScheme
 import com.miclink.open.ui.component.LocalMicLinkTokens
 import com.miclink.open.ui.component.darkMicLinkTokens
 import com.miclink.open.ui.component.lightMicLinkTokens
+import com.miclink.open.ui.component.nightMicLinkTokens
+import com.miclink.open.ui.component.paperMicLinkTokens
 
 /**
  * WomicTheme -- 应用主题（Material 3 + 动态取色 / 种子调色板 / AMOLED 纯黑）。
@@ -78,8 +80,11 @@ fun WomicTheme(
     // 设计令牌（手册 §4.1）：accent/onAccent 跟随当前 ColorScheme（规则 5 唯一
     // 可动态取色替换的语义色），ok/warn/err/text-*/bg-*/border 固定；派生色
     // （徽标 12% 底等）由 MicLinkTokens 运行时按混合公式计算，不落第二份常量。
-    val tokens = remember(dark, colorScheme) {
-        if (dark) {
+    val calmPaper = palette.id == AppPalette.ID_CALM_PAPER
+    val tokens = remember(dark, colorScheme, calmPaper) {
+        if (calmPaper) {
+            if (dark) nightMicLinkTokens() else paperMicLinkTokens()
+        } else if (dark) {
             darkMicLinkTokens(
                 accent = colorScheme.primary,
                 onAccent = colorScheme.onPrimary

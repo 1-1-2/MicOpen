@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import com.miclink.open.theme.AppPalette
+import com.miclink.open.theme.CalmAppearance
 import com.miclink.open.theme.ThemeMode
 import com.miclink.open.theme.ThemeState
 import com.miclink.open.ui.navigation.HomeFocus
@@ -179,6 +180,20 @@ fun MainUiState.transmitInput(nowElapsedMs: Long): TransmitInput = TransmitInput
     nowElapsedMs = nowElapsedMs,
     listeningAddress = listeningAddress,
     controlPortText = controlPortText,
+    directGroup = directGroup
+)
+
+/** 把主界面状态折成 04「本次连接」抽屉的纯输入（只带会话真正用到的字段）。 */
+fun MainUiState.connectionSheetInput(): ConnectionSheetInput = ConnectionSheetInput(
+    state = state,
+    stopping = stopping,
+    revalidating = revalidating,
+    adjusting = adjustingCapture,
+    mode = selection?.mode,
+    debugTone = debugTone,
+    listeningAddress = listeningAddress,
+    controlPortText = controlPortText,
+    negotiatedSampleRate = negotiatedSampleRate,
     directGroup = directGroup
 )
 
@@ -641,15 +656,45 @@ class MainViewModel(
     // ------------------------------------------------------------------
 
     fun onThemeModeChanged(mode: ThemeMode) {
-        updateTheme(themeState.copy(mode = mode))
+        // 旧版「更多配色」里的模式：沿用旧字段，不再冒充 04 的暖纸 / 夜墨。
+        updateTheme(themeState.copy(mode = mode, appearance = CalmAppearance.CUSTOM))
     }
 
     fun onThemePaletteChanged(palette: AppPalette) {
-        updateTheme(themeState.copy(palette = palette))
+        updateTheme(themeState.copy(palette = palette, appearance = CalmAppearance.CUSTOM))
     }
 
     fun onThemeAmoledChanged(value: Boolean) {
-        updateTheme(themeState.copy(amoled = value))
+        updateTheme(themeState.copy(amoled = value, appearance = CalmAppearance.CUSTOM))
+    }
+
+    /**
+     * 04 外观三选：暖纸 / 夜墨 / 跟随系统。立即改状态（WomicTheme 重组生效）并落盘；
+     * 同时把旧字段同步成一致的值，避免旧入口显示另一套主题。
+     */
+    fun onAppearanceChanged(appearance: CalmAppearance) {
+        val next = when (appearance) {
+            CalmAppearance.PAPER -> themeState.copy(
+                appearance = appearance,
+                mode = ThemeMode.LIGHT,
+                palette = AppPalette.CALM_PAPER,
+                amoled = false
+            )
+            CalmAppearance.NIGHT -> themeState.copy(
+                appearance = appearance,
+                mode = ThemeMode.DARK,
+                palette = AppPalette.CALM_PAPER,
+                amoled = false
+            )
+            CalmAppearance.SYSTEM -> themeState.copy(
+                appearance = appearance,
+                mode = ThemeMode.SYSTEM,
+                palette = AppPalette.CALM_PAPER,
+                amoled = false
+            )
+            CalmAppearance.CUSTOM -> themeState.copy(appearance = appearance)
+        }
+        updateTheme(next)
     }
 
     /**

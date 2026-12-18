@@ -14,20 +14,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,7 +26,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -57,7 +47,7 @@ import com.miclink.open.ui.component.LocalMicLinkTokens
  * 可见文字与可用性全部来自 [TroubleshootingSheet.screen] 的纯展示派生；
  * 本文件只绘制并把动作交回 [MainViewModel]，不另存一份日志或暂停状态。
  */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TroubleshootingDrawer(
     vm: MainViewModel,
@@ -74,56 +64,19 @@ fun TroubleshootingDrawer(
         )
     )
     val tokens = LocalMicLinkTokens.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState
+    // 与其他 04 辅助抽屉共用同一张可滚动纸片：无额外可聚焦拖动条、Tab 在抽屉内循环、
+    // Esc / 返回键 / 点空白处关闭，关闭后由 AppNav 把焦点还给触发入口。
+    CalmSheet(
+        tag = "排查",
+        title = screen.title,
+        subtitle = screen.subtitle,
+        closeDescription = "关闭排查",
+        onDismiss = onDismiss
     ) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 24.dp),
+            modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // ---------------- 标题 ----------------
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.Top
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "排查",
-                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
-                        color = tokens.text3
-                    )
-                    Text(
-                        text = screen.title,
-                        style = MaterialTheme.typography.headlineSmall.copy(
-                            fontSize = 20.sp,
-                            lineHeight = 28.sp,
-                            fontWeight = FontWeight.SemiBold
-                        ),
-                        color = tokens.text1,
-                        modifier = Modifier.semantics { heading() }
-                    )
-                    Text(
-                        text = screen.subtitle,
-                        style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp, lineHeight = 22.sp),
-                        color = tokens.text2
-                    )
-                }
-                IconButton(onClick = onDismiss) {
-                    Icon(
-                        imageVector = Icons.Outlined.Close,
-                        contentDescription = "关闭排查",
-                        tint = tokens.text2
-                    )
-                }
-            }
-
             // ---------------- 工具条：暂停 / 复制当前快照 / 清空 ----------------
             // FlowRow：系统字号放大时按钮自然换行，不挤成两行单字或截断。
             FlowRow(

@@ -25,6 +25,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -62,11 +64,12 @@ fun AdvancedPage(
     vm: MainViewModel,
     scrollState: ScrollState,
     focus: HomeFocus,
-    onOpenAbout: () -> Unit,
+    onOpenAbout: (FocusRequester) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val state = vm.uiState
     val context = LocalContext.current
+    val aboutTrigger = remember { FocusRequester() }
     val manager = remember(context) { AudioDeviceManager(context) }
     val noiseSuppressorAvailable = remember(manager) { manager.isNoiseSuppressorAvailable() }
     val echoCancelerAvailable = remember(manager) { manager.isEchoCancelerAvailable() }
@@ -204,8 +207,10 @@ fun AdvancedPage(
 
         // ---- ③ 关于与帮助（R-07：抽屉移除后落在这里）----
         TextButton(
-            onClick = onOpenAbout,
-            modifier = Modifier.fillMaxWidth()
+            onClick = { onOpenAbout(aboutTrigger) },
+            modifier = Modifier
+                .fillMaxWidth()
+                .focusRequester(aboutTrigger)
         ) {
             Text(text = stringResource(R.string.nav_about))
         }

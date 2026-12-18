@@ -48,10 +48,17 @@ fun buildColorScheme(
     }
     val base = when (palette) {
         AppPalette.Dynamic -> dynamicScheme ?: seedScheme(AppPalette.FALLBACK_SEED, isDark)
-        is AppPalette.Seed -> seedScheme(palette, isDark)
+        is AppPalette.Seed -> if (palette.id == AppPalette.ID_CALM_PAPER) {
+            // 04 暖纸 / 夜墨：直接用 04 的纸、墨、柿子、苔绿，而不是从种子色重新推导。
+            calmColorScheme(isDark)
+        } else {
+            seedScheme(palette, isDark)
+        }
     }
     // AMOLED 纯黑只对深色有意义：浅色下把背景压黑会让文字与背景一起变黑，直接不可读
-    return if (amoled && isDark) base.withAmoled() else base
+    // （04 暖纸 / 夜墨有自己的纸面颜色，AMOLED 只属于「更多配色」的旧调色板。）
+    val allowAmoled = palette.id != AppPalette.ID_CALM_PAPER
+    return if (amoled && isDark && allowAmoled) base.withAmoled() else base
 }
 
 /**

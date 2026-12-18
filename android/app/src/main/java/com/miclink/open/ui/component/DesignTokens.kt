@@ -4,6 +4,7 @@ import androidx.compose.runtime.ProvidableCompositionLocal
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
+import com.miclink.open.theme.CalmColors
 
 /**
  * MicLink 设计令牌（产品设计手册 §4.1–§4.3 + 定稿规范 §0）。
@@ -100,6 +101,36 @@ fun darkMicLinkTokens(
     bgCard = Color(0xFF1C2023),
     bgSunken = Color(0xFF101315),
     border = Color(0xFF2C3236)
+)
+
+/** 04 暖纸令牌：米白纸面、墨字、柿子色强调、苔绿健康色。 */
+fun paperMicLinkTokens(): MicLinkTokens = MicLinkTokens(
+    accent = CalmColors.persimmon,
+    onAccent = Color(0xFFFFF9F2),
+    ok = CalmColors.moss,
+    warn = Color(0xFFA8550F),
+    err = Color(0xFFB3261E),
+    text1 = CalmColors.ink,
+    text2 = CalmColors.ink2,
+    text3 = CalmColors.ink3,
+    bgCard = CalmColors.paper,
+    bgSunken = CalmColors.paperSunken,
+    border = CalmColors.line
+)
+
+/** 04 夜墨令牌：深色纸面、暖白字、提亮后的柿子色与苔绿。 */
+fun nightMicLinkTokens(): MicLinkTokens = MicLinkTokens(
+    accent = CalmColors.persimmonNight,
+    onAccent = Color(0xFF2B1208),
+    ok = CalmColors.mossNight,
+    warn = Color(0xFFE7B56C),
+    err = Color(0xFFF08A8A),
+    text1 = CalmColors.nightInk,
+    text2 = CalmColors.nightInk2,
+    text3 = CalmColors.nightInk3,
+    bgCard = CalmColors.night,
+    bgSunken = CalmColors.nightSunken,
+    border = CalmColors.nightLine
 )
 
 /**

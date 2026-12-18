@@ -21,18 +21,20 @@ import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import com.miclink.open.theme.ThemeState
+import com.miclink.open.theme.effective
 import com.miclink.open.ui.navigation.AppNav
 import com.miclink.open.ui.theme.WomicTheme
 
 /**
  * MainActivity -- WO Mic 采集端 UI（Compose Material 3，抽屉导航）。
  *
- * 布局风格参考 MicYou：常用设置平铺在主页，不套多层设置菜单；外观/关于等
- * 低频入口收到横向抽屉（[AppNav]）。
+ * 04 的辅助内容（采集设置 / 本次连接 / 外观 / 帮助与关于）收在底部抽屉里，
+ * 入口在顶栏与页面底部；主界面保持准备 / 发射两态（[AppNav]）。
  *
- * 主题：由 [WomicTheme] 统一提供（动态取色 / 8 套种子调色板 / AMOLED 纯黑），
- * 设置经 [MainViewModel.themeState] 驱动，随状态重组即时生效；
- * 持久化在 ThemePrefs（经 [Prefs] 委托），重启后保持。
+ * 主题：由 [WomicTheme] 统一提供；04 的暖纸 / 夜墨 / 跟随系统经
+ * [com.miclink.open.theme.ThemeState.effective] 解析，旧版的动态取色 / 8 套种子
+ * 调色板 / AMOLED 纯黑保留在「更多配色」。设置经 [MainViewModel.themeState] 驱动，
+ * 随状态重组即时生效；持久化在 ThemePrefs（经 [Prefs] 委托），重启后保持。
  *
  * 与服务的通信：绑定 [MicCaptureService] + [MicCaptureService.CaptureStatusListener]
  * 回调（主线程），状态汇入 [MainViewModel]；统计由 500ms 轮询补齐。
@@ -187,10 +189,11 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val theme: ThemeState = vm.themeState
+            val effective = theme.effective()
             WomicTheme(
-                mode = theme.mode,
-                palette = theme.palette,
-                amoled = theme.amoled
+                mode = effective.mode,
+                palette = effective.palette,
+                amoled = effective.amoled
             ) {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     AppNav(

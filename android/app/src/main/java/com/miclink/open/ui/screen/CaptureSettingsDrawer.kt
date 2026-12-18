@@ -14,24 +14,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -43,7 +34,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -69,7 +59,6 @@ import com.miclink.open.ui.component.PortInputField
  * 把用户动作交回 [MainViewModel]。系统设备枚举 / 能力查询与旧页面共用
  * [AudioDeviceManager]，不新增第二套采集事实。
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CaptureSettingsDrawer(
     vm: MainViewModel,
@@ -120,22 +109,17 @@ fun CaptureSettingsDrawer(
             negotiatedSampleRate = state.negotiatedSampleRate
         )
     )
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState
+    CalmSheet(
+        tag = "采集设置",
+        title = screen.title,
+        subtitle = screen.subtitle,
+        closeDescription = "关闭采集设置",
+        onDismiss = onDismiss
     ) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 24.dp),
+            modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            SheetHeader(screenTitle = screen.title, subtitle = screen.subtitle, onDismiss = onDismiss)
-
             screen.debugToneBanner?.let { NoticeBanner(text = it, accent = true) }
             screen.adjustingNotice?.let { NoticeBanner(text = it, accent = true) }
             screen.interruptionNotice?.let { NoticeBanner(text = it, accent = false) }
@@ -261,45 +245,6 @@ fun CaptureSettingsDrawer(
                 )
             }
             Spacer(Modifier.height(8.dp))
-        }
-    }
-}
-
-@Composable
-private fun SheetHeader(screenTitle: String, subtitle: String, onDismiss: () -> Unit) {
-    val tokens = LocalMicLinkTokens.current
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.Top
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = "采集设置",
-                style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
-                color = tokens.text3
-            )
-            Text(
-                text = screenTitle,
-                style = MaterialTheme.typography.headlineSmall.copy(
-                    fontSize = 20.sp,
-                    lineHeight = 28.sp,
-                    fontWeight = FontWeight.SemiBold
-                ),
-                color = tokens.text1,
-                modifier = Modifier.semantics { heading() }
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp, lineHeight = 22.sp),
-                color = tokens.text2
-            )
-        }
-        IconButton(onClick = onDismiss) {
-            Icon(
-                imageVector = Icons.Outlined.Close,
-                contentDescription = "关闭采集设置",
-                tint = tokens.text2
-            )
         }
     }
 }
@@ -541,11 +486,12 @@ private fun DebugToneRow(
     label: String,
     description: String,
     enabled: Boolean,
-    onCheckedChange: (Boolean) -> Unit
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val tokens = LocalMicLinkTokens.current
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp)
             .toggleable(
