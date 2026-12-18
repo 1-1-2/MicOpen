@@ -136,5 +136,9 @@ const wchar_t *ui_driver_badge(int driver_state);
 const wchar_t *ui_driver_guard(int driver_state);
 const wchar_t *ui_driver_description(int driver_state);
 const wchar_t *ui_driver_action_label(int driver_state);
+const wchar_t *ui_driver_alt_label(int driver_state);
+int ui_driver_action_enabled(int driver_state);
+int ui_driver_can_connect(int driver_state);
+int ui_driver_can_uninstall(int driver_state);
 
 #endif /* MICLINK_UI_MODEL_H */

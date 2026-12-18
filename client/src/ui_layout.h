@@ -38,6 +38,7 @@ typedef struct {
 
     /* 输出与监听栏交互区 */
     RECT out_driver_act;
+    RECT out_driver_alt;
     RECT btn_uninstall, btn_help;
     RECT btn_monitor;
 

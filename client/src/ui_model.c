@@ -158,8 +158,10 @@ UiMainState ui_main_state(const UiStateInput *in)
     if (!in) return UI_MAIN_IDLE;
     if (in->running) {
         if (in->engine_state == ST_STREAMING) {
+            /* 本地静音是输出侧事实，不依赖是否已经收到媒体帧。 */
+            if (in->mute) return UI_MAIN_LOCAL_MUTED;
             if (in->frames == 0) return UI_MAIN_CONNECTED_NO_MEDIA;
-            return in->mute ? UI_MAIN_LOCAL_MUTED : UI_MAIN_RECEIVING;
+            return UI_MAIN_RECEIVING;
         }
         if (in->engine_state == ST_ERROR) return UI_MAIN_ERROR;
         return UI_MAIN_CONNECTING;
@@ -175,6 +177,10 @@ const wchar_t *ui_driver_badge(int driver_state)
     case DRV_READY: return L"驱动已就绪";
     case DRV_NOT_INSTALLED: return L"驱动未安装";
     case DRV_NEED_REBOOT: return L"驱动需重启";
+    case DRV_INSTALLING: return L"安装中";
+    case DRV_WAIT_UAC: return L"等待 UAC";
+    case DRV_WRITING: return L"正在写入";
+    case DRV_ERROR: return L"驱动错误";
     default: return L"状态未知";
     }
 }
@@ -184,6 +190,11 @@ const wchar_t *ui_driver_guard(int driver_state)
     switch (driver_state) {
     case DRV_READY: return L"";
     case DRV_NEED_REBOOT: return L"重启电脑并重新检查驱动后，才能连接。";
+    case DRV_INSTALLING: return L"驱动正在安装，装好后才能连接。";
+    case DRV_WAIT_UAC: return L"先在 Windows 的权限提示（UAC）里允许安装，再连接。";
+    case DRV_WRITING: return L"驱动正在写入，装好并重新检查后才能连接。";
+    case DRV_ERROR: return L"驱动没有正常工作；先修好输出，再连接。";
+    case DRV_UNKNOWN: return L"无法确认驱动状态；先在右侧重新检查，再连接。";
     default: return L"先安装 WO Mic 虚拟麦克风驱动，再连接手机。";
     }
 }
@@ -192,7 +203,12 @@ const wchar_t *ui_driver_description(int driver_state)
 {
     switch (driver_state) {
     case DRV_READY: return L"已就绪。在会议或录音软件里把麦克风选成「WO Mic」。";
-    case DRV_NEED_REBOOT: return L"驱动已安装但设备未就绪，通常重启电脑后恢复。";
+    case DRV_NEED_REBOOT: return L"驱动已经装好，重启电脑后再点「重新检查」；不需要再安装一遍。";
+    case DRV_INSTALLING: return L"正在启动驱动安装程序；马上会请 Windows 确认权限。";
+    case DRV_WAIT_UAC: return L"正在等待 Windows 的权限提示；请在提示里点「是」。没看到提示时，看看任务栏有没有闪动的盾牌。";
+    case DRV_WRITING: return L"正在写入虚拟麦克风驱动，装好后会自动更新状态。";
+    case DRV_ERROR: return L"驱动没有正常工作。可以先重新安装一次；仍然失败，就到「排查」里看细节。";
+    case DRV_UNKNOWN: return L"无法确认虚拟麦克风驱动是否可用；先重新检查。";
     default: return L"未检测到驱动。先装驱动，才能把手机声音送进 Windows。";
     }
 }
@@ -202,8 +218,47 @@ const wchar_t *ui_driver_action_label(int driver_state)
     switch (driver_state) {
     case DRV_READY: return L"打开声音设置";
     case DRV_NEED_REBOOT: return L"重新检查";
+    case DRV_INSTALLING: return L"正在启动安装程序…";
+    case DRV_WAIT_UAC: return L"等待 Windows 权限提示…";
+    case DRV_WRITING: return L"正在写入驱动…";
+    case DRV_ERROR: return L"重新安装驱动";
+    case DRV_UNKNOWN: return L"重新检查";
     default: return L"安装驱动";
     }
+}
+
+const wchar_t *ui_driver_alt_label(int driver_state)
+{
+    switch (driver_state) {
+    case DRV_ERROR: return L"查看排查";
+    case DRV_READY: return L"重新检查";
+    default: return L"";
+    }
+}
+
+int ui_driver_action_enabled(int driver_state)
+{
+    switch (driver_state) {
+    case DRV_READY:
+    case DRV_NOT_INSTALLED:
+    case DRV_NEED_REBOOT:
+    case DRV_ERROR:
+    case DRV_UNKNOWN:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+int ui_driver_can_connect(int driver_state)
+{
+    return driver_state == DRV_READY ? 1 : 0;
+}
+
+int ui_driver_can_uninstall(int driver_state)
+{
+    return (driver_state == DRV_READY || driver_state == DRV_NEED_REBOOT
+            || driver_state == DRV_ERROR) ? 1 : 0;
 }
 
 const wchar_t *ui_method_label(int transport)
@@ -260,10 +315,17 @@ void ui_relay_view(const UiStateInput *in, UiRelayView *out)
         return;
     }
     if (st == UI_MAIN_LOCAL_MUTED) {
-        wcscpy(out->tag, L"正在接收 · 输出已静音");
-        wcscpy(out->title, L"手机还在发送，电脑的输出被静音了。");
-        wcscpy(out->turn, L"电脑");
-        wcscpy(out->next, L"取消「本地静音」后，会议软件才会重新收到声音。手机那边不用动。");
+        if (in->frames == 0) {
+            wcscpy(out->tag, L"已连接 · 输出已静音");
+            wcscpy(out->title, L"电脑的输出已静音，手机还没送来声音。");
+            wcscpy(out->turn, L"电脑");
+            wcscpy(out->next, L"取消「本地静音」后，手机开始发送时声音才会写入虚拟麦克风。");
+        } else {
+            wcscpy(out->tag, L"正在接收 · 输出已静音");
+            wcscpy(out->title, L"手机还在发送，电脑的输出被静音了。");
+            wcscpy(out->turn, L"电脑");
+            wcscpy(out->next, L"取消「本地静音」后，会议软件才会重新收到声音。手机那边不用动。");
+        }
         return;
     }
     if (st == UI_MAIN_RECEIVING) {
@@ -279,6 +341,32 @@ void ui_relay_view(const UiStateInput *in, UiRelayView *out)
             wcscpy(out->title, L"驱动装好了，还差一次重启。");
             wcscpy(out->turn, L"电脑");
             wcscpy(out->next, L"重启电脑后回到这里，点「重新检查」。现在不需要再装一遍驱动。");
+        } else if (in->driver_state == DRV_INSTALLING) {
+            wcscpy(out->tag, L"驱动安装中");
+            wcscpy(out->title, L"正在安装虚拟麦克风驱动。");
+            wcscpy(out->turn, L"电脑");
+            wcscpy(out->next, L"安装程序马上会请 Windows 确认权限。装好前不用连接手机。");
+        } else if (in->driver_state == DRV_WAIT_UAC) {
+            wcscpy(out->tag, L"等待 UAC");
+            wcscpy(out->title, L"正在等你允许安装驱动。");
+            wcscpy(out->turn, L"你");
+            out->neutral = 0;
+            wcscpy(out->next, L"在 Windows 弹出的权限提示里点「是」。没看到提示时，看看任务栏有没有闪动的盾牌。");
+        } else if (in->driver_state == DRV_WRITING) {
+            wcscpy(out->tag, L"驱动写入中");
+            wcscpy(out->title, L"正在写入虚拟麦克风驱动。");
+            wcscpy(out->turn, L"电脑");
+            wcscpy(out->next, L"不用操作。装好后，这里会变成「手机先开始，电脑再连接」。");
+        } else if (in->driver_state == DRV_ERROR) {
+            wcscpy(out->tag, L"驱动错误");
+            wcscpy(out->title, L"虚拟麦克风驱动没有正常工作。");
+            wcscpy(out->turn, L"电脑");
+            wcscpy(out->next, L"在右侧重新安装一次；仍然失败，就到「排查」里复制日志。");
+        } else if (in->driver_state == DRV_UNKNOWN) {
+            wcscpy(out->tag, L"输出未就绪 · 状态未知");
+            wcscpy(out->title, L"还无法确认驱动状态。");
+            wcscpy(out->turn, L"电脑");
+            wcscpy(out->next, L"先在右侧「输出与监听」点「重新检查」；仍然无法确认，就到「排查」里看细节。");
         } else {
             wcscpy(out->tag, L"输出未就绪");
             wcscpy(out->title, L"还差驱动，声音才有地方去。");
@@ -335,7 +423,7 @@ void ui_primary_view(const UiStateInput *in, const UiWifiValidation *wifi, UiPri
         out->blocked = 1;
         return;
     }
-    if (in->driver_state != DRV_READY) {
+    if (!ui_driver_can_connect(in->driver_state)) {
         wcscpy(out->guard, ui_driver_guard(in->driver_state));
         out->blocked = 1;
         return;
@@ -439,7 +527,10 @@ void ui_channel_view(const UiStateInput *in, float phone_db, float signal_db,
         return;
     }
     if (in->mute) {
-        wcscpy(out->note, L"主表还在读：这是本地静音前的信号。输出已被静音。");
+        if (in->frames == 0)
+            wcscpy(out->note, L"输出已静音；手机还没送来声音，主表暂时没有读数。");
+        else
+            wcscpy(out->note, L"主表还在读：这是本地静音前的信号。输出已被静音。");
         out->note_strong = 1;
     } else if (silence) {
         wcscpy(out->note, L"手机连着，但这几秒没有信号。手机上可能开了「发送静音」，或把推流音量调到了 0。");
@@ -455,52 +546,65 @@ void ui_channel_view(const UiStateInput *in, float phone_db, float signal_db,
 
 void ui_output_view(const UiStateInput *in, UiOutputView *out)
 {
-    UiMainState st;
+    int streaming, error;
     if (!out) return;
     memset(out, 0, sizeof(*out));
     if (!in) return;
-    st = ui_main_state(in);
-    switch (st) {
-    case UI_MAIN_LOCAL_MUTED:
-        out->state = UI_OUT_MUTED;
-        wcscpy(out->label, L"输出已静音");
-        wcscpy(out->note, L"本地静音只截断输出，手机仍在发送。");
-        break;
-    case UI_MAIN_RECEIVING:
-        if (in->injected > 0 && in->device_ready) {
-            out->state = UI_OUT_WRITING;
-            wcscpy(out->label, L"正在写入");
-            wcscpy(out->note, L"声音正在写入虚拟麦克风。");
-        } else {
-            out->state = UI_OUT_NONE;
-            wcscpy(out->label, L"没有输出");
-            wcscpy(out->note, L"已经收到声音，但还没有写入虚拟麦克风；先检查驱动状态。");
-        }
-        break;
-    case UI_MAIN_CONNECTED_NO_MEDIA:
-        out->state = UI_OUT_WAITING_MEDIA;
-        wcscpy(out->label, L"等待手机送来声音");
-        wcscpy(out->note, L"控制连接已好；等手机送来第一帧声音。");
-        break;
-    case UI_MAIN_CONNECTING:
-        out->state = UI_OUT_WAITING_CONNECT;
-        wcscpy(out->label, L"等待连接");
-        wcscpy(out->note, L"正在连接手机，还没有开始写入。");
-        break;
-    case UI_MAIN_ERROR:
+
+    streaming = in->running && in->engine_state == ST_STREAMING;
+    error = (in->running && in->engine_state == ST_ERROR)
+            || (!in->running && in->has_error);
+
+    /* 输出状态只读实际输出事实：是否在收、收到多少帧、是否已写入、
+     * 驱动是否报告设备可写、本地静音是否截断输出。连接/方式不单独决定它。 */
+    if (error) {
         out->state = UI_OUT_NONE;
         wcscpy(out->label, L"没有输出");
         wcscpy(out->note, L"连接没有建立，暂时没有输出。");
-        break;
-    case UI_MAIN_DRIVER_NOT_READY:
+        return;
+    }
+    if (!streaming) {
+        if (!in->running) {
+            if (!ui_driver_can_connect(in->driver_state)) {
+                out->state = UI_OUT_NONE;
+                wcscpy(out->label, L"没有输出");
+                wcscpy(out->note, L"驱动未就绪，暂时没有输出。");
+            } else {
+                out->state = UI_OUT_WAITING_CONNECT;
+                wcscpy(out->label, L"等待连接");
+                wcscpy(out->note, L"驱动已就绪；收到手机的声音后，这里会显示正在写入。");
+            }
+        } else {
+            out->state = UI_OUT_WAITING_CONNECT;
+            wcscpy(out->label, L"等待连接");
+            wcscpy(out->note, L"正在连接手机，还没有开始写入。");
+        }
+        return;
+    }
+
+    if (in->mute) {
+        out->state = UI_OUT_MUTED;
+        wcscpy(out->label, L"输出已静音");
+        if (in->frames > 0) {
+            wcscpy(out->note, L"本地静音只截断输出，手机仍在发送。");
+        } else {
+            wcscpy(out->note, L"本地静音已开启：只截断输出；手机送来声音时不会写入虚拟麦克风。");
+        }
+        return;
+    }
+    if (in->frames == 0) {
+        out->state = UI_OUT_WAITING_MEDIA;
+        wcscpy(out->label, L"等待手机送来声音");
+        wcscpy(out->note, L"控制连接已好；等手机送来第一帧声音。");
+        return;
+    }
+    if (in->injected > 0 && in->device_ready && ui_driver_can_connect(in->driver_state)) {
+        out->state = UI_OUT_WRITING;
+        wcscpy(out->label, L"正在写入");
+        wcscpy(out->note, L"声音正在写入虚拟麦克风。");
+    } else {
         out->state = UI_OUT_NONE;
         wcscpy(out->label, L"没有输出");
-        wcscpy(out->note, L"驱动未就绪，暂时没有输出。");
-        break;
-    default:
-        out->state = UI_OUT_WAITING_CONNECT;
-        wcscpy(out->label, L"等待连接");
-        wcscpy(out->note, L"连接手机并收到声音后，这里才会写入。");
-        break;
+        wcscpy(out->note, L"已经收到声音，但还没有写入虚拟麦克风；先检查驱动状态。");
     }
 }

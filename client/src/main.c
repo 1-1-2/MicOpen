@@ -249,18 +249,116 @@ static void toggle_connection(void)
 }
 
 /* ------------------------------------------------- 驱动安装/卸载转发 */
-static void request_driver_op(int install)
+static void request_driver_uninstall(void)
 {
-    DrvOp op = install ? DRVOP_INSTALL : DRVOP_UNINSTALL;
-    if (!drvbridge_launch(op, g_args.driver_pack)) {
+    if (!drvbridge_launch(DRVOP_UNINSTALL, g_args.driver_pack)) {
         ui_log_add(drvbridge_last_error(), 1);
         ui_log_add("提示：把 womic-drvinst.exe 放在本程序同一目录即可安装驱动", 0);
         g_dirty = 1;
         return;
     }
-    ui_log_add(install ? "已启动驱动安装器（如需权限请同意 UAC 提示）…"
-                       : "已启动驱动安装器卸载驱动…", 0);
+    ui_log_add("已启动驱动安装器卸载驱动…", 0);
+    if (g_ui.drv.state == DRV_ERROR) g_ui.drv.state = DRV_UNKNOWN;
     g_dirty = 1;
+}
+
+/* 安装是真的异步任务：drvbridge 用 CreateProcess / ShellExecuteEx("runas") 启动
+ * 真正的 womic-drvinst.exe，并在进程退出时把退出码交回来。这里只把任务状态
+ * 投影成 DrvState；没有任何「模拟推进」台阶。 */
+static void start_driver_install(void)
+{
+    if (g_ui.drv.state == DRV_INSTALLING || g_ui.drv.state == DRV_WAIT_UAC
+        || g_ui.drv.state == DRV_WRITING)
+        return;
+    if (!drvbridge_job_start(DRVOP_INSTALL, g_args.driver_pack)) {
+        g_ui.drv.state = DRV_ERROR;
+        ui_log_add(drvbridge_last_error(), 1);
+        ui_log_add("提示：把 womic-drvinst.exe 放在本程序同一目录即可安装驱动", 0);
+        g_dirty = 1;
+        return;
+    }
+    g_ui.drv.state = DRV_INSTALLING;
+    ui_log_add("正在启动驱动安装程序…", 0);
+    g_dirty = 1;
+}
+
+/* 安装器退出后只信真实检测结果：就绪 / 需要重启 / 错误，绝不把退出码 0
+ * 当成「驱动已就绪」。 */
+static void finish_driver_job(const DrvJobStatus *js)
+{
+    DrvStatus d;
+    drv_detect(&d, 1);
+    if (d.state == DRV_READY) {
+        g_ui.drv = d;
+        ui_log_add("驱动安装完成：虚拟麦克风已就绪", 2);
+    } else if (d.state == DRV_NEED_REBOOT) {
+        g_ui.drv = d;
+        ui_log_add("驱动已写入；需要重启电脑后再重新检查", 0);
+    } else {
+        char line[360];
+        g_ui.drv = d;
+        g_ui.drv.state = DRV_ERROR;
+        if (js->exit_code != 0)
+            snprintf(line, sizeof(line),
+                     "驱动安装失败（安装器退出码 %d）；可重新安装或查看排查",
+                     js->exit_code);
+        else
+            snprintf(line, sizeof(line),
+                     "安装器已退出，但检测仍未发现可用驱动；可重新安装或查看排查");
+        ui_log_add(line, 1);
+    }
+    g_dirty = 1;
+}
+
+static void poll_driver_job(void)
+{
+    DrvJobStatus js;
+    if (!drvbridge_job_snapshot(&js)) return;
+    switch (js.state) {
+    case DRVJOB_STARTING:
+        if (g_ui.drv.state != DRV_INSTALLING) {
+            g_ui.drv.state = DRV_INSTALLING;
+            g_dirty = 1;
+        }
+        break;
+    case DRVJOB_WAIT_UAC:
+        if (g_ui.drv.state != DRV_WAIT_UAC) {
+            g_ui.drv.state = DRV_WAIT_UAC;
+            ui_log_add("驱动安装器：正在等待 Windows 权限提示（UAC）…", 0);
+            g_dirty = 1;
+        }
+        break;
+    case DRVJOB_RUNNING:
+        if (g_ui.drv.state != DRV_WRITING) {
+            g_ui.drv.state = DRV_WRITING;
+            ui_log_add("驱动安装器正在写入…", 0);
+            g_dirty = 1;
+        }
+        break;
+    case DRVJOB_DONE: {
+        char line[128];
+        if (js.exit_code != 0)
+            snprintf(line, sizeof(line), "驱动安装器已退出（退出码 %d）", js.exit_code);
+        else
+            snprintf(line, sizeof(line), "驱动安装器已退出");
+        ui_log_add(line, 0);
+        finish_driver_job(&js);
+        drvbridge_job_reset();
+        break;
+    }
+    case DRVJOB_FAILED: {
+        char line[420];
+        snprintf(line, sizeof(line), "驱动安装失败：%s",
+                 js.error[0] ? js.error : "未知原因");
+        g_ui.drv.state = DRV_ERROR;
+        ui_log_add(line, 1);
+        drvbridge_job_reset();
+        g_dirty = 1;
+        break;
+    }
+    default:
+        break;
+    }
 }
 
 static void open_sound_settings(void)
@@ -281,6 +379,7 @@ static void recheck_driver(void)
         ui_log_add(d.state == DRV_READY ? "虚拟麦克风已就绪" : "驱动状态变化", 0);
     } else {
         g_ui.drv = d;
+        ui_log_add("驱动状态没有变化", 0);
     }
     g_dirty = 1;
     ui_layout_compute();
@@ -408,12 +507,25 @@ void ui_on_click(int id, int x, int y)
         break;
     }
     case ID_DRVACT:
-        if (g_ui.drv.state == DRV_READY) open_sound_settings();
-        else if (g_ui.drv.state == DRV_NEED_REBOOT) recheck_driver();
-        else request_driver_op(1);
+        switch (g_ui.drv.state) {
+        case DRV_READY: open_sound_settings(); break;
+        case DRV_NEED_REBOOT: recheck_driver(); break;
+        case DRV_NOT_INSTALLED:
+        case DRV_ERROR: start_driver_install(); break;
+        case DRV_UNKNOWN: recheck_driver(); break;
+        default: break;             /* 安装中 / 等待 UAC / 正在写入：没有可点的动作 */
+        }
+        break;
+    case ID_DRVRECHECK:
+        if (g_ui.drv.state == DRV_ERROR) {
+            g_ui.diag_open = !g_ui.diag_open;
+            if (g_ui.diag_open) ui_log_scroll(0);
+            break;
+        }
+        if (g_ui.drv.state == DRV_READY) recheck_driver();
         break;
     case ID_UNINSTALL:
-        if (g_ui.drv.state != DRV_NOT_INSTALLED) request_driver_op(0);
+        if (ui_driver_can_uninstall(g_ui.drv.state)) request_driver_uninstall();
         break;
     case ID_HELP: ui_show_help(GetModuleHandleW(NULL), g_ui.hwnd); return;
     case ID_MONITOR: monitor_show(g_ui.hwnd); return;
@@ -483,9 +595,11 @@ static unsigned long layout_signature(void)
 {
     UiStateInput st;
     UiChannelView cv;
+    UiOutputView ov;
     unsigned long s = 0;
     ui_state_input(&st);
     ui_channel_view(&st, ui_meter_phone_db(), ui_meter_signal_db(), ui_meter_peak_db(), &cv);
+    ui_output_view(&st, &ov);
     s |= (unsigned long)(g_ui.running ? 1 : 0);
     s |= (unsigned long)(g_ui.st.state & 7) << 1;
     s |= (unsigned long)(g_ui.st.frames > 0 ? 1 : 0) << 4;
@@ -504,6 +618,7 @@ static unsigned long layout_signature(void)
     s |= (unsigned long)(cv.flag_on ? 1 : 0) << 20;
     s |= (unsigned long)(cv.note_strong ? 1 : 0) << 21;
     s |= (unsigned long)(g_ui.st.state == ST_STREAMING && g_ui.mute ? 1 : 0) << 22;
+    s |= (unsigned long)(ov.state & 7) << 23;
     return s;
 }
 
@@ -589,6 +704,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             g_dirty = 1;
         }
         ui_meter_update(&st, g_ui.running);
+        poll_driver_job();
 
         sig = layout_signature();
         {
@@ -608,14 +724,31 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         g_ui.tick++;
         if (g_ui.tick % 125 == 0) {
-            DrvStatus d;
-            drv_detect(&d, 0);
-            if (d.state != g_ui.drv.state) {
-                g_ui.drv = d;
-                ui_log_add(d.state == DRV_READY ? "虚拟麦克风已就绪" : "驱动状态变化", 0);
-                g_dirty = 1;
-            } else {
-                g_ui.drv = d;
+            DrvJobStatus js;
+            int job_active = drvbridge_job_snapshot(&js)
+                && (js.state == DRVJOB_STARTING || js.state == DRVJOB_WAIT_UAC
+                    || js.state == DRVJOB_RUNNING);
+            int transient = (g_ui.drv.state == DRV_INSTALLING
+                             || g_ui.drv.state == DRV_WAIT_UAC
+                             || g_ui.drv.state == DRV_WRITING);
+            if (!job_active && !transient) {
+                DrvStatus d;
+                drv_detect(&d, 0);
+                if (g_ui.drv.state == DRV_ERROR) {
+                    /* 错误保持到用户重试/重装；外部修好后只接受真实的就绪证据。 */
+                    if (d.state == DRV_READY || d.state == DRV_NEED_REBOOT) {
+                        g_ui.drv = d;
+                        ui_log_add(d.state == DRV_READY ? "虚拟麦克风已就绪"
+                                                        : "驱动需要重启", 0);
+                        g_dirty = 1;
+                    }
+                } else if (d.state != g_ui.drv.state) {
+                    g_ui.drv = d;
+                    ui_log_add(d.state == DRV_READY ? "虚拟麦克风已就绪" : "驱动状态变化", 0);
+                    g_dirty = 1;
+                } else {
+                    g_ui.drv = d;
+                }
             }
         }
         if (g_ui.running || was || ui_meter_state() != 0 || g_ui.drag_slider ||
@@ -946,6 +1079,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE prev, LPSTR cmd, int show)
     drv_detect(&g_ui.drv, 1);
     if (g_ui.drv.state == DRV_READY) {
         ui_log_add("虚拟麦克风驱动已就绪", 2);
+    } else if (g_ui.drv.state == DRV_NEED_REBOOT) {
+        ui_log_add("虚拟麦克风驱动需要重启：重启电脑后再点「重新检查」", 0);
     } else {
         wchar_t inst[MAX_PATH];
         ui_log_add("未检测到虚拟麦克风驱动：可在右侧点“安装驱动”", 0);

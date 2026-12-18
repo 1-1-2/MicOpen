@@ -36,7 +36,8 @@ static void empty_rects(void)
     SetRectEmpty(&g_lo.btn_adv); SetRectEmpty(&g_lo.btn_conn);
     SetRectEmpty(&g_lo.btn_error_diag);
     SetRectEmpty(&g_lo.slider); SetRectEmpty(&g_lo.sw_mute); SetRectEmpty(&g_lo.sw_gainext);
-    SetRectEmpty(&g_lo.out_driver_act); SetRectEmpty(&g_lo.btn_uninstall); SetRectEmpty(&g_lo.btn_help);
+    SetRectEmpty(&g_lo.out_driver_act); SetRectEmpty(&g_lo.out_driver_alt);
+    SetRectEmpty(&g_lo.btn_uninstall); SetRectEmpty(&g_lo.btn_help);
     SetRectEmpty(&g_lo.btn_monitor);
     SetRectEmpty(&g_lo.scroll_h_track); SetRectEmpty(&g_lo.scroll_v_track);
     SetRectEmpty(&g_lo.diag_panel); SetRectEmpty(&g_lo.diag_close);
@@ -221,6 +222,8 @@ static void layout_once(void)
         const wchar_t *mdesc = g_ui.monitor
             ? L"已开启：这是本机旁路，不写回虚拟麦克风，也不代表输出成功。"
             : L"默认关闭，是独立的本机旁路；启动时不会自动开启。";
+        const wchar_t *alt = ui_driver_alt_label(g_ui.drv.state);
+        int link_x = in_l;
         int helpw;
         g_lo.col_output = R4(ox0, console_top, ox1, console_bottom);
 
@@ -229,11 +232,17 @@ static void layout_once(void)
         dy += ui_text_wrap_h(ui_driver_description(g_ui.drv.state), inner, 14, FW_NORMAL, 0) + sd(6);
         g_lo.out_driver_act = R4(in_l, dy, in_r, dy + sd(36));
         dy += sd(36) + sd(6);
+        if (alt[0]) {
+            int aw = ui_measure_text(alt, ui_font(14, FW_NORMAL, 0)) + sd(12);
+            g_lo.out_driver_alt = R4(link_x, dy, link_x + aw, dy + sd(24));
+            link_x += aw + sd(8);
+        }
         helpw = ui_measure_text(L"命令行说明书", ui_font(14, FW_NORMAL, 0)) + sd(12);
-        g_lo.btn_help = R4(in_l, dy, in_l + helpw, dy + sd(24));
-        if (g_ui.drv.state != DRV_NOT_INSTALLED) {
+        g_lo.btn_help = R4(link_x, dy, link_x + helpw, dy + sd(24));
+        if (ui_driver_can_uninstall(g_ui.drv.state)) {
             int uw = ui_measure_text(L"卸载驱动", ui_font(14, FW_NORMAL, 0)) + sd(12);
-            g_lo.btn_uninstall = R4(in_l + helpw + sd(10), dy, in_l + helpw + sd(10) + uw, dy + sd(24));
+            g_lo.btn_uninstall = R4(link_x + helpw + sd(10), dy,
+                                    link_x + helpw + sd(10) + uw, dy + sd(24));
         }
         dy += sd(24) + sd(10) + sd(10);     /* 链接行 + 分隔线留白 */
 
@@ -311,10 +320,14 @@ int ui_hit_test(int x, int y)
     if (PtInRect(&g_lo.btn_conn, p)) return ID_CONN;
     if (PtInRect(&g_lo.btn_adv, p)) return ID_ADV;
     if (PtInRect(&g_lo.btn_error_diag, p)) return ID_DIAG;
-    if (PtInRect(&g_lo.out_driver_act, p)) return ID_DRVACT;
+    if (ui_driver_action_enabled(g_ui.drv.state) && PtInRect(&g_lo.out_driver_act, p))
+        return ID_DRVACT;
+    if (!IsRectEmpty(&g_lo.out_driver_alt) && PtInRect(&g_lo.out_driver_alt, p))
+        return ID_DRVRECHECK;
     if (PtInRect(&g_lo.btn_monitor, p)) return ID_MONITOR;
     if (PtInRect(&g_lo.btn_help, p)) return ID_HELP;
-    if (g_ui.drv.state != DRV_NOT_INSTALLED && PtInRect(&g_lo.btn_uninstall, p)) return ID_UNINSTALL;
+    if (ui_driver_can_uninstall(g_ui.drv.state) && PtInRect(&g_lo.btn_uninstall, p))
+        return ID_UNINSTALL;
     if (PtInRect(&g_lo.sw_gainext, p)) return ID_GAINEXT;
     if (g_ui.running && g_ui.st.state == ST_STREAMING && PtInRect(&g_lo.sw_mute, p)) return ID_MUTE;
 

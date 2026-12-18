@@ -8,6 +8,8 @@
 #      checks for engine thread cleanup, failure restart, and stop during handshake);
 #   3b. compile and run tools/test_ui_model.c (04 main-state / Wi-Fi validation /
 #       channel reading / output-state display projection);
+#   3c. compile and run tools/test_drvbridge_job.c with tools/fake_drvinst.c
+#       (real installer process lifecycle: RUNNING, exit code, reset/retry; no UAC/driver);
 #   4. run tools/test_stream_transport.py (media/slowheader/legacy/oversize/closed);
 #   5. run verify/media_port_check.py --no-wine.
 #
@@ -102,6 +104,8 @@ Write-Host "python:    $Python"
 $exePath = Join-Path $client 'build\womic.exe'
 $testExePath = Join-Path $client 'build\test_architecture.exe'
 $uiTestExePath = Join-Path $client 'build\test_ui_model.exe'
+$fakeDrvExePath = Join-Path $client 'build\fake_drvinst.exe'
+$jobTestExePath = Join-Path $client 'build\test_drvbridge_job.exe'
 
 function Invoke-Native([string]$Label, [string]$Exe, [string[]]$Arguments) {
     Write-Host ''
@@ -163,6 +167,17 @@ try {
     Invoke-Native 'run test_architecture.exe' $testExePath @()
     Invoke-Native 'compile test_ui_model.exe' $Zig $uiTestCompileArgs
     Invoke-Native 'run test_ui_model.exe' $uiTestExePath @()
+    Invoke-Native 'compile fake driver installer (test only)' $Zig @(
+        'cc', '-Os', '-std=c99', '-Wall', '-Wno-macro-redefined',
+        '-o', 'build\fake_drvinst.exe', 'tools\fake_drvinst.c'
+    )
+    Invoke-Native 'compile test_drvbridge_job.exe' $Zig @(
+        'cc', '-Os', '-std=c99', '-Wall', '-Wno-unused-function', '-Wno-macro-redefined',
+        '-o', 'build\test_drvbridge_job.exe',
+        'tools\test_drvbridge_job.c', 'src\drvbridge.c',
+        '-lshell32', '-lole32'
+    )
+    Invoke-Native 'run test_drvbridge_job.exe' $jobTestExePath @($fakeDrvExePath)
     Invoke-Native 'window mode rejects --transport tcp (diagnostic is command-line only)' $Python @(
         '-c',
         "import subprocess,sys;p=subprocess.run([sys.argv[1],'--transport','tcp'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=20);text=p.stdout.decode('utf-8','replace');print('rc=%d'%p.returncode);print(text.strip());sys.exit(0 if p.returncode==1 and '--connect --no-gui' in text else 1)",

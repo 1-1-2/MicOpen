@@ -46,4 +46,33 @@ int  drvbridge_launch(DrvOp op, const wchar_t *pack);
 /* 上一句人话错误（用于 UI 日志 / 控制台输出） */
 const char *drvbridge_last_error(void);
 
+/* --------------------------------------------------------- 可观察的异步安装任务
+ *
+ * GUI 不再 fire-and-forget：安装器从启动、等待 Windows 权限提示、写文件到退出
+ * 的每一段都有真实状态，退出码也带回来。真实提权仍由安装器的 requireAdministrator
+ * manifest + ShellExecuteExW("runas") 完成，这里不模拟任何步骤。 */
+typedef enum {
+    DRVJOB_IDLE = 0,
+    DRVJOB_STARTING,     /* 正在定位安装器、尝试启动 */
+    DRVJOB_WAIT_UAC,     /* 已调用 runas，正在等 Windows 权限提示的结果 */
+    DRVJOB_RUNNING,      /* 安装器进程已创建，正在写驱动 */
+    DRVJOB_DONE,         /* 安装器已退出，exit_code 是真实退出码 */
+    DRVJOB_FAILED        /* 没启动成功 / 提权被取消，error 写明原因 */
+} DrvJobState;
+
+typedef struct {
+    DrvJobState state;
+    DrvOp op;
+    int exit_code;       /* DONE 时有效；其他状态为 -1 */
+    int via_uac;         /* 1 = 走了 ShellExecuteEx(runas) */
+    char error[256];     /* FAILED 时的 UTF-8 原因 */
+} DrvJobStatus;
+
+/* 启动一个安装/卸载任务；同一时间只允许一个。返回 0 时原因在 drvbridge_last_error()。 */
+int  drvbridge_job_start(DrvOp op, const wchar_t *pack);
+/* 1 = 有任务（包括已经结束但尚未 reset 的）；0 = 无任务。 */
+int  drvbridge_job_snapshot(DrvJobStatus *out);
+/* 消费完 DONE/FAILED 后把它清回 IDLE，下一次才能再启动。 */
+void drvbridge_job_reset(void);
+
 #endif /* MICLINK_DRVBRIDGE_H */

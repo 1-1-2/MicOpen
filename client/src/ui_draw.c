@@ -1206,12 +1206,14 @@ void ui_draw_output(HDC dc)
     ui_text(dc, (RECT){ in_l, dy, in_l + sd(120), dy + sd(24) }, L"虚拟麦克风", body, g_th.ink_2,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     {
-        COLORREF fg = d->state == DRV_READY ? g_th.moss
-                      : d->state == DRV_NEED_REBOOT ? g_th.amber
-                      : d->state == DRV_NOT_INSTALLED ? g_th.bad : g_th.ink_3;
-        COLORREF bg = d->state == DRV_READY ? g_th.moss_bg
-                      : d->state == DRV_NEED_REBOOT ? g_th.amber_bg
-                      : d->state == DRV_NOT_INSTALLED ? g_th.bad_bg : g_th.paper_low;
+        COLORREF fg = g_th.ink_3, bg = g_th.paper_low;
+        if (d->state == DRV_READY) { fg = g_th.moss; bg = g_th.moss_bg; }
+        else if (d->state == DRV_NEED_REBOOT || d->state == DRV_INSTALLING
+                 || d->state == DRV_WAIT_UAC || d->state == DRV_WRITING) {
+            fg = g_th.amber; bg = g_th.amber_bg;
+        } else if (d->state == DRV_NOT_INSTALLED || d->state == DRV_ERROR) {
+            fg = g_th.bad; bg = g_th.bad_bg;
+        }
         draw_badge(dc, in_r, dy + sd(1), ui_driver_badge(d->state), fg, bg, NULL);
     }
     dy += sd(24);
@@ -1222,15 +1224,26 @@ void ui_draw_output(HDC dc)
                 DT_LEFT | DT_TOP | DT_WORDBREAK);
         dy += h + sd(6);
     }
-    draw_button04(dc, g_lo.out_driver_act, ui_driver_action_label(d->state),
-                  d->state == DRV_READY ? BTN04_SECONDARY : BTN04_PRIMARY,
-                  1, g_ui.hover == ID_DRVACT, 14);
+    {
+        int den = ui_driver_action_enabled(d->state);
+        draw_button04(dc, g_lo.out_driver_act, ui_driver_action_label(d->state),
+                      d->state == DRV_READY ? BTN04_SECONDARY : BTN04_PRIMARY,
+                      den, den && g_ui.hover == ID_DRVACT, 14);
+    }
     dy += sd(36) + sd(6);
     {
-        int hov_h = g_ui.hover == ID_HELP;
-        ui_text(dc, g_lo.btn_help, L"命令行说明书", body, hov_h ? g_th.ink : g_th.ink_3,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        if (d->state != DRV_NOT_INSTALLED) {
+        const wchar_t *alt = ui_driver_alt_label(d->state);
+        if (alt[0]) {
+            int hov_a = g_ui.hover == ID_DRVRECHECK;
+            ui_text(dc, g_lo.out_driver_alt, alt, body, hov_a ? g_th.ink : g_th.ink_2,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
+        {
+            int hov_h = g_ui.hover == ID_HELP;
+            ui_text(dc, g_lo.btn_help, L"命令行说明书", body, hov_h ? g_th.ink : g_th.ink_3,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
+        if (ui_driver_can_uninstall(d->state)) {
             int hov_u = g_ui.hover == ID_UNINSTALL;
             ui_text(dc, g_lo.btn_uninstall, L"卸载驱动", body, hov_u ? g_th.ink : g_th.ink_3,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE);

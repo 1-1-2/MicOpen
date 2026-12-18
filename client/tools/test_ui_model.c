@@ -255,6 +255,117 @@ static void test_primary(void)
           "driver descriptions explain each basic driver state honestly");
 }
 
+/* ---------------------------------------------------------------- 驱动全状态 / 连接门控 */
+static void test_driver_states(void)
+{
+    UiStateInput in;
+    UiWifiForm f = valid_form();
+    UiWifiValidation v;
+    UiPrimaryView p;
+    UiRelayView r;
+    static const int not_ready[] = {
+        DRV_NOT_INSTALLED, DRV_INSTALLING, DRV_WAIT_UAC, DRV_WRITING,
+        DRV_NEED_REBOOT, DRV_ERROR, DRV_UNKNOWN
+    };
+    size_t i;
+
+    validate(f, &v);
+
+    check(wcscmp(ui_driver_badge(DRV_INSTALLING), L"安装中") == 0,
+          "driver installing: badge is 安装中");
+    check(wcscmp(ui_driver_badge(DRV_WAIT_UAC), L"等待 UAC") == 0,
+          "driver waiting UAC: badge is 等待 UAC");
+    check(wcscmp(ui_driver_badge(DRV_WRITING), L"正在写入") == 0,
+          "driver writing: badge is 正在写入");
+    check(wcscmp(ui_driver_badge(DRV_ERROR), L"驱动错误") == 0,
+          "driver error: badge is 驱动错误");
+
+    check(ui_driver_action_enabled(DRV_READY)
+          && ui_driver_action_enabled(DRV_NOT_INSTALLED)
+          && ui_driver_action_enabled(DRV_NEED_REBOOT)
+          && ui_driver_action_enabled(DRV_ERROR)
+          && ui_driver_action_enabled(DRV_UNKNOWN),
+          "driver: ready/install/recheck/reinstall actions are clickable");
+    check(!ui_driver_action_enabled(DRV_INSTALLING)
+          && !ui_driver_action_enabled(DRV_WAIT_UAC)
+          && !ui_driver_action_enabled(DRV_WRITING),
+          "driver: transient install states expose no fake advance button");
+
+    check(wcscmp(ui_driver_action_label(DRV_ERROR), L"重新安装驱动") == 0,
+          "driver error: primary repair action is 重新安装驱动");
+    check(has(ui_driver_action_label(DRV_INSTALLING), L"安装")
+          && has(ui_driver_action_label(DRV_WAIT_UAC), L"权限")
+          && has(ui_driver_action_label(DRV_WRITING), L"写入"),
+          "driver transient action labels describe the real stage");
+    check(has(ui_driver_description(DRV_INSTALLING), L"安装")
+          && has(ui_driver_description(DRV_WAIT_UAC), L"权限")
+          && has(ui_driver_description(DRV_WRITING), L"写入")
+          && has(ui_driver_description(DRV_ERROR), L"重新安装"),
+          "driver transient/error descriptions explain what is really happening");
+    check(has(ui_driver_description(DRV_NEED_REBOOT), L"不需要再安装")
+          && has(ui_driver_description(DRV_NEED_REBOOT), L"重新检查"),
+          "driver need-restart description does not ask to install again");
+
+    check(ui_driver_can_connect(DRV_READY) == 1, "driver ready: connection gate is open");
+    check(ui_driver_can_uninstall(DRV_READY) && ui_driver_can_uninstall(DRV_NEED_REBOOT)
+          && ui_driver_can_uninstall(DRV_ERROR)
+          && !ui_driver_can_uninstall(DRV_NOT_INSTALLED)
+          && !ui_driver_can_uninstall(DRV_INSTALLING)
+          && !ui_driver_can_uninstall(DRV_WAIT_UAC)
+          && !ui_driver_can_uninstall(DRV_WRITING),
+          "driver uninstall is offered only for installed/failed states, never mid-install");
+    for (i = 0; i < sizeof(not_ready) / sizeof(not_ready[0]); i++) {
+        in = base_input();
+        in.driver_state = not_ready[i];
+        ui_primary_view(&in, &v, &p);
+        check(!p.enabled && p.blocked && p.guard[0] != 0 && p.action == UI_ACT_CONNECT
+              && wcscmp(p.label, L"连接手机") == 0,
+              "driver not ready: connect button stays disabled with a written reason");
+        check(ui_driver_can_connect(not_ready[i]) == 0,
+              "driver not ready: can_connect is false");
+        check(wcscmp(p.guard, ui_driver_guard(not_ready[i])) == 0,
+              "driver not ready: connect guard is the driver guard");
+        ui_relay_view(&in, &r);
+        check(ui_main_state(&in) == UI_MAIN_DRIVER_NOT_READY,
+              "driver not ready: main state is DRIVER_NOT_READY");
+        check(!has(r.title, L"已连接") && !has(r.tag, L"已连接"),
+              "driver not ready: relay never claims connected");
+    }
+
+    in = base_input();
+    in.driver_state = DRV_INSTALLING;
+    ui_relay_view(&in, &r);
+    check(has(r.tag, L"安装") && has(r.next, L"权限"),
+          "driver installing: relay says installer is starting and UAC will follow");
+    in.driver_state = DRV_WAIT_UAC;
+    ui_relay_view(&in, &r);
+    check(has(r.tag, L"UAC") && has(r.title, L"允许") && has(r.next, L"权限提示"),
+          "driver waiting UAC: relay asks the user to allow the Windows prompt");
+    in.driver_state = DRV_WRITING;
+    ui_relay_view(&in, &r);
+    check(has(r.tag, L"写入") && has(r.title, L"写入")
+          && has(r.next, L"不用操作"),
+          "driver writing: relay says files are being written and no action is needed");
+    in.driver_state = DRV_ERROR;
+    ui_relay_view(&in, &r);
+    check(has(r.tag, L"错误") && has(r.next, L"重新安装") && has(r.next, L"排查"),
+          "driver error: relay offers reinstall or troubleshooting");
+
+    check(wcscmp(ui_driver_guard(DRV_INSTALLING), L"驱动正在安装，装好后才能连接。") == 0
+          && has(ui_driver_guard(DRV_WAIT_UAC), L"UAC")
+          && has(ui_driver_guard(DRV_WRITING), L"写入")
+          && has(ui_driver_guard(DRV_ERROR), L"驱动")
+          && !has(ui_driver_guard(DRV_NEED_REBOOT), L"安装"),
+          "driver guards are specific and reboot guard never says install");
+
+    check(wcscmp(ui_driver_alt_label(DRV_ERROR), L"查看排查") == 0
+          && wcscmp(ui_driver_alt_label(DRV_READY), L"重新检查") == 0
+          && ui_driver_alt_label(DRV_INSTALLING)[0] == 0
+          && ui_driver_alt_label(DRV_WAIT_UAC)[0] == 0
+          && ui_driver_alt_label(DRV_WRITING)[0] == 0,
+          "driver secondary actions: error can open troubleshooting, ready can re-check, transient stages have none");
+}
+
 /* ---------------------------------------------------------------- Wi-Fi 校验 */
 static void test_wifi_validation(void)
 {
@@ -513,7 +624,48 @@ static void test_output(void)
           && has(o.note, L"本地静音") && has(o.note, L"手机仍在发送"),
           "output muted: 输出已静音 and phone still sending");
 
-    in.mute = 0;
+    in.injected = 0;
+    in.device_ready = 0;
+    ui_output_view(&in, &o);
+    check(o.state == UI_OUT_MUTED && wcscmp(o.label, L"输出已静音") == 0,
+          "output muted with nothing written yet still shows 输出已静音");
+
+    /* 本地静音在「已连上但还没声音」时也必须出现，且不能谎称手机正在发送。 */
+    in = base_input();
+    in.running = 1;
+    in.engine_state = ST_STREAMING;
+    in.frames = 0;
+    in.mute = 1;
+    ui_output_view(&in, &o);
+    check(o.state == UI_OUT_MUTED && wcscmp(o.label, L"输出已静音") == 0,
+          "output muted before first media frame: 输出已静音");
+    check(has(o.note, L"本地静音") && !has(o.note, L"手机仍在发送")
+          && !has(o.note, L"手机还在发送"),
+          "output muted before media: note does not claim the phone is already sending");
+    {
+        UiRelayView r;
+        UiChannelView c;
+        ui_relay_view(&in, &r);
+        check(ui_main_state(&in) == UI_MAIN_LOCAL_MUTED,
+              "muted before media: main state is LOCAL_MUTED");
+        check(wcscmp(r.tag, L"已连接 · 输出已静音") == 0,
+              "muted before media: relay tag shows connected + output muted");
+        check(has(r.title, L"输出已静音") || has(r.title, L"输出被静音")
+              || has(r.title, L"静音"),
+              "muted before media: relay title names output muted");
+        check(!has(r.title, L"手机还在发送") && !has(r.next, L"手机那边不用动"),
+              "muted before media: relay does not claim the phone is already sending");
+        ui_channel_view(&in, -96.0f, -96.0f, -96.0f, &c);
+        check(!c.signal_known && !c.from_known && has(c.signal_flag, L"无信号")
+              && has(c.note, L"输出已静音") && has(c.note, L"还没送来声音"),
+              "muted before media: channel stays at no signal and explains output muted");
+        check(c.can_mute, "muted before media: mute control stays available");
+    }
+
+    in = base_input();
+    in.running = 1;
+    in.engine_state = ST_STREAMING;
+    in.frames = 10;
     in.injected = 0;
     in.device_ready = 0;
     ui_output_view(&in, &o);
@@ -526,6 +678,21 @@ static void test_output(void)
     ui_output_view(&in, &o);
     check(o.state == UI_OUT_NONE && wcscmp(o.label, L"没有输出") == 0,
           "output error: 没有输出");
+
+    /* 连接中但还没有输出：是等待连接，不是正在写入。 */
+    in = base_input();
+    in.running = 1;
+    in.engine_state = ST_CONNECTING;
+    ui_output_view(&in, &o);
+    check(o.state == UI_OUT_WAITING_CONNECT && wcscmp(o.label, L"等待连接") == 0,
+          "connecting: output still 等待连接");
+
+    /* 驱动处于安装瞬时态：没有输出，状态来自驱动而不是连接。 */
+    in = base_input();
+    in.driver_state = DRV_WRITING;
+    ui_output_view(&in, &o);
+    check(o.state == UI_OUT_NONE && wcscmp(o.label, L"没有输出") == 0,
+          "driver writing: output is 没有输出 until the driver is ready");
 }
 
 int main(void)
@@ -534,6 +701,8 @@ int main(void)
     test_main_states();
     printf("\n== ui_model: primary action / guards ==\n");
     test_primary();
+    printf("\n== ui_model: driver states / connection gate ==\n");
+    test_driver_states();
     printf("\n== ui_model: Wi-Fi validation ==\n");
     test_wifi_validation();
     printf("\n== ui_model: channel / meters ==\n");

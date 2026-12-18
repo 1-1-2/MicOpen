@@ -112,7 +112,13 @@ typedef enum {
     DRV_UNKNOWN = 0,
     DRV_NOT_INSTALLED,
     DRV_READY,          /* L1+L2 通过 */
-    DRV_NEED_REBOOT     /* INF 已装但设备起不来 */
+    DRV_NEED_REBOOT,    /* INF 已装但设备起不来 */
+    /* 以下是安装流程的瞬时/失败状态：由窗口对安装器进程的真实推进设置，
+     * drv_detect 只产出上面的检测结论（UNKNOWN/NOT_INSTALLED/READY/NEED_REBOOT）。 */
+    DRV_INSTALLING,     /* 正在启动驱动安装器 */
+    DRV_WAIT_UAC,       /* 已请求提权，等待 Windows 权限提示 */
+    DRV_WRITING,        /* 安装器进程正在写入驱动 */
+    DRV_ERROR           /* 最近一次安装/提权失败，尚未解决 */
 } DrvState;
 
 typedef struct {
@@ -413,7 +419,7 @@ enum {
     ID_ADV,
     ID_MUTE, ID_MONITOR, ID_GAINEXT,
     ID_SLIDER,
-    ID_DRVACT, ID_UNINSTALL, ID_HELP,
+    ID_DRVACT, ID_DRVRECHECK, ID_UNINSTALL, ID_HELP,
     ID_RATE0, ID_RATE1, ID_RATE2,
     ID_BUF0, ID_BUF1, ID_BUF2,
     ID_DIAG, ID_DIAG_CLOSE, ID_COPYLOG, ID_CLEARLOG, ID_PAUSELOG, ID_LOG_SCROLL,

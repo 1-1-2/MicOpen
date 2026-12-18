@@ -415,7 +415,7 @@ static int do_status(const CliArgs *a)
 
 /* ---------------------------------------------------- 驱动操作：转发给安装器 */
 /* 安装逻辑有且只有一份：在 womic-drvinst.exe 里（UI 的「安装/卸载驱动」按钮
- * 走的也是同一条路，见 main.c 的 request_driver_op）。这里只负责找到它、
+ * 走的也是同一条路，见 main.c 的 start_driver_install）。这里只负责找到它、
  * 带上同样的参数拉起、把退出码翻译成帮助里那张退出码表的语义（0 成功 / 4 失败）。
  * 找不到就明确提示，绝不假装成功。 */
 static int do_driver_op(const CliArgs *a)

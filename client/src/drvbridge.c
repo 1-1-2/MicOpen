@@ -8,6 +8,7 @@
  */
 #include "drvbridge.h"
 #include "drvinst.h"
+#include <objbase.h>
 #include <shellapi.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -207,4 +208,186 @@ int drvbridge_launch(DrvOp op, const wchar_t *pack)
     if (!start_child(exe, params, &h)) return 0;
     CloseHandle(h);            /* 不等：GUI 靠定时器复检驱动状态 */
     return 1;
+}
+
+/* --------------------------------------------------------- 可观察的异步任务 */
+typedef struct {
+    SRWLOCK    lock;
+    DrvJobState state;
+    DrvOp      op;
+    int        exit_code;
+    int        via_uac;
+    char       error[256];
+    wchar_t    pack[512];
+    HANDLE     thread;
+} DrvJobSlot;
+
+static DrvJobSlot g_job = { SRWLOCK_INIT };
+
+static void job_copy_error(char *dst, size_t cap, const char *src)
+{
+    if (!cap) return;
+    if (!src) src = "";
+    strncpy(dst, src, cap - 1);
+    dst[cap - 1] = 0;
+}
+
+static void job_set(DrvJobState state, int exit_code, int via_uac, const char *error)
+{
+    AcquireSRWLockExclusive(&g_job.lock);
+    g_job.state = state;
+    g_job.exit_code = exit_code;
+    g_job.via_uac = via_uac;
+    if (error) job_copy_error(g_job.error, sizeof(g_job.error), error);
+    ReleaseSRWLockExclusive(&g_job.lock);
+}
+
+static DWORD WINAPI job_thread(LPVOID unused)
+{
+    wchar_t exe[MAX_PATH], params[512], pack[512];
+    DrvOp op;
+    HANDLE h = NULL;
+    DWORD code = 0, err;
+    int via_uac = 0;
+    HRESULT com;
+    (void)unused;
+
+    AcquireSRWLockExclusive(&g_job.lock);
+    op = g_job.op;
+    wcsncpy(pack, g_job.pack, 511);
+    pack[511] = 0;
+    ReleaseSRWLockExclusive(&g_job.lock);
+
+    com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+
+    if (!drvbridge_find(exe, MAX_PATH)) {
+        job_set(DRVJOB_FAILED, -1, 0, g_err);
+        if (SUCCEEDED(com)) CoUninitialize();
+        return 0;
+    }
+    if (!build_params(op, pack[0] ? pack : NULL, params, 512)) {
+        job_set(DRVJOB_FAILED, -1, 0, "未知的驱动操作");
+        if (SUCCEEDED(com)) CoUninitialize();
+        return 0;
+    }
+
+    /* 优先直接 CreateProcess：父进程已提权时不会弹 UAC，且保留真实退出码。
+     * 未提权时 requireAdministrator 的安装器会返回 ERROR_ELEVATION_REQUIRED，
+     * 这时才走 ShellExecuteExW("runas") —— 在用户回应 Windows 权限提示前
+     * 这个调用不会返回，界面据此显示「等待 UAC」。 */
+    if (!start_direct(exe, params, &h)) {
+        char msg[256];
+        err = GetLastError();
+        if (err != ERROR_ELEVATION_REQUIRED) {
+            _snprintf(msg, sizeof(msg) - 1, "无法启动 %s（0x%08lX）",
+                      DRVINST_EXE_A, (unsigned long)err);
+            msg[sizeof(msg) - 1] = 0;
+            job_set(DRVJOB_FAILED, -1, 0, msg);
+            if (SUCCEEDED(com)) CoUninitialize();
+            return 0;
+        }
+        job_set(DRVJOB_WAIT_UAC, -1, 1, NULL);
+        if (!start_elevated(exe, params, &h)) {
+            err = GetLastError();
+            if (err == ERROR_CANCELLED)
+                _snprintf(msg, sizeof(msg) - 1,
+                          "提权被取消：安装/卸载驱动需要管理员权限");
+            else if (err == 0)
+                _snprintf(msg, sizeof(msg) - 1,
+                          "未能取得驱动安装器进程句柄（提权可能未完成）");
+            else
+                _snprintf(msg, sizeof(msg) - 1, "启动 %s 失败（0x%08lX）",
+                          DRVINST_EXE_A, (unsigned long)err);
+            msg[sizeof(msg) - 1] = 0;
+            job_set(DRVJOB_FAILED, -1, 1, msg);
+            if (SUCCEEDED(com)) CoUninitialize();
+            return 0;
+        }
+        via_uac = 1;
+    }
+
+    job_set(DRVJOB_RUNNING, -1, via_uac, NULL);
+    WaitForSingleObject(h, INFINITE);
+    if (!GetExitCodeProcess(h, &code)) code = 0;
+    CloseHandle(h);
+    job_set(DRVJOB_DONE, (int)code, via_uac, NULL);
+    if (SUCCEEDED(com)) CoUninitialize();
+    return 0;
+}
+
+int drvbridge_job_start(DrvOp op, const wchar_t *pack)
+{
+    HANDLE t = NULL;
+    int ok = 0;
+
+    AcquireSRWLockExclusive(&g_job.lock);
+    if (g_job.state == DRVJOB_IDLE) {
+        g_job.op = op;
+        g_job.state = DRVJOB_STARTING;
+        g_job.exit_code = -1;
+        g_job.via_uac = 0;
+        g_job.error[0] = 0;
+        if (pack && pack[0]) {
+            wcsncpy(g_job.pack, pack, 511);
+            g_job.pack[511] = 0;
+        } else {
+            g_job.pack[0] = 0;
+        }
+        t = CreateThread(NULL, 0, job_thread, NULL, 0, NULL);
+        if (t) {
+            g_job.thread = t;
+            ok = 1;
+        } else {
+            DWORD err = GetLastError();
+            char msg[128];
+            _snprintf(msg, sizeof(msg) - 1, "无法启动驱动安装线程（0x%08lX）",
+                      (unsigned long)err);
+            msg[sizeof(msg) - 1] = 0;
+            g_job.state = DRVJOB_IDLE;
+            g_job.thread = NULL;
+            g_job.error[0] = 0;
+            set_err("%s", msg);
+        }
+    } else {
+        set_err("驱动安装器已经在运行");
+    }
+    ReleaseSRWLockExclusive(&g_job.lock);
+    return ok;
+}
+
+int drvbridge_job_snapshot(DrvJobStatus *out)
+{
+    int any;
+    AcquireSRWLockExclusive(&g_job.lock);
+    any = g_job.state != DRVJOB_IDLE;
+    if (out) {
+        if (any) {
+            out->state = g_job.state;
+            out->op = g_job.op;
+            out->exit_code = g_job.exit_code;
+            out->via_uac = g_job.via_uac;
+            job_copy_error(out->error, sizeof(out->error), g_job.error);
+        } else {
+            memset(out, 0, sizeof(*out));
+        }
+    }
+    ReleaseSRWLockExclusive(&g_job.lock);
+    return any;
+}
+
+void drvbridge_job_reset(void)
+{
+    HANDLE t = NULL;
+    AcquireSRWLockExclusive(&g_job.lock);
+    if (g_job.state == DRVJOB_DONE || g_job.state == DRVJOB_FAILED) {
+        t = g_job.thread;
+        g_job.thread = NULL;
+        g_job.state = DRVJOB_IDLE;
+        g_job.exit_code = -1;
+        g_job.via_uac = 0;
+        g_job.error[0] = 0;
+        g_job.pack[0] = 0;
+    }
+    ReleaseSRWLockExclusive(&g_job.lock);
+    if (t) CloseHandle(t);
 }
