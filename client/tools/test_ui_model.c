@@ -4,6 +4,7 @@
  * 期望文案来自 04 规格、交互基线与 windows 原型，而不是从实现反推。
  */
 #include "../src/ui_model.h"
+#include "../src/ui_diag.h"
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
@@ -757,6 +758,10 @@ static void test_driver_states(void)
     ui_relay_view(&in, &r);
     check(has(r.tag, L"错误") && has(r.next, L"重新安装") && has(r.next, L"排查"),
           "driver error: relay offers reinstall or troubleshooting");
+    check(has(r.next, L"无法确定") && has(ui_driver_description(DRV_ERROR), L"无法确定")
+          && has(ui_driver_description(DRV_ERROR), L"重新安装")
+          && has(ui_driver_description(DRV_ERROR), L"排查"),
+          "driver error: in-place copy states the cause cannot be determined and gives one next step");
 
     check(wcscmp(ui_driver_guard(DRV_INSTALLING), L"驱动正在安装，装好后才能连接。") == 0
           && has(ui_driver_guard(DRV_WAIT_UAC), L"UAC")
@@ -1701,6 +1706,8 @@ static void test_usb_view(void)
           && has(v.title, L"还没有 ADB") && has(v.detail, L"Platform-Tools")
           && has(v.detail, L"adb.exe") && v.detail[0] != 0,
           "usb: missing ADB has its own explanation and next step");
+    check(has(v.detail, L"可能") && has(v.detail, L"先") && has(v.detail, L"重新检查"),
+          "usb missing ADB: detail names a likely cause and the next concrete action");
 
     memset(&p, 0, sizeof(p));
     p.adb_available = 1;
@@ -1709,12 +1716,16 @@ static void test_usb_view(void)
     check(!v.ready && v.state == UI_USB_UNAUTHORIZED && has(v.title, L"还没有允许")
           && has(v.detail, L"允许 USB 调试") && has(v.detail, L"解锁"),
           "usb: unauthorized device has its own explanation and next step");
+    check(has(v.detail, L"可能") && has(v.detail, L"再点") && has(v.detail, L"重新检查"),
+          "usb unauthorized: detail names a likely cause and the next concrete action");
 
     p.saw_unauthorized = 0;
     ui_usb_view(&f, &v);
     check(!v.ready && v.state == UI_USB_NO_DEVICE && has(v.title, L"没有发现")
           && has(v.detail, L"USB 调试") && has(v.detail, L"数据线"),
           "usb: no device has its own explanation and next step");
+    check(has(v.detail, L"可能") && has(v.detail, L"先") && has(v.detail, L"开发者选项"),
+          "usb no device: detail names a likely cause and the next concrete action");
 
     /* 单台：自动选中，不需要用户再选。 */
     memset(&p, 0, sizeof(p));
@@ -1751,6 +1762,250 @@ static void test_usb_view(void)
     ui_usb_view(&f, &v);
     check(!v.ready && v.state == UI_USB_MULTI && v.guard[0] != 0,
           "usb: oversized probe result is clamped and cannot fake readiness");
+}
+
+/* ---------------------------------------------------------------- 排查：事件 / 快照 / 复制诊断 */
+static int ts_looks_valid(const wchar_t *ts)
+{
+    return ts && wcslen(ts) == 12 && ts[2] == L':' && ts[5] == L':' && ts[8] == L'.';
+}
+
+static void test_diag_log_append(void)
+{
+    const LogLine *l0, *l1, *l2;
+    int i;
+
+    ui_log_clear();
+    check(ui_log_count() == 0 && !ui_log_paused() && ui_log_offset() == 0,
+          "log: starts empty, unpaused, at the top");
+    ui_log_add("first event", 0);
+    ui_log_add("second warning", 3);
+    ui_log_add("third error", 1);
+    l0 = ui_log_get(0);
+    l1 = ui_log_get(1);
+    l2 = ui_log_get(2);
+    check(ui_log_count() == 3 && l0 && l1 && l2
+          && strcmp(l0->text, "third error") == 0 && l0->kind == 1
+          && strcmp(l1->text, "second warning") == 0 && l1->kind == 3
+          && strcmp(l2->text, "first event") == 0 && l2->kind == 0,
+          "log: newest event is first and keeps its own level and text");
+    check(ts_looks_valid(l0->ts) && ts_looks_valid(l1->ts) && ts_looks_valid(l2->ts),
+          "log: every event carries an HH:MM:SS.mmm timestamp");
+    check(ui_log_get(3) == NULL && ui_log_get(-1) == NULL,
+          "log: out-of-range lookups return NULL");
+    check(wcscmp(ui_log_level_label(0), L"INFO") == 0
+          && wcscmp(ui_log_level_label(1), L"ERROR") == 0
+          && wcscmp(ui_log_level_label(2), L"OK") == 0
+          && wcscmp(ui_log_level_label(3), L"WARN") == 0,
+          "log: four levels have distinct readable labels");
+
+    ui_log_clear();
+    for (i = 0; i < LOG_LINES + 25; i++) {
+        char line[48];
+        snprintf(line, sizeof(line), "event-%d", i);
+        ui_log_add(line, (i % 2) ? 1 : 0);
+    }
+    check(ui_log_count() == LOG_LINES
+          && strcmp(ui_log_get(0)->text, "event-224") == 0
+          && strcmp(ui_log_get(LOG_LINES - 1)->text, "event-25") == 0,
+          "log: ring keeps the latest LOG_LINES events and drops the oldest");
+    ui_log_clear();
+}
+
+static void test_diag_log_pause_clear_copy(void)
+{
+    static wchar_t buf[8192];
+    int n;
+
+    ui_log_clear();
+    ui_log_add("before pause", 0);
+    ui_log_add("still before", 2);
+    ui_log_toggle_pause();
+    check(ui_log_paused() && ui_log_count() == 2,
+          "log pause: freezes the displayed count");
+    ui_log_add("recorded while paused", 3);
+    ui_log_add("also recorded while paused", 1);
+    check(ui_log_count() == 2
+          && strcmp(ui_log_get(0)->text, "still before") == 0
+          && strcmp(ui_log_get(1)->text, "before pause") == 0,
+          "log pause: displayed events do not change while background keeps recording");
+    n = ui_log_format_snapshot(buf, sizeof(buf) / sizeof(buf[0]));
+    check(n == 2 && has(buf, L"before pause") && has(buf, L"still before")
+          && !has(buf, L"recorded while paused") && !has(buf, L"also recorded while paused"),
+          "log pause: copying the current snapshot uses the frozen display, not live events");
+    check(ts_looks_valid(ui_log_get(0)->ts)
+          && (has(buf, L"OK") || has(buf, L"INFO") || has(buf, L"WARN") || has(buf, L"ERROR")),
+          "log copy: each line keeps time and a readable level label");
+    ui_log_toggle_pause();
+    check(!ui_log_paused() && ui_log_count() == 4
+          && strcmp(ui_log_get(0)->text, "also recorded while paused") == 0
+          && strcmp(ui_log_get(1)->text, "recorded while paused") == 0,
+          "log resume: events recorded during pause are shown newest first");
+
+    ui_log_toggle_pause();
+    ui_log_clear();
+    check(ui_log_count() == 0 && ui_log_paused() && ui_log_offset() == 0,
+          "log clear: while paused empties both display and record, pause stays on");
+    ui_log_add("after clear while paused", 0);
+    check(ui_log_count() == 0,
+          "log clear: new events keep recording in the background without reviving the cleared display");
+    ui_log_toggle_pause();
+    check(ui_log_count() == 1 && strcmp(ui_log_get(0)->text, "after clear while paused") == 0,
+          "log clear: cleared history stays gone after resuming");
+    ui_log_clear();
+    check(ui_log_count() == 0 && !ui_log_paused() && ui_log_get(0) == NULL,
+          "log clear: empty log has no entries and does not leave pause behind");
+
+    ui_log_add("alpha", 0);
+    ui_log_add("beta", 1);
+    n = ui_log_format_snapshot(buf, sizeof(buf) / sizeof(buf[0]));
+    check(n == 2 && has(buf, L"alpha") && has(buf, L"beta")
+          && wcsstr(buf, L"alpha") < wcsstr(buf, L"beta")
+          && has(buf, L"[") == 0,
+          "log copy: snapshot lists events oldest first with their text");
+    check(has(buf, L"ERROR") && has(buf, L"INFO"),
+          "log copy: snapshot distinguishes INFO and ERROR levels");
+    ui_log_clear();
+}
+
+static void test_diag_log_secrets(void)
+{
+    static wchar_t buf[8192];
+    const char *stored;
+
+    ui_log_clear();
+    ui_log_add_secret_w(L"TESTPASS123");
+    ui_log_add("direct join with TESTPASS123 failed: password=TESTPASS123", 1);
+    stored = ui_log_get(0)->text;
+    check(strstr(stored, "TESTPASS123") == NULL && strstr(stored, "***") != NULL,
+          "log secret: a registered passphrase and password= value never reach the stored event");
+    ui_log_add("normal message about 口令 and WLAN", 0);
+    stored = ui_log_get(0)->text;
+    check(strstr(stored, "normal message about") != NULL && strstr(stored, "***") == NULL,
+          "log secret: ordinary messages that merely mention 口令 are not damaged");
+
+    ui_log_clear();
+    ui_log_add("late SECRET-LATE-888 logged", 0);
+    ui_log_add_secret_w(L"SECRET-LATE-888");
+    stored = ui_log_get(0)->text;
+    check(strstr(stored, "SECRET-LATE-888") == NULL && strstr(stored, "***") != NULL,
+          "log secret: registering a passphrase later also scrubs already recorded events");
+    ui_log_add("use SECRET-LATE-888 again", 1);
+    stored = ui_log_get(0)->text;
+    check(strstr(stored, "SECRET-LATE-888") == NULL,
+          "log secret: subsequent events are scrubbed with the same registered value");
+    ui_log_add_secret_utf8("utf8-secret-999");
+    ui_log_add("value utf8-secret-999 ends here", 0);
+    check(strstr(ui_log_get(0)->text, "utf8-secret-999") == NULL,
+          "log secret: UTF-8 registration covers parser/engine style messages too");
+    ui_log_add("<keyMaterial>RAW-XML-KEY</keyMaterial>", 0);
+    stored = ui_log_get(0)->text;
+    check(strstr(stored, "RAW-XML-KEY") == NULL && strstr(stored, "keyMaterial") != NULL,
+          "log secret: keyMaterial XML values are redacted even without registration");
+    ui_log_add("passphrase: ANOTHER-RIGHT-SIDE-SECRET", 0);
+    check(strstr(ui_log_get(0)->text, "ANOTHER-RIGHT-SIDE-SECRET") == NULL,
+          "log secret: passphrase: key-value forms are redacted");
+    ui_log_clear();
+    ui_log_add_secret_w(L"PassWord");
+    ui_log_add_secret_w(L"PassWord1");
+    ui_log_add_secret_w(L"PassWord12");
+    ui_log_add_secret_w(L"PassWord123");
+    ui_log_add("typed PassWord then PassWord1 then PassWord12 then PassWord123", 0);
+    stored = ui_log_get(0)->text;
+    check(strstr(stored, "PassWord") == NULL && strstr(stored, "123") == NULL
+          && strstr(stored, "***") != NULL,
+          "log secret: incremental typing keeps every prefix masked without exhausting slots");
+
+    ui_log_clear();
+    ui_log_add_secret_w(L"TESTPASS123");
+    ui_log_add("one TESTPASS123 two", 0);
+    ui_log_add("three TESTPASS123 four", 0);
+    ui_log_format_snapshot(buf, sizeof(buf) / sizeof(buf[0]));
+    check(!has(buf, L"TESTPASS123") && has(buf, L"***"),
+          "log secret: copied snapshot never contains the registered passphrase");
+    ui_log_clear();
+}
+
+static void test_diag_format_feedback(void)
+{
+    static wchar_t buf[24576];
+    wchar_t msg[256];
+    UiDiagScene sc;
+    int i, n;
+    char line[64];
+
+    memset(&sc, 0, sizeof(sc));
+    wcscpy(sc.now, L"2026-12-18 19:30:00");
+    wcscpy(sc.version, L"MicLink 1.0.0");
+    wcscpy(sc.method, L"无线直连");
+    wcscpy(sc.state_tag, L"需要处理");
+    wcscpy(sc.title, L"没有加入手机组。");
+    wcscpy(sc.next, L"核对手机上显示的组名、口令和网卡，再点「重新加入」。");
+    wcscpy(sc.driver, L"驱动已就绪");
+    wcscpy(sc.gain, L"100% · 0.0 dB · 扩展增益：关");
+    wcscpy(sc.mute, L"关");
+    wcscpy(sc.monitor, L"关 · 默认输出设备");
+    wcscpy(sc.error, L"口令和手机组对不上。");
+    wcscpy(sc.error_raw, L"join TESTPASS123 rejected: WLAN 802.1X=0x80070005");
+
+    ui_log_clear();
+    ui_log_add_secret_w(L"TESTPASS123");
+    for (i = 0; i < UI_DIAG_RECENT_MAX + 5; i++) {
+        snprintf(line, sizeof(line), "event-%d", i);
+        ui_log_add(line, (i % 2) ? 1 : 0);
+    }
+    n = ui_diag_format(&sc, buf, sizeof(buf) / sizeof(buf[0]));
+    check(n == UI_DIAG_RECENT_MAX,
+          "diag: attaches exactly the configured number of recent events");
+    check(has(buf, L"MicLink Open · 诊断摘要")
+          && has(buf, L"生成时间：2026-12-18 19:30:00")
+          && has(buf, L"版本：MicLink 1.0.0")
+          && has(buf, L"连接方式：无线直连")
+          && has(buf, L"当前状态：需要处理 · 没有加入手机组。")
+          && has(buf, L"下一步：核对手机上显示的组名、口令和网卡"),
+          "diag: includes the current connection scene and relay sentence");
+    check(has(buf, L"驱动：驱动已就绪")
+          && has(buf, L"本地增益：100% · 0.0 dB · 扩展增益：关")
+          && has(buf, L"本地静音：关")
+          && has(buf, L"本机监听：关 · 默认输出设备")
+          && has(buf, L"当前错误：口令和手机组对不上。"),
+          "diag: includes driver, gain, mute, monitor and current error");
+    check(has(buf, L"event-24") && has(buf, L"event-5")
+          && !has(buf, L"event-4") && wcsstr(buf, L"event-24") < wcsstr(buf, L"event-23"),
+          "diag: recent events are newest first and older events are omitted");
+    check(has(buf, L"[ERROR]") && has(buf, L"[INFO]"),
+          "diag: event lines carry their level labels");
+    check(!has(buf, L"TESTPASS123") && has(buf, L"***"),
+          "diag: passphrase never leaks into diagnostics");
+    check(has(buf, L"0x80070005"),
+          "diag: raw technical detail from the current scene is preserved for troubleshooting");
+
+    ui_log_toggle_pause();
+    ui_log_add("live event while reading is paused", 3);
+    n = ui_diag_format(&sc, buf, sizeof(buf) / sizeof(buf[0]));
+    check(n == UI_DIAG_RECENT_MAX && has(buf, L"live event while reading is paused"),
+          "diag: current scene uses live events even while the reading view is paused");
+    ui_log_toggle_pause();
+    check(ui_log_count() == UI_DIAG_RECENT_MAX + 6,
+          "diag: building diagnostics does not change the recorded event list");
+
+    ui_log_clear();
+    n = ui_diag_format(&sc, buf, sizeof(buf) / sizeof(buf[0]));
+    check(n == 0 && has(buf, L"还没有事件") && !has(buf, L"最近事件（最新在前，共 0 条）"),
+          "diag: an empty event list still produces a readable scene summary");
+
+    /* 复制反馈：成功与失败都有明确、不同的文字。 */
+    ui_diag_copy_log_feedback(1, 3, msg, 256);
+    check(has(msg, L"已复制") && has(msg, L"3"), "copy feedback: log success names the copied count");
+    ui_diag_copy_log_feedback(0, 3, msg, 256);
+    check(has(msg, L"失败") && has(msg, L"剪贴板"), "copy feedback: log failure explains why");
+    ui_diag_copy_diag_feedback(1, 7, msg, 256);
+    check(has(msg, L"已复制") && has(msg, L"诊断摘要") && has(msg, L"7"),
+          "copy feedback: diagnostics success says scene and recent event count were copied");
+    ui_diag_copy_diag_feedback(0, 7, msg, 256);
+    check(has(msg, L"失败") && has(msg, L"剪贴板"),
+          "copy feedback: diagnostics failure explains why");
+    ui_log_clear();
 }
 
 /* ---------------------------------------------------------------- 通道 / 主表 */
@@ -1790,6 +2045,11 @@ int main(void)
     test_output();
     printf("\n== ui_model: local monitor / monitor lab ==\n");
     test_monitor();
+    printf("\n== ui_diag: event log / snapshot / diagnostics ==\n");
+    test_diag_log_append();
+    test_diag_log_pause_clear_copy();
+    test_diag_log_secrets();
+    test_diag_format_feedback();
     printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

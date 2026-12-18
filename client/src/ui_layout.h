@@ -67,7 +67,7 @@ typedef struct {
     RECT sw_monitor, slider_mon, cb_mon_device;
 
     /* 底部与滚动 */
-    RECT footer, btn_diag;
+    RECT footer, btn_diag, btn_copy_diag;
     RECT scroll_h_track, scroll_v_track;
     int  max_scroll_x, max_scroll_y;
     int  content_h;

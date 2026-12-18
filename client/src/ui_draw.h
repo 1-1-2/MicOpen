@@ -76,6 +76,11 @@ void  ui_draw_output(HDC dc);
 void  ui_draw_footer(HDC dc);
 void  ui_draw_scrollbars(HDC dc);
 void  ui_draw_diag(HDC dc);
+void  ui_draw_toast(HDC dc);
+
+/* 操作反馈（复制成功/失败、清空等）：短暂显示在底部会话条上方。 */
+void  ui_toast(const wchar_t *msg);
+int   ui_clipboard_put_text(const wchar_t *text);
 
 /* 日志环形缓冲（引擎线程 → UI 线程的字符串都先进这里） */
 void  ui_log_add(const char *s, int kind);

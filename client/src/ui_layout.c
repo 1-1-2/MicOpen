@@ -46,6 +46,7 @@ static void empty_rects(void)
     SetRectEmpty(&g_lo.diag_panel); SetRectEmpty(&g_lo.diag_close);
     SetRectEmpty(&g_lo.diag_pause); SetRectEmpty(&g_lo.diag_copy); SetRectEmpty(&g_lo.diag_clear);
     SetRectEmpty(&g_lo.log_body); SetRectEmpty(&g_lo.log_track);
+    SetRectEmpty(&g_lo.btn_copy_diag);
 }
 
 static void layout_once(void)
@@ -104,7 +105,14 @@ static void layout_once(void)
     g_lo.relay = (RECT){ 0, title_h, g_ui.w, title_h + relay_h };
     g_lo.console_clip = (RECT){ 0, console_top, g_ui.w, console_bottom };
     g_lo.footer = (RECT){ 0, g_ui.h - footer_h, g_ui.w, g_ui.h };
-    g_lo.btn_diag = (RECT){ g_ui.w - pad_x - sd(56), g_ui.h - footer_h, g_ui.w - pad_x, g_ui.h };
+    {
+        /* 底部右侧：排查 + 复制诊断（始终可用，即使事件为空也能带走当前现场） */
+        int right = g_ui.w - pad_x;
+        int cdw = sd(92), dw = sd(56), gap = sd(14);
+        g_lo.btn_copy_diag = (RECT){ right - cdw, g_ui.h - footer_h, right, g_ui.h };
+        g_lo.btn_diag = (RECT){ right - cdw - gap - dw, g_ui.h - footer_h,
+                                right - cdw - gap, g_ui.h };
+    }
 
     ui_state_input(&st);
     ui_current_wifi_validation(&wifi);
@@ -239,7 +247,7 @@ static void layout_once(void)
         } else if (g_ui.transport == TRANSPORT_MODE_BLUETOOTH) {
             if (g_ui.bt_count <= 0) {
                 const wchar_t *body =
-                    L"先到 Windows 设置 › 蓝牙和其他设备里把手机配对，再回来连接。MicLink 不会替你配对。";
+                    L"可能原因：手机还没在这台电脑的 Windows 蓝牙设置里配对。先到 设置 › 蓝牙和其他设备 配对手机，再回来点「重新检查」。MicLink 不会替你配对。";
                 int body_h = ui_text_wrap_h(body, inner - sd(24), 14, FW_NORMAL, 0);
                 int h = sd(10) + sd(22) + body_h + sd(8) + sd(30) + sd(10);
                 int bx = in_l + sd(12);
@@ -495,9 +503,9 @@ static void layout_once(void)
         by = dt + sd(46);
         g_lo.diag_clear = (RECT){ dx0 + sd(14), by, dx0 + sd(14) + sd(76), by + sd(28) };
         g_lo.diag_pause = (RECT){ dx0 + sd(14) + sd(82), by, dx0 + sd(14) + sd(82) + sd(88), by + sd(28) };
-        g_lo.diag_copy  = (RECT){ dx0 + sd(14) + sd(176), by, dx0 + sd(14) + sd(176) + sd(84), by + sd(28) };
-        g_lo.log_body   = (RECT){ dx0 + sd(14), by + sd(38), dx1 - sd(20), db - sd(10) };
-        g_lo.log_track  = (RECT){ dx1 - sd(14), by + sd(42), dx1 - sd(8), db - sd(16) };
+        g_lo.diag_copy  = (RECT){ dx0 + sd(14) + sd(176), by, dx0 + sd(14) + sd(176) + sd(104), by + sd(28) };
+        g_lo.log_body   = (RECT){ dx0 + sd(14), by + sd(38), dx1 - sd(20), db - sd(34) };
+        g_lo.log_track  = (RECT){ dx1 - sd(14), by + sd(42), dx1 - sd(8), db - sd(40) };
     }
 }
 
@@ -513,6 +521,7 @@ int ui_hit_test(int x, int y)
         if (PtInRect(&g_lo.diag_copy, p)) return ui_log_count() > 0 ? ID_COPYLOG : ID_NONE;
         if (PtInRect(&g_lo.log_track, p)) return ID_LOG_SCROLL;
         if (PtInRect(&g_lo.diag_panel, p)) return ID_NONE;
+        if (PtInRect(&g_lo.btn_copy_diag, p)) return ID_COPYDIAG;
         if (PtInRect(&g_lo.footer, p)) return ID_DIAG;
         return ID_DIAG_CLOSE;
     }
@@ -521,6 +530,7 @@ int ui_hit_test(int x, int y)
     if (PtInRect(&g_lo.btn_max, p)) return ID_MAX;
     if (PtInRect(&g_lo.btn_min, p)) return ID_MIN;
     if (PtInRect(&g_lo.btn_theme, p)) return ID_THEME;
+    if (PtInRect(&g_lo.btn_copy_diag, p)) return ID_COPYDIAG;
     if (PtInRect(&g_lo.btn_diag, p)) return ID_DIAG;
 
     if (PtInRect(&g_lo.btn_conn, p)) return ID_CONN;

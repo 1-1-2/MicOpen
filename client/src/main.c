@@ -11,6 +11,7 @@
 #include "ui_draw.h"
 #include "ui_layout.h"
 #include "ui_model.h"
+#include "ui_diag.h"
 #include "ui_voicemeter.h"
 #include "ui_help.h"
 #include "join_session.h"
@@ -236,6 +237,112 @@ int ui_current_lock_summary(UiSummaryRow *rows, int capacity)
     return ui_lock_summary_rows(&st, &v, &bt, &uv, rows, capacity);
 }
 
+/* ---------------------------------------------------------------- 排查 / 复制诊断 */
+/* 当前现场只从现有显示派生取值（接力句、驱动、增益、监听与错误），不另存事实。 */
+static void build_diag_scene(UiDiagScene *sc)
+{
+    UiStateInput st;
+    UiRelayView rv;
+    UiMonitorView mv;
+    UiErrorView ev;
+    UiErrorCopy ec;
+    SYSTEMTIME t;
+    if (!sc) return;
+    memset(sc, 0, sizeof(*sc));
+    ui_state_input(&st);
+    ui_relay_view(&st, &rv);
+    ui_monitor_view(&st, &g_ui.mon, &mv);
+    GetLocalTime(&t);
+    swprintf(sc->now, 32, L"%04u-%02u-%02u %02u:%02u:%02u",
+             t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    swprintf(sc->version, 48, L"MicLink %hs", APP_VERSION);
+    wcsncpy(sc->method, ui_method_label(st.transport), 31);
+    wcsncpy(sc->state_tag, rv.tag, 31);
+    wcsncpy(sc->title, rv.title, 95);
+    wcsncpy(sc->next, rv.next, 255);
+    wcsncpy(sc->driver, ui_driver_badge(st.driver_state), 63);
+    {
+        wchar_t gv[64];
+        ui_gain_value_text(gv, 64, st.gain_db10);
+        swprintf(sc->gain, 96, L"%ls · 扩展增益：%ls", gv, g_ui.gain_ext ? L"开" : L"关");
+    }
+    wcscpy(sc->mute, st.mute ? L"开" : L"关");
+    swprintf(sc->monitor, 128, L"%ls · %ls", mv.badge, mv.volume);
+    if (st.has_error) {
+        if (st.transport == TRANSPORT_MODE_DIRECT) {
+            ui_direct_error_view(g_ui.direct_error, &ec);
+            swprintf(sc->error, 384, L"%ls %ls", ec.fact, ec.cause);
+            if (MultiByteToWideChar(CP_UTF8, 0, g_ui.direct_error, -1,
+                                    sc->error_raw, 384) <= 0)
+                sc->error_raw[0] = 0;
+            sc->error_raw[383] = 0;
+        } else {
+            ui_error_view(&st, &ev);
+            swprintf(sc->error, 384, L"%ls %ls", ev.fact, ev.cause);
+            if (MultiByteToWideChar(CP_UTF8, 0, g_ui.st.last_error, -1,
+                                    sc->error_raw, 384) <= 0)
+                sc->error_raw[0] = 0;
+            sc->error_raw[383] = 0;
+        }
+    }
+}
+
+/* 复制当前记录（暂停时复制冻结快照）；成功/失败都给短暂可见反馈并留一条事件。 */
+static void copy_log_snapshot(void)
+{
+    int n = ui_log_count();
+    wchar_t msg[256];
+    int ok;
+    ui_log_add_secret_w(g_ui.form_pass);
+    if (n <= 0) {
+        ui_toast(L"没有可复制的记录");
+        g_dirty = 1;
+        return;
+    }
+    ok = ui_log_copy_all();
+    ui_diag_copy_log_feedback(ok, n, msg, 256);
+    if (ok) {
+        char line[256];
+        snprintf(line, sizeof(line), "已复制当前 %d 条记录到剪贴板", n);
+        ui_log_add(line, 2);
+    } else {
+        ui_log_add("复制失败：剪贴板被其他程序占用", 1);
+    }
+    ui_toast(msg);
+    g_dirty = 1;
+}
+
+/* 复制诊断：当前现场 + 最近事件（实时记录，不含口令）；成功/失败都有明确反馈。 */
+static void copy_diagnostic(void)
+{
+    UiDiagScene sc;
+    wchar_t msg[256];
+    wchar_t *buf;
+    size_t cap = (size_t)(UI_DIAG_RECENT_MAX + 4) * (LOG_LEN + 160) + 4096;
+    int n, ok;
+    ui_log_add_secret_w(g_ui.form_pass);
+    buf = (wchar_t *)malloc(cap * sizeof(wchar_t));
+    if (!buf) {
+        ui_toast(L"复制诊断失败：内存不足");
+        g_dirty = 1;
+        return;
+    }
+    build_diag_scene(&sc);
+    n = ui_diag_format(&sc, buf, cap);
+    ok = ui_clipboard_put_text(buf);
+    free(buf);
+    ui_diag_copy_diag_feedback(ok, n, msg, 256);
+    if (ok) {
+        char line[256];
+        snprintf(line, sizeof(line), "已复制诊断摘要和最近 %d 条事件", n);
+        ui_log_add(line, 2);
+    } else {
+        ui_log_add("复制诊断失败：剪贴板被其他程序占用", 1);
+    }
+    ui_toast(msg);
+    g_dirty = 1;
+}
+
 /* 列出无线 + 有线物理网卡及频段提示；不打开 WLAN 连接、不修改任何网络配置。
  * 只有无线且不承载默认路由/上网的网卡可选；选择保持按网卡名，失效则自动选第一块可用无线网卡。 */
 static void refresh_direct_adapters(void)
@@ -286,7 +393,11 @@ static void form_sync_from_controls(void)
     if (g_ui.edit_port) GetWindowTextW(g_ui.edit_port, g_ui.form_port, 32);
     if (g_ui.edit_media) GetWindowTextW(g_ui.edit_media, g_ui.form_media, 32);
     if (g_ui.edit_ssid) GetWindowTextW(g_ui.edit_ssid, g_ui.form_ssid, 96);
-    if (g_ui.edit_pass) GetWindowTextW(g_ui.edit_pass, g_ui.form_pass, 96);
+    if (g_ui.edit_pass) {
+        GetWindowTextW(g_ui.edit_pass, g_ui.form_pass, 96);
+        /* 口令只用于内存里的遮盖：此后任何事件、快照或诊断都不会带出它。 */
+        if (wcslen(g_ui.form_pass) >= 8) ui_log_add_secret_w(g_ui.form_pass);
+    }
     if (g_ui.edit_bt) GetWindowTextW(g_ui.edit_bt, g_ui.form_bt_manual, 64);
 }
 
@@ -592,6 +703,7 @@ static int start_direct_join(void)
     char err[256] = {0};
     if (g_ui.running || g_ui.transport != TRANSPORT_MODE_DIRECT) return 0;
     if (g_ui.drv.state != DRV_READY) return 0;
+    ui_log_add_secret_w(g_ui.form_pass);
     ui_current_direct_validation(&v);
     if (!v.ok) {
         focus_direct_field(v.first_bad);
@@ -1184,14 +1296,16 @@ void ui_on_click(int id, int x, int y)
         if (g_ui.diag_open) ui_log_scroll(0);
         break;
     case ID_DIAG_CLOSE: g_ui.diag_open = 0; break;
-    case ID_COPYLOG:
-        if (ui_log_count() > 0) {
-            if (ui_log_copy_all()) ui_log_add("事件已全部复制到剪贴板", 2);
-            else ui_log_add("复制失败：剪贴板被其他程序占用", 1);
-        }
+    case ID_COPYLOG: copy_log_snapshot(); break;
+    case ID_COPYDIAG: copy_diagnostic(); break;
+    case ID_CLEARLOG:
+        ui_log_clear();
+        ui_toast(L"已清空本次记录");
         break;
-    case ID_CLEARLOG: ui_log_clear(); break;
-    case ID_PAUSELOG: ui_log_toggle_pause(); break;
+    case ID_PAUSELOG:
+        ui_log_toggle_pause();
+        ui_toast(ui_log_paused() ? L"已暂停更新（后台仍记录）" : L"继续更新");
+        break;
     case ID_LOG_SCROLL:
         g_ui.drag_log = 1;
         SetCapture(g_ui.hwnd);
@@ -1403,6 +1517,12 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         int was = g_ui.running;
         int mon_changed;
         unsigned long sig;
+        if (g_ui.toast[0] && g_ui.toast_until
+            && (long)(GetTickCount() - g_ui.toast_until) >= 0) {
+            g_ui.toast[0] = 0;
+            g_ui.toast_until = 0;
+            g_dirty = 1;
+        }
         eng_snapshot(&st);
         monitor_snapshot(&mon);
         mon_changed = !monitor_status_same(&g_ui.mon, &mon);
@@ -1670,8 +1790,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             GetFocus() != g_ui.edit_pass)
             toggle_connection();
         if (wp == 'C' && (GetKeyState(VK_CONTROL) & 0x8000)) {
-            if (ui_log_copy_all()) ui_log_add("事件已全部复制到剪贴板", 2);
-            else ui_log_add("复制失败：剪贴板被其他程序占用", 1);
+            copy_log_snapshot();
             g_dirty = 1;
             InvalidateRect(hwnd, NULL, FALSE);
         }

@@ -88,7 +88,7 @@ echo [4/4] compiling %APP_OUT%
 "%CC%" -Os -s -mwindows -std=c99 -Wall -D_WIN32_WINNT=0x0A00 ^
     %OPUSCFG% -Wl,--gc-sections -o "%APP_OUT%" ^
     src\main.c src\transport.c src\engine.c src\devio.c src\opusdec.c src\drvpkg.c src\drvinst.c ^
-    src\singleinst.c src\cli.c src\theme.c src\ui_draw.c src\ui_layout.c ^
+    src\singleinst.c src\cli.c src\theme.c src\ui_diag.c src\ui_draw.c src\ui_layout.c ^
     src\ui_voicemeter.c src\ui_help.c src\drvbridge.c src\join.c src\join_session.c ^
     build\app_res.o %OPUSLIB% ^
     -lgdi32 -luser32 -lws2_32 -lbthprops -luxtheme -ldwmapi -lshell32 -lole32 ^

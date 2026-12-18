@@ -7,6 +7,7 @@
 #include "ui_draw.h"
 #include "ui_layout.h"
 #include "ui_voicemeter.h"
+#include "ui_diag.h"
 #include <windowsx.h>
 #include <stdio.h>
 #include <string.h>
@@ -975,7 +976,7 @@ static void draw_bt_access(HDC dc, const UiBluetoothView *bt, int in_l, int in_r
     HFONT cap = ui_font(12, FW_NORMAL, 0);
     if (g_ui.bt_count <= 0) {
         draw_notice_text(dc, g_lo.bt_notice, L"还没有已配对的手机",
-            L"先到 Windows 设置 › 蓝牙和其他设备里把手机配对，再回来连接。MicLink 不会替你配对。",
+            L"可能原因：手机还没在这台电脑的 Windows 蓝牙设置里配对。先到 设置 › 蓝牙和其他设备 配对手机，再回来点「重新检查」。MicLink 不会替你配对。",
             1, 0);
         draw_button04(dc, g_lo.btn_bt_settings, L"打开蓝牙设置", BTN04_SECONDARY, 1,
                       g_ui.hover == ID_BT_OPEN_SETTINGS, 14);
@@ -1873,10 +1874,14 @@ void ui_draw_footer(HDC dc)
             DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     x += ui_measure_text(buf, mono) + sd(14);
 
-    /* 右：排查 */
+    /* 右：排查 / 复制诊断（复制诊断始终可用） */
     if (g_ui.hover == ID_DIAG)
         ui_fill_round(dc, g_lo.btn_diag, sd(4), g_th.paper_hi, 255);
+    if (g_ui.hover == ID_COPYDIAG)
+        ui_fill_round(dc, g_lo.btn_copy_diag, sd(4), g_th.paper_hi, 255);
     ui_text(dc, g_lo.btn_diag, L"排查", ui_font(14, FW_SEMIBOLD, 0), g_th.ink_2,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    ui_text(dc, g_lo.btn_copy_diag, L"复制诊断", ui_font(14, FW_SEMIBOLD, 0), g_th.ink_2,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     (void)cy;
 }
@@ -1932,11 +1937,12 @@ void ui_draw_diag(HDC dc)
     draw_button04(dc, g_lo.diag_clear, L"清空", BTN04_SECONDARY, 1, g_ui.hover == ID_CLEARLOG, 14);
     draw_button04(dc, g_lo.diag_pause, ui_log_paused() ? L"继续更新" : L"暂停更新", BTN04_SECONDARY,
                   1, g_ui.hover == ID_PAUSELOG, 14);
-    draw_button04(dc, g_lo.diag_copy, L"复制全部", BTN04_SECONDARY, ui_log_count() > 0,
+    draw_button04(dc, g_lo.diag_copy, L"复制当前记录", BTN04_SECONDARY, ui_log_count() > 0,
                   g_ui.hover == ID_COPYLOG, 14);
     {
-        wchar_t count[64];
-        swprintf(count, 64, L"%d 条%ls", ui_log_count(), ui_log_paused() ? L" · 已暂停" : L"");
+        wchar_t count[96];
+        swprintf(count, 96, L"%d 条 · 最新在上%ls", ui_log_count(),
+                 ui_log_paused() ? L" · 已暂停（后台仍记录）" : L"");
         ui_text(dc, (RECT){ g_lo.diag_copy.right + sd(8), g_lo.diag_copy.top, p.right - sd(14), g_lo.diag_copy.bottom },
                 count, ui_font(12, FW_NORMAL, 0), g_th.ink_3,
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
@@ -1944,7 +1950,6 @@ void ui_draw_diag(HDC dc)
 
     /* 日志列表：最新在上；暂停时显示冻结快照，后台仍记录 */
     {
-        static const wchar_t *lv[4] = { L"INFO", L"ERROR", L"OK", L"WARN" };
         COLORREF lc[4];
         RECT body = g_lo.log_body;
         int line_h = sd(22);
@@ -1963,7 +1968,8 @@ void ui_draw_diag(HDC dc)
             msg[LOG_LEN - 1] = 0;
             ui_text(dc, (RECT){ body.left + sd(6), y0, body.left + sd(88), y0 + line_h }, L->ts,
                     ui_font(12, FW_NORMAL, 1), g_th.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            ui_text(dc, (RECT){ body.left + sd(92), y0, body.left + sd(142), y0 + line_h }, lv[k],
+            ui_text(dc, (RECT){ body.left + sd(92), y0, body.left + sd(142), y0 + line_h },
+                    ui_log_level_label(L->kind),
                     ui_font(12, FW_SEMIBOLD, 1), lc[k], DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             ui_text(dc, (RECT){ body.left + sd(148), y0, body.right, y0 + line_h }, msg,
                     ui_font(14, FW_NORMAL, 0), g_th.ink,
@@ -1971,7 +1977,8 @@ void ui_draw_diag(HDC dc)
             y0 += line_h;
         }
         if (!ui_log_count())
-            ui_text(dc, (RECT){ body.left + sd(8), y0, body.right, y0 + line_h }, L"暂无事件",
+            ui_text(dc, (RECT){ body.left + sd(8), y0, body.right, y0 + line_h },
+                    L"还没有事件。连接、驱动安装或出错时，这里会记下来。",
                     ui_font(14, FW_NORMAL, 0), g_th.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         if (ui_log_count() > ui_log_visible_rows()) {
             RECT thumb = ui_log_thumb();
@@ -1979,6 +1986,40 @@ void ui_draw_diag(HDC dc)
             ui_fill_round(dc, thumb, sd(3), g_th.ink_3, 255);
         }
     }
+    ui_text(dc, (RECT){ p.left + sd(14), p.bottom - sd(28), p.right - sd(14), p.bottom - sd(10) },
+            L"只保留最近 200 条，仅本次运行有效；不含音频内容和口令。原始错误码只在这一页出现。",
+            ui_font(12, FW_NORMAL, 0), g_th.ink_3,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+}
+
+/* ---------------------------------------------------------------- 操作反馈 */
+void ui_toast(const wchar_t *msg)
+{
+    if (!msg) msg = L"";
+    wcsncpy(g_ui.toast, msg, 255);
+    g_ui.toast[255] = 0;
+    g_ui.toast_until = GetTickCount() + 3000;
+    if (g_ui.hwnd) InvalidateRect(g_ui.hwnd, NULL, FALSE);
+}
+
+void ui_draw_toast(HDC dc)
+{
+    HFONT f = ui_font(14, FW_NORMAL, 0);
+    int tw, w, x, y, h = sd(34);
+    RECT r;
+    if (!g_ui.toast[0] || !g_ui.toast_until) return;
+    if ((long)(GetTickCount() - g_ui.toast_until) >= 0) return;
+    tw = ui_measure_text(g_ui.toast, f);
+    w = tw + sd(36);
+    if (w > g_ui.w - sd(24)) w = g_ui.w - sd(24);
+    x = (g_ui.w - w) / 2;
+    y = g_lo.footer.top - h - sd(12);
+    if (y < g_lo.console_clip.top + sd(4)) y = g_lo.console_clip.top + sd(4);
+    r = (RECT){ x, y, x + w, y + h };
+    ui_fill_round(dc, r, sd(6), g_th.bar_bg, 255);
+    ui_stroke_round(dc, r, sd(6), g_th.bar_line, 255, 1);
+    ui_text(dc, (RECT){ r.left + sd(14), r.top, r.right - sd(14), r.bottom }, g_ui.toast, f,
+            g_th.bar_fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
 /* ---------------------------------------------------------------- 整窗 */
@@ -2014,6 +2055,7 @@ void ui_draw_all(HDC dc)
     ui_draw_scrollbars(dc);
     ui_draw_footer(dc);
     ui_draw_diag(dc);
+    ui_draw_toast(dc);
 }
 
 /* ------------------------------------------------------- 增益 dB 刻度（与 CLI 共用） */
@@ -2084,76 +2126,16 @@ void ui_gain_reading(wchar_t *out, int cap, int db10)
     swprintf(out, cap, L"增益 %ls", v);
 }
 
-/* ---------------------------------------------------------------- 日志 */
-static LogLine g_logs[LOG_LINES];
-static int g_head, g_count;
-static LogLine g_frozen[LOG_LINES];
-static int g_paused, g_frozen_count, g_log_offset;
-
-void ui_log_add(const char *s, int kind)
-{
-    LogLine *L = &g_logs[g_head];
-    strncpy(L->text, s, LOG_LEN - 1);
-    L->text[LOG_LEN - 1] = 0;
-    {
-        SYSTEMTIME st;
-        GetLocalTime(&st);
-        swprintf(L->ts, 16, L"%02u:%02u:%02u.%03u",
-                 st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-    }
-    L->kind = kind;
-    g_head = (g_head + 1) % LOG_LINES;
-    if (g_count < LOG_LINES) g_count++;
-    if (!g_paused && g_log_offset > 0) g_log_offset++;
-    ui_log_scroll(0);
-}
-
-int ui_log_count(void) { return g_paused ? g_frozen_count : g_count; }
-
-const LogLine *ui_log_get(int i)
-{
-    if (i < 0 || i >= ui_log_count()) return NULL;
-    if (g_paused) return &g_frozen[i];
-    return &g_logs[(g_head - 1 - i + LOG_LINES * 2) % LOG_LINES];
-}
-
-void ui_log_clear(void)
-{
-    ZeroMemory(g_logs, sizeof(g_logs));
-    ZeroMemory(g_frozen, sizeof(g_frozen));
-    g_head = g_count = g_frozen_count = g_log_offset = 0;
-}
-
-int ui_log_paused(void) { return g_paused; }
-int ui_log_offset(void) { return g_log_offset; }
-
+/* ---------------------------------------------------------------- 日志视图 */
 int ui_log_visible_rows(void)
 {
     int rows = (g_lo.log_body.bottom - g_lo.log_body.top - sd(4)) / sd(22);
     return rows > 0 ? rows : 1;
 }
 
-void ui_log_toggle_pause(void)
-{
-    if (!g_paused) {
-        int i;
-        g_frozen_count = g_count;
-        for (i = 0; i < g_count; i++) g_frozen[i] = *ui_log_get(i);
-        g_paused = 1;
-    } else {
-        g_paused = 0;
-        g_log_offset = 0;
-    }
-    ui_log_scroll(0);
-}
-
 void ui_log_scroll(int lines)
 {
-    int max = ui_log_count() - ui_log_visible_rows();
-    if (max < 0) max = 0;
-    g_log_offset += lines;
-    if (g_log_offset > max) g_log_offset = max;
-    if (g_log_offset < 0) g_log_offset = 0;
+    ui_diag_scroll(lines, ui_log_visible_rows());
 }
 
 RECT ui_log_thumb(void)
@@ -2163,7 +2145,7 @@ RECT ui_log_thumb(void)
     int size = count > rows ? height * rows / count : height;
     if (size < sd(20)) size = sd(20);
     if (size > height) size = height;
-    r.top += count > rows ? (height - size) * g_log_offset / (count - rows) : 0;
+    r.top += count > rows ? (height - size) * ui_log_offset() / (count - rows) : 0;
     r.bottom = r.top + size;
     return r;
 }
@@ -2175,32 +2157,16 @@ void ui_log_scroll_to(int y)
     int travel = g_lo.log_track.bottom - g_lo.log_track.top - size;
     int max = ui_log_count() - ui_log_visible_rows();
     if (travel <= 0 || max <= 0) return;
-    g_log_offset = (y - g_lo.log_track.top - size / 2) * max / travel;
+    ui_log_set_offset((y - g_lo.log_track.top - size / 2) * max / travel);
     ui_log_scroll(0);
 }
 
-int ui_log_copy_all(void)
+int ui_clipboard_put_text(const wchar_t *buf)
 {
-    int n = ui_log_count();
-    size_t cap = (size_t)(n > 0 ? n : 1) * (LOG_LEN + 48) + 1;
-    wchar_t *buf = (wchar_t *)malloc(cap * sizeof(wchar_t));
     HGLOBAL hgl;
-    int i, ok = 0;
+    int ok = 0;
     if (!buf) return 0;
-    buf[0] = 0;
-    for (i = n - 1; i >= 0; i--) {
-        const LogLine *L = ui_log_get(i);
-        const wchar_t *lv = (L->kind == 1) ? L"ERROR" : (L->kind == 2) ? L"OK"
-                          : (L->kind == 3) ? L"WARN" : L"INFO";
-        wchar_t msg[LOG_LEN];
-        size_t used = wcslen(buf);
-        if (!L) continue;
-        MultiByteToWideChar(CP_UTF8, 0, L->text, -1, msg, LOG_LEN);
-        msg[LOG_LEN - 1] = 0;
-        if (used + LOG_LEN + 48 >= cap) break;
-        swprintf(buf + used, cap - used, L"%ls %ls %ls\r\n", L->ts, lv, msg);
-    }
-    if (!OpenClipboard(g_ui.hwnd)) { free(buf); return 0; }
+    if (!OpenClipboard(g_ui.hwnd)) return 0;
     {
         size_t bytes = (wcslen(buf) + 1) * sizeof(wchar_t);
         hgl = GlobalAlloc(GMEM_MOVEABLE, bytes);
@@ -2215,6 +2181,20 @@ int ui_log_copy_all(void)
         }
     }
     CloseClipboard();
+    return ok;
+}
+
+int ui_log_copy_all(void)
+{
+    int n = ui_log_count();
+    size_t cap = (size_t)(n > 0 ? n : 1) * (LOG_LEN + 64) + 64;
+    wchar_t *buf;
+    int ok;
+    if (n <= 0) return 0;
+    buf = (wchar_t *)malloc(cap * sizeof(wchar_t));
+    if (!buf) return 0;
+    ui_log_format_snapshot(buf, cap);
+    ok = ui_clipboard_put_text(buf);
     free(buf);
     return ok;
 }

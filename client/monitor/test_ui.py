@@ -245,28 +245,13 @@ try:
     def click_diag():
         cr = w.RECT()
         assert u.GetClientRect(main, c.byref(cr))
-        # Footer 排查 button: right-padding 20 + half of the 56 px hit box; bottom 34 px bar.
-        click(cr.right - 48, cr.bottom - 17)
-    # Switching between Wi-Fi and 无线直连 is a real UI action that records one
-    # event; alternating keeps every click effective.
-    for _ in range(30):
-        click(147, 216)  # 无线直连
-        click(74, 216)   # Wi-Fi
-    time.sleep(.2)
-    click_diag()  # 排查 (footer session bar)
-    time.sleep(.2)
-    first = capture_window(main, 'gui-logs-live.png')
-    main_rect = w.RECT(); assert u.GetWindowRect(main, c.byref(main_rect))
-    wheel_point = ((main_rect.top + 544) << 16) | ((main_rect.left + 700) & 0xffff)
-    u.SendMessageW(main, 0x020A, ((-120 & 0xffff) << 16), wheel_point)
-    time.sleep(.2)
-    scrolled = capture_window(main, 'gui-logs-scrolled.png')
-    def region(bitmap, left, top, right, bottom):
-        width, _, pixels = bitmap
-        return b''.join(pixels[(y * width + left) * 4:(y * width + right) * 4] for y in range(top, bottom))
-    assert region(first, 420, 250, 1020, 840) != region(scrolled, 420, 250, 1020, 840), 'log wheel did not reveal older rows'
-    assert region(first, 404, 158, 1044, 240) == region(scrolled, 404, 158, 1044, 240), 'log wheel moved drawer header'
-    # Clipboard must follow the paused snapshot, even after the live ring wraps.
+        # Footer 排查 button: right padding 20 + 92 copy-diag + 14 gap + half of 56 px box.
+        click(cr.right - 154, cr.bottom - 17)
+    def click_copy_diag():
+        cr = w.RECT()
+        assert u.GetClientRect(main, c.byref(cr))
+        # Footer 复制诊断 button: right padding 20 + half of its 92 px box.
+        click(cr.right - 66, cr.bottom - 17)
     u.OpenClipboard.argtypes = [w.HWND]; u.OpenClipboard.restype = w.BOOL
     u.GetClipboardData.argtypes = [w.UINT]; u.GetClipboardData.restype = w.HANDLE
     kernel = c.windll.kernel32
@@ -285,27 +270,75 @@ try:
             try: return c.wstring_at(pointer)
             finally: kernel.GlobalUnlock(handle)
         finally: u.CloseClipboard()
+    # Switching between Wi-Fi and 无线直连 is a real UI action that records one
+    # event; alternating keeps every click effective.
+    for _ in range(30):
+        click(147, 216)  # 无线直连
+        click(74, 216)   # Wi-Fi
+    time.sleep(.2)
+    # 复制诊断 is always available from the footer, even before opening 排查.
+    click_copy_diag()
+    time.sleep(.2)
+    diag_text = clipboard()
+    assert 'MicLink Open · 诊断摘要' in diag_text, diag_text[:200]
+    assert '版本：MicLink 1.0.0' in diag_text, diag_text[:300]
+    assert '连接方式：Wi-Fi' in diag_text, diag_text[:300]
+    assert '最近事件（最新在前' in diag_text, diag_text[:400]
+    assert '已切换连接方式' in diag_text, diag_text[:400]
+    capture_window(main, 'gui-diag-copied.png')
+    click_diag()  # 排查 (footer session bar)
+    time.sleep(.2)
+    first = capture_window(main, 'gui-logs-live.png')
+    main_rect = w.RECT(); assert u.GetWindowRect(main, c.byref(main_rect))
+    wheel_point = ((main_rect.top + 544) << 16) | ((main_rect.left + 700) & 0xffff)
+    u.SendMessageW(main, 0x020A, ((-120 & 0xffff) << 16), wheel_point)
+    time.sleep(.2)
+    scrolled = capture_window(main, 'gui-logs-scrolled.png')
+    def region(bitmap, left, top, right, bottom):
+        width, _, pixels = bitmap
+        return b''.join(pixels[(y * width + left) * 4:(y * width + right) * 4] for y in range(top, bottom))
+    assert region(first, 420, 250, 1020, 840) != region(scrolled, 420, 250, 1020, 840), 'log wheel did not reveal older rows'
+    assert region(first, 404, 158, 1044, 240) == region(scrolled, 404, 158, 1044, 240), 'log wheel moved drawer header'
+    # Clipboard must follow the paused snapshot, even after the live ring wraps.
     click(544, 218)  # 暂停更新
-    click(636, 218)  # 复制全部 (frozen snapshot, including rows outside viewport).
+    click(646, 218)  # 复制当前记录 (frozen snapshot, including rows outside viewport).
     frozen = clipboard()
     assert len(frozen.splitlines()) >= 30
     for _ in range(220):
-        click(636, 218)  # each copy records a real event while the display stays paused
-    click(636, 218)
+        click(646, 218)  # each copy records a real event while the display stays paused
+    click(646, 218)
     assert clipboard() == frozen, 'paused log changed when live ring wrapped'
     capture_window(main, 'gui-logs-paused.png')
     click(456, 218)  # 清空 while paused must also clear the frozen display.
     # The disabled empty copy button leaves the previous clipboard untouched.
-    click(636, 218)
+    click(646, 218)
     assert clipboard() == frozen, 'disabled empty copy replaced clipboard'
     capture_window(main, 'gui-logs-cleared.png')
     click(1007, 178)  # Close drawer to use the method tabs again.
     click(147, 216)   # Switch to 无线直连: records one event while paused display is empty.
     click_diag()  # Reopen 排查.
     click(544, 218)   # 继续更新.
-    click(636, 218)   # 复制全部: only post-clear events may remain.
+    click(646, 218)   # 复制当前记录: only post-clear events may remain.
     resumed = clipboard()
     assert len(resumed.splitlines()) == 1 and '已切换连接方式' in resumed, ('clear/resume lost events or restored old logs', resumed)
+    # A busy clipboard must report failure explicitly and never claim success.
+    assert u.OpenClipboard(None)
+    click(646, 218)  # app cannot open the clipboard while the test holds it
+    u.CloseClipboard()
+    time.sleep(.1)
+    click(646, 218)  # copy now succeeds and includes the recorded failure event
+    after_failure = clipboard()
+    assert '复制失败：剪贴板被其他程序占用' in after_failure, after_failure
+    click(646, 218)
+    assert '已复制当前' in clipboard(), 'successful copy did not record explicit feedback'
+    # 复制诊断 works from the footer while the drawer is open and while reading is paused;
+    # it always carries the live scene and live events.
+    click(544, 218)  # pause again
+    click_copy_diag()
+    time.sleep(.2)
+    paused_diag = clipboard()
+    assert 'MicLink Open · 诊断摘要' in paused_diag and '复制失败：剪贴板被其他程序占用' in paused_diag, paused_diag[:400]
+    click(544, 218)  # resume
     click(1007, 178)  # Close drawer; leave the UI back on Wi-Fi.
     click(74, 216)
     assert p.poll() is None
@@ -342,6 +375,14 @@ try:
     click(74, 216)  # back to Wi-Fi
     time.sleep(.2)
     assert u.IsWindowVisible(host), 'Wi-Fi address field did not return after leaving 无线直连'
+    # 复制诊断 must not carry the passphrase typed into the direct-join form.
+    click_copy_diag()
+    time.sleep(.2)
+    diag_after_direct = clipboard()
+    assert 'MicLink Open · 诊断摘要' in diag_after_direct and '连接方式：Wi-Fi' in diag_after_direct, diag_after_direct[:300]
+    assert 'testpass123' not in diag_after_direct, 'diagnostic copy leaked the direct passphrase'
+    assert 'short' not in diag_after_direct, 'diagnostic copy leaked a previously typed passphrase'
+    capture_window(main, 'gui-diag-no-secret.png')
     print('PASS direct join form visibility, masked passphrase toggle, invalid submit and return to Wi-Fi')
     # 04 Bluetooth / USB access: only the current method's fields are shown.
     # This test never pairs, connects or authorizes a real device.

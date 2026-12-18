@@ -555,7 +555,7 @@ void ui_usb_view(const UiUsbForm *form, UiUsbView *out)
         out->state = UI_USB_NO_ADB;
         set_text(out->title, 128, L"电脑上还没有 ADB");
         set_text(out->detail, 384,
-                 L"USB 连接需要 Google Platform-Tools（adb.exe）。MicLink 不会自动下载，也不会搜索任意子目录。");
+                 L"可能是没装 Google Platform-Tools，或 adb.exe 不在 PATH / MicLink 同目录。先点「怎么准备 ADB」放好 adb.exe，再点「重新检查」。MicLink 不会自动下载。");
         set_text(out->guard, 256, L"电脑上还没有 ADB；USB 连接需要它。");
         return;
     }
@@ -567,13 +567,13 @@ void ui_usb_view(const UiUsbForm *form, UiUsbView *out)
             out->state = UI_USB_UNAUTHORIZED;
             set_text(out->title, 128, L"手机还没有允许这台电脑");
             set_text(out->detail, 384,
-                     L"解锁手机，在「允许 USB 调试吗？」的提示里点「允许」。手机端的等待画面应该还开着。");
+                     L"可能是在手机上点了「不允许」，或提示还没确认。解锁手机，在「允许 USB 调试吗？」的提示里点「允许」，再点「重新检查」。");
             set_text(out->guard, 256, L"手机还没有允许这台电脑的 USB 调试。");
         } else {
             out->state = UI_USB_NO_DEVICE;
             set_text(out->title, 128, L"没有发现开启 USB 调试的手机");
             set_text(out->detail, 384,
-                     L"用数据线连好手机，在「开发者选项」里打开 USB 调试，并在手机上允许这台电脑。");
+                     L"可能原因：数据线只充电、USB 调试没开，或手机锁屏了。先用数据线连好手机，在「开发者选项」里打开 USB 调试，并在手机上允许这台电脑。");
             set_text(out->guard, 256, L"没有发现开启 USB 调试的手机。");
         }
         return;
@@ -637,7 +637,7 @@ const wchar_t *ui_driver_description(int driver_state)
     case DRV_INSTALLING: return L"正在启动驱动安装程序；马上会请 Windows 确认权限。";
     case DRV_WAIT_UAC: return L"正在等待 Windows 的权限提示；请在提示里点「是」。没看到提示时，看看任务栏有没有闪动的盾牌。";
     case DRV_WRITING: return L"正在写入虚拟麦克风驱动，装好后会自动更新状态。";
-    case DRV_ERROR: return L"驱动没有正常工作。可以先重新安装一次；仍然失败，就到「排查」里看细节。";
+    case DRV_ERROR: return L"驱动没有正常工作，无法确定具体原因。先重新安装一次；仍然失败，就到「排查」里看细节并复制诊断。";
     case DRV_UNKNOWN: return L"无法确认虚拟麦克风驱动是否可用；先重新检查。";
     default: return L"未检测到驱动。先装驱动，才能把手机声音送进 Windows。";
     }
@@ -792,7 +792,7 @@ void ui_relay_view(const UiStateInput *in, UiRelayView *out)
                 wcscpy(out->tag, L"驱动错误");
                 wcscpy(out->title, L"虚拟麦克风驱动没有正常工作。");
                 wcscpy(out->turn, L"电脑");
-                wcscpy(out->next, L"在右侧重新安装一次；仍然失败，就到「排查」里复制日志。");
+                wcscpy(out->next, L"无法确定具体原因。在右侧重新安装一次；仍然失败，就到「排查」里复制日志。");
             } else if (in->driver_state == DRV_UNKNOWN) {
                 wcscpy(out->tag, L"输出未就绪 · 状态未知");
                 wcscpy(out->title, L"还无法确认驱动状态。");
@@ -897,7 +897,7 @@ void ui_relay_view(const UiStateInput *in, UiRelayView *out)
             wcscpy(out->tag, L"驱动错误");
             wcscpy(out->title, L"虚拟麦克风驱动没有正常工作。");
             wcscpy(out->turn, L"电脑");
-            wcscpy(out->next, L"在右侧重新安装一次；仍然失败，就到「排查」里复制日志。");
+            wcscpy(out->next, L"无法确定具体原因。在右侧重新安装一次；仍然失败，就到「排查」里复制日志。");
         } else if (in->driver_state == DRV_UNKNOWN) {
             wcscpy(out->tag, L"输出未就绪 · 状态未知");
             wcscpy(out->title, L"还无法确认驱动状态。");

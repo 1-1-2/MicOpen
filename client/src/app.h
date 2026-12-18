@@ -428,6 +428,8 @@ typedef struct {
     MonitorStatus mon;         /* 监听期望/实际状态镜像 */
     DrvStatus drv;
     int   tick;
+    wchar_t toast[256];        /* 复制/清空等操作的短暂反馈（明确成功或失败） */
+    unsigned long toast_until; /* GetTickCount() 到期时间；0 = 当前没有反馈 */
 } Ui;
 
 extern Ui g_ui;
@@ -445,7 +447,7 @@ enum {
     ID_DRVACT, ID_DRVRECHECK, ID_UNINSTALL, ID_HELP,
     ID_RATE0, ID_RATE1, ID_RATE2,
     ID_BUF0, ID_BUF1, ID_BUF2,
-    ID_DIAG, ID_DIAG_CLOSE, ID_COPYLOG, ID_CLEARLOG, ID_PAUSELOG, ID_LOG_SCROLL,
+    ID_DIAG, ID_DIAG_CLOSE, ID_COPYLOG, ID_COPYDIAG, ID_CLEARLOG, ID_PAUSELOG, ID_LOG_SCROLL,
     ID_SCROLL_H, ID_SCROLL_V,
     ID_PASS_TOGGLE,
     ID_ADAPTER0, ID_ADAPTER1, ID_ADAPTER2, ID_ADAPTER3,
