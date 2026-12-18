@@ -125,7 +125,8 @@ $sources = @(
     'src/opusdec.c', 'src/drvpkg.c', 'src/drvinst.c', 'src/singleinst.c', 'src/cli.c',
     'src/theme.c', 'src/ui_model.c', 'src/ui_diag.c', 'src/ui_draw.c', 'src/ui_switch.c', 'src/ui_layout.c',
     'src/ui_voicemeter.c', 'src/ui_help.c', 'src/drvbridge.c',
-    'src/join.c', 'src/join_session.c'
+    'src/join.c', 'src/join_session.c',
+    'src/prefs.c', 'src/auto_reconnect.c', 'src/startup.c'
 )
 $buildArgs = @(
     'cc', '-Os', '-s', '-mwindows', '-std=c99', '-Wall', '-Wno-unused-function',
@@ -151,7 +152,8 @@ $testCompileArgs = @(
 $uiTestCompileArgs = @(
     'cc', '-Os', '-std=c99', '-Wall', '-Wno-unused-function', '-Wno-macro-redefined',
     '-o', 'build\test_ui_model.exe',
-    'tools\test_ui_model.c', 'src\ui_model.c', 'src\ui_diag.c'
+    'tools\test_ui_model.c', 'src\ui_model.c', 'src\ui_diag.c',
+    'src\prefs.c', 'src\auto_reconnect.c', 'src\startup.c'
 )
 
 foreach ($need in @('build\monitor.o', 'build\app_res.o', 'deps\opus\lib\libopus.a')) {

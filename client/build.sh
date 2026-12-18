@@ -117,6 +117,9 @@ APP_SRC=(
     src/drvbridge.c
     src/join.c
     src/join_session.c
+    src/prefs.c
+    src/auto_reconnect.c
+    src/startup.c
 )
 APP_LIBS=(
     -lgdi32 -luser32 -lws2_32 -lbthprops -luxtheme -ldwmapi -lshell32 -lole32 -lwinmm

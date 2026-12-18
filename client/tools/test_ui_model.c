@@ -4,6 +4,9 @@
  * 期望文案来自 04 规格、交互基线与 windows 原型，而不是从实现反推。
  */
 #include "../src/ui_model.h"
+#include "../src/prefs.h"
+#include "../src/auto_reconnect.h"
+#include "../src/startup.h"
 #include "../src/ui_diag.h"
 #include <stdio.h>
 #include <string.h>
@@ -1764,6 +1767,520 @@ static void test_usb_view(void)
           "usb: oversized probe result is clamped and cannot fake readiness");
 }
 
+/* ---------------------------------------------------------------- 07 记忆 */
+static void test_prefs(void)
+{
+    Prefs p, q;
+    wchar_t buf[4096];
+    wchar_t path[MAX_PATH];
+    wchar_t old_env[MAX_PATH];
+    DWORD old_len;
+
+    prefs_defaults(&p);
+    check(p.auto_reconnect == 0 && p.auto_connect_start == 0,
+          "prefs: both automatic options default off");
+    check(p.last_transport == TRANSPORT_MODE_WIFI, "prefs: default method is Wi-Fi");
+    check(p.wifi_host[0] == 0 && wcscmp(p.wifi_port, L"8125") == 0,
+          "prefs: first run has no remembered address or device");
+    check(p.gain_db10 == 0 && p.gain_ext == 0 && p.monitor_volume == 70,
+          "prefs: default gain is 0 dB and monitor volume is 70%");
+
+    p.auto_reconnect = 1;
+    p.auto_connect_start = 1;
+    p.last_transport = TRANSPORT_MODE_DIRECT;
+    wcscpy(p.wifi_host, L"192.168.7.42");
+    wcscpy(p.wifi_port, L"8325");
+    wcscpy(p.direct_group, L"DIRECT-4X-测试");
+    wcscpy(p.bt_addr, L"AABBCCDDEEFF");
+    wcscpy(p.bt_name, L"Pixel 9");
+    p.gain_db10 = 95;
+    p.gain_ext = 1;
+    p.monitor_volume = 55;
+    check(prefs_serialize(&p, buf, 4096) > 0, "prefs: serialize produces text");
+    check(has(buf, L"auto_reconnect=1") && has(buf, L"auto_connect_start=1")
+          && has(buf, L"last_transport=1") && has(buf, L"wifi_host=192.168.7.42")
+          && has(buf, L"wifi_port=8325") && has(buf, L"direct_group=DIRECT-4X-测试")
+          && has(buf, L"bt_addr=AABBCCDDEEFF") && has(buf, L"bt_name=Pixel 9")
+          && has(buf, L"gain_db10=95") && has(buf, L"gain_ext=1")
+          && has(buf, L"monitor_volume=55"),
+          "prefs: serialize contains every remembered field");
+    check(!has(buf, L"pass") && !has(buf, L"mute") && !has(buf, L"monitor_on")
+          && !has(buf, L"running") && !has(buf, L"connected"),
+          "prefs: serialize stores no passphrase and no session state keys");
+
+    memset(&q, 0xCC, sizeof(q));
+    prefs_parse(buf, &q);
+    check(q.auto_reconnect == 1 && q.auto_connect_start == 1
+          && q.last_transport == TRANSPORT_MODE_DIRECT
+          && wcscmp(q.wifi_host, L"192.168.7.42") == 0
+          && wcscmp(q.wifi_port, L"8325") == 0
+          && wcscmp(q.direct_group, L"DIRECT-4X-测试") == 0
+          && wcscmp(q.bt_addr, L"AABBCCDDEEFF") == 0
+          && wcscmp(q.bt_name, L"Pixel 9") == 0
+          && q.gain_db10 == 95 && q.gain_ext == 1 && q.monitor_volume == 55,
+          "prefs: parse restores every remembered field");
+
+    prefs_parse(L"auto_reconnect=0\nlast_transport=3\nmonitor_on=1\nmute=1\n"
+                L"running=1\nconnected=1\npassphrase=Secret123\nwifi_host=10.0.0.5\n",
+                &q);
+    check(q.auto_reconnect == 0 && q.last_transport == TRANSPORT_MODE_USB
+          && wcscmp(q.wifi_host, L"10.0.0.5") == 0,
+          "prefs: unknown session keys are ignored");
+    check(!has(buf, L"Secret123") && !has(buf, L"passphrase"),
+          "prefs: tampered passphrase text is never parsed or re-serialized");
+
+    prefs_parse(L"last_transport=99\ngain_db10=9999\nmonitor_volume=-5\n"
+                L"auto_reconnect=7\ngain_ext=1\n", &q);
+    check(q.last_transport == TRANSPORT_MODE_WIFI, "prefs: invalid method falls back to Wi-Fi");
+    check(q.gain_db10 == GAIN_DB10_MAX_EXT, "prefs: gain clamps to extended maximum");
+    check(q.monitor_volume == 0, "prefs: monitor volume clamps to 0..100");
+    check(q.auto_reconnect == 1, "prefs: boolean flags normalize to 0/1");
+    check(q.gain_ext == 1, "prefs: positive gain_ext normalizes to 1");
+    prefs_parse(L"gain_ext=-2\n", &q);
+    check(q.gain_ext == 0, "prefs: negative gain_ext normalizes to 0");
+
+    q.auto_reconnect = 1;
+    q.auto_connect_start = 1;
+    q.last_transport = TRANSPORT_MODE_BLUETOOTH;
+    wcscpy(q.wifi_host, L"192.168.1.9");
+    wcscpy(q.direct_group, L"GROUP-KEEP?");
+    wcscpy(q.bt_addr, L"AABBCCDDEEFF");
+    wcscpy(q.bt_name, L"Pixel 9");
+    q.gain_db10 = 30;
+    q.gain_ext = 1;
+    q.monitor_volume = 12;
+    prefs_clear_remembered(&q);
+    check(q.auto_reconnect == 1 && q.auto_connect_start == 1,
+          "prefs: clearing memory leaves the two independent automatic switches alone");
+    check(q.last_transport == TRANSPORT_MODE_WIFI && q.wifi_host[0] == 0
+          && q.direct_group[0] == 0 && q.bt_addr[0] == 0 && q.bt_name[0] == 0
+          && q.gain_db10 == 0 && q.gain_ext == 0 && q.monitor_volume == 70,
+          "prefs: clearing memory resets remembered method, address/device hints, gain and monitor volume");
+
+    GetTempPathW(MAX_PATH, path);
+    wcscat(path, L"miclink_prefs_ticket07_test.txt");
+    DeleteFileW(path);
+    check(prefs_load(path, &q) == 0 && q.auto_reconnect == 0
+          && q.monitor_volume == 70,
+          "prefs: missing file loads defaults without inventing remembered values");
+    check(prefs_save(path, &p) != 0, "prefs: save writes the preferences file");
+    memset(&q, 0, sizeof(q));
+    check(prefs_load(path, &q) == 1, "prefs: load reads the saved preferences file");
+    check(q.auto_reconnect == 1 && q.auto_connect_start == 1
+          && q.last_transport == TRANSPORT_MODE_DIRECT
+          && wcscmp(q.wifi_host, L"192.168.7.42") == 0
+          && wcscmp(q.direct_group, L"DIRECT-4X-测试") == 0
+          && wcscmp(q.bt_name, L"Pixel 9") == 0
+          && q.gain_db10 == 95 && q.gain_ext == 1 && q.monitor_volume == 55,
+          "prefs: file round-trips all remembered fields");
+    DeleteFileW(path);
+
+    old_len = GetEnvironmentVariableW(L"MICLINK_PREFS_PATH", old_env, MAX_PATH);
+    SetEnvironmentVariableW(L"MICLINK_PREFS_PATH", L"C:\\Temp\\miclink-prefs-x.txt");
+    {
+        wchar_t dp[512];
+        prefs_default_path(dp, 512);
+        check(wcscmp(dp, L"C:\\Temp\\miclink-prefs-x.txt") == 0,
+              "prefs: MICLINK_PREFS_PATH override is honored");
+    }
+    if (old_len > 0 && old_len < MAX_PATH) SetEnvironmentVariableW(L"MICLINK_PREFS_PATH", old_env);
+    else SetEnvironmentVariableW(L"MICLINK_PREFS_PATH", NULL);
+}
+
+/* ------------------------------------------------------- 07 自动重连状态机 */
+static void test_auto_reconnect(void)
+{
+    AutoReconnect ar;
+
+    check(ar_backoff_ms(1) == 1600 && ar_backoff_ms(2) == 2400
+          && ar_backoff_ms(3) == 3600 && ar_backoff_ms(0) == 0
+          && ar_backoff_ms(4) == 0,
+          "reconnect: backoff is 1.6s, 2.4s, 3.6s for attempts 1..3 only");
+
+    ar_init(&ar, 0);
+    check(!ar_is_active(&ar), "reconnect: default is not active");
+    check(ar_on_session_end(&ar, AR_END_UNEXPECTED, 1, 1000) == 0 && !ar_is_active(&ar),
+          "reconnect: default-off never starts after an unexpected drop");
+    check(ar_poll(&ar, 999999) == 0, "reconnect: default-off never becomes due");
+
+    ar_init(&ar, 1);
+    check(ar_on_session_end(&ar, AR_END_MANUAL, 1, 1000) == 0 && !ar_is_active(&ar),
+          "reconnect: a manual disconnect never triggers automatic reconnect");
+    check(ar_poll(&ar, 999999) == 0, "reconnect: manual disconnect leaves no pending attempt");
+    check(ar_on_session_end(&ar, AR_END_UNEXPECTED, 0, 1000) == 0 && !ar_is_active(&ar),
+          "reconnect: an initial connection failure is not an unexpected drop");
+    check(ar_on_session_end(&ar, AR_END_CONNECT_FAILED, 1, 1000) == 0 && !ar_is_active(&ar),
+          "reconnect: connect-failed ends without automatic retry");
+    check(ar_on_session_end(&ar, AR_END_STARTUP_FAILED, 1, 1000) == 0 && !ar_is_active(&ar),
+          "reconnect: a failed startup auto-connect is not retried by auto-reconnect");
+
+    check(ar_on_session_end(&ar, AR_END_UNEXPECTED, 1, 1000) == 1, "reconnect: unexpected drop starts the cycle");
+    check(ar.state == AR_ST_WAITING && ar.attempt == 1 && ar.wait_ms == 1600,
+          "reconnect: first wait is 1.6s before attempt 1");
+    check(ar_remaining_ms(&ar, 1000) == 1600 && ar_remaining_ms(&ar, 1500) == 1100
+          && ar_remaining_ms(&ar, 2599) == 1,
+          "reconnect: countdown reports remaining milliseconds");
+    check(ar_poll(&ar, 2599) == 0, "reconnect: attempt 1 is not due before 1.6s elapsed");
+    check(ar_poll(&ar, 2600) == 1 && ar.state == AR_ST_TRYING && ar.attempt == 1,
+          "reconnect: attempt 1 starts when 1.6s elapsed");
+    check(ar_poll(&ar, 4000) == 0, "reconnect: poll during trying does not start another attempt");
+    check(ar_attempt_failed(&ar, 2700) == 1, "reconnect: failed attempt 1 schedules attempt 2");
+    check(ar.state == AR_ST_WAITING && ar.attempt == 2 && ar.wait_ms == 2400
+          && ar_remaining_ms(&ar, 2700) == 2400,
+          "reconnect: second wait is 2.4s");
+    check(ar_poll(&ar, 5099) == 0 && ar_poll(&ar, 5100) == 1 && ar.state == AR_ST_TRYING,
+          "reconnect: attempt 2 starts when 2.4s elapsed");
+    check(ar_attempt_failed(&ar, 5200) == 1, "reconnect: failed attempt 2 schedules attempt 3");
+    check(ar.state == AR_ST_WAITING && ar.attempt == 3 && ar.wait_ms == 3600
+          && ar_remaining_ms(&ar, 5200) == 3600,
+          "reconnect: third wait is 3.6s");
+    check(ar_poll(&ar, 8799) == 0 && ar_poll(&ar, 8800) == 1 && ar.state == AR_ST_TRYING,
+          "reconnect: attempt 3 starts when 3.6s elapsed");
+    check(ar_attempt_failed(&ar, 9000) == 0, "reconnect: failed attempt 3 stops the cycle");
+    check(ar.state == AR_ST_EXHAUSTED && !ar_is_active(&ar) && ar_remaining_ms(&ar, 9000) == 0,
+          "reconnect: after 3 failures it is exhausted and inactive");
+    check(ar_poll(&ar, 9999999) == 0, "reconnect: exhausted state never schedules a 4th attempt");
+
+    ar_reset_outcome(&ar);
+    check(ar.state == AR_ST_IDLE && ar.enabled == 1 && ar.attempt == 0,
+          "reconnect: manual retry clears the terminal state but keeps the setting");
+    check(ar_on_session_end(&ar, AR_END_UNEXPECTED, 1, 100000) == 1 && ar.attempt == 1,
+          "reconnect: a later unexpected drop starts again from attempt 1");
+    check(ar_poll(&ar, 101600) == 1, "reconnect: restarted cycle attempts again");
+    ar_attempt_succeeded(&ar);
+    check(ar.state == AR_ST_IDLE && !ar_is_active(&ar) && ar.enabled == 1 && ar.attempt == 0,
+          "reconnect: a successful attempt returns to idle and stays enabled");
+    check(ar_attempt_failed(&ar, 101700) == 0 && ar.state == AR_ST_IDLE,
+          "reconnect: a late failure after success does not schedule another attempt");
+
+    ar_init(&ar, 1);
+    check(ar_on_session_end(&ar, AR_END_UNEXPECTED, 1, 1000) == 1, "reconnect: wait started for cancel");
+    check(ar_cancel(&ar, AR_CANCEL_USER) == 1 && ar.state == AR_ST_CANCELED && !ar_is_active(&ar),
+          "reconnect: user can cancel while waiting");
+    check(ar_poll(&ar, 999999) == 0, "reconnect: canceled while waiting never attempts");
+    check(ar_cancel(&ar, AR_CANCEL_USER) == 0, "reconnect: cancel is idempotent");
+
+    ar_init(&ar, 1);
+    ar_on_session_end(&ar, AR_END_UNEXPECTED, 1, 1000);
+    check(ar_poll(&ar, 2600) == 1 && ar.state == AR_ST_TRYING, "reconnect: trying state for cancel test");
+    check(ar_cancel(&ar, AR_CANCEL_USER) == 1 && ar.state == AR_ST_CANCELED && !ar_is_active(&ar),
+          "reconnect: user can cancel while an attempt is in progress");
+    check(ar_attempt_failed(&ar, 2700) == 0 && ar.state == AR_ST_CANCELED,
+          "reconnect: a canceled in-flight attempt does not schedule another");
+
+    ar_init(&ar, 1);
+    ar_on_session_end(&ar, AR_END_UNEXPECTED, 1, 1000);
+    check(ar_set_enabled(&ar, 0, 1300) == 1 && ar.state == AR_ST_DISABLED && !ar_is_active(&ar),
+          "reconnect: turning the setting off while waiting stops immediately");
+    check(ar_poll(&ar, 999999) == 0, "reconnect: disabled setting cancels the pending wait");
+    check(ar_set_enabled(&ar, 1, 5000) == 0 && ar_poll(&ar, 999999) == 0,
+          "reconnect: re-enabling the setting does not silently resume the old cycle");
+
+    ar_init(&ar, 1);
+    ar_on_session_end(&ar, AR_END_UNEXPECTED, 1, 1000);
+    ar_poll(&ar, 2600);
+    check(ar_set_enabled(&ar, 0, 2700) == 1 && ar.state == AR_ST_DISABLED && !ar_is_active(&ar),
+          "reconnect: turning the setting off while trying cancels");
+    check(ar_attempt_failed(&ar, 2800) == 0 && ar.state == AR_ST_DISABLED,
+          "reconnect: disabled in-flight attempt failure does not continue");
+
+    ar_init(&ar, 1);
+    ar_on_session_end(&ar, AR_END_UNEXPECTED, 1, 1000);
+    check(ar_on_session_end(&ar, AR_END_MANUAL, 1, 1400) == 0 && !ar_is_active(&ar)
+          && ar.state == AR_ST_CANCELED,
+          "reconnect: a manual stop during a retry cycle cancels it");
+}
+
+/* -------------------------------------------------- 07 启动时自动连接一次 */
+static void test_startup_auto_connect(void)
+{
+    Prefs p;
+    StartupPlan plan;
+    StartupOnce once;
+
+    prefs_defaults(&p);
+    wcscpy(p.wifi_host, L"192.168.1.24");
+    wcscpy(p.wifi_port, L"8125");
+    plan = startup_plan(&p, 0);
+    check(plan.kind == STARTUP_PLAN_OFF && !plan.should_attempt,
+          "startup: auto-connect is off by default even with a remembered address");
+
+    p.auto_connect_start = 1;
+    p.wifi_host[0] = 0;
+    plan = startup_plan(&p, 0);
+    check(!plan.should_attempt && (plan.kind == STARTUP_PLAN_NO_TARGET
+          || plan.kind == STARTUP_PLAN_INVALID_WIFI),
+          "startup: enabled with no remembered Wi-Fi address does not attempt");
+    check(plan.note && (has(plan.note, L"手动") || has(plan.note, L"没有记住")),
+          "startup: no remembered target explains that manual input is needed");
+
+    wcscpy(p.wifi_host, L"192.168.1.24");
+    plan = startup_plan(&p, 0);
+    check(plan.kind == STARTUP_PLAN_WIFI && plan.should_attempt
+          && plan.transport == TRANSPORT_MODE_WIFI,
+          "startup: enabled with a remembered Wi-Fi address plans exactly one Wi-Fi attempt");
+
+    wcscpy(p.wifi_port, L"99999");
+    plan = startup_plan(&p, 0);
+    check(plan.kind == STARTUP_PLAN_INVALID_WIFI && !plan.should_attempt,
+          "startup: an invalid remembered Wi-Fi port never attempts");
+
+    prefs_defaults(&p);
+    p.auto_connect_start = 1;
+    p.last_transport = TRANSPORT_MODE_DIRECT;
+    wcscpy(p.direct_group, L"DIRECT-4X-bbbb");
+    plan = startup_plan(&p, 0);
+    check(!plan.should_attempt && plan.kind == STARTUP_PLAN_MANUAL_DIRECT
+          && has(plan.note, L"口令") && has(plan.note, L"手动"),
+          "startup: direct join never attempts automatically because the passphrase is not remembered");
+
+    p.last_transport = TRANSPORT_MODE_USB;
+    plan = startup_plan(&p, 0);
+    check(!plan.should_attempt && plan.kind == STARTUP_PLAN_MANUAL_USB
+          && has(plan.note, L"USB") && has(plan.note, L"手动"),
+          "startup: USB is not remembered as a device and never auto-connects");
+
+    p.last_transport = TRANSPORT_MODE_BLUETOOTH;
+    wcscpy(p.bt_addr, L"AABBCCDDEEFF");
+    plan = startup_plan(&p, 0);
+    check(!plan.should_attempt && plan.kind == STARTUP_PLAN_MANUAL_BLUETOOTH
+          && has(plan.note, L"手动"),
+          "startup: a remembered Bluetooth device that is not currently paired does not attempt");
+    plan = startup_plan(&p, 1);
+    check(plan.should_attempt && plan.kind == STARTUP_PLAN_BLUETOOTH
+          && plan.transport == TRANSPORT_MODE_BLUETOOTH,
+          "startup: a remembered paired Bluetooth device plans exactly one attempt");
+
+    p.last_transport = TRANSPORT_MODE_WIFI;
+    wcscpy(p.wifi_host, L"10.0.0.8");
+    wcscpy(p.wifi_port, L"8125");
+    plan = startup_plan(&p, 0);
+    startup_once_init(&once, &plan);
+    check(startup_once_should_attempt(&once) == 1 && once.attempts == 1,
+          "startup one-shot: the first eligible check allows one attempt");
+    check(startup_once_should_attempt(&once) == 0 && once.attempts == 1,
+          "startup one-shot: a second check never starts another attempt");
+    startup_once_result(&once, 0);
+    check(once.failed && once.done && !once.succeeded && once.attempts == 1,
+          "startup one-shot: failure is recorded and the attempt count stays at one");
+    check(startup_once_should_attempt(&once) == 0 && once.attempts == 1,
+          "startup one-shot: failure stops automatic attempts and returns control to manual");
+
+    startup_once_init(&once, &plan);
+    check(startup_once_should_attempt(&once) == 1, "startup one-shot: success path starts once");
+    startup_once_result(&once, 1);
+    check(once.succeeded && once.done && once.attempts == 1,
+          "startup one-shot: success is recorded with one attempt");
+    check(startup_once_should_attempt(&once) == 0,
+          "startup one-shot: success does not schedule another startup attempt");
+
+    plan.should_attempt = 0;
+    startup_once_init(&once, &plan);
+    check(startup_once_should_attempt(&once) == 0 && once.attempts == 0,
+          "startup one-shot: an ineligible plan never attempts");
+}
+
+/* ------------------------------------------------------ 07 自动重连显示派生 */
+static void test_reconnect_views(void)
+{
+    UiStateInput in = base_input();
+    UiRelayView r;
+    UiPrimaryView pv;
+    UiChannelView cv;
+    UiOutputView ov;
+    UiErrorView ev;
+    UiWifiForm wf = valid_form();
+    UiWifiValidation wv;
+    UiDirectForm df = valid_direct_form();
+    UiDirectAdapter das[5];
+    UiDirectValidation dv;
+
+    validate(wf, &wv);
+    validate_direct(df, das, fill_direct_adapters(das), 0, &dv);
+
+    in.reconnect_active = 1;
+    in.reconnect_trying = 0;
+    in.reconnect_attempt = 2;
+    in.reconnect_total = 3;
+    in.reconnect_remaining_ms = 2300;
+    check(ui_main_state(&in) == UI_MAIN_RECONNECTING,
+          "reconnect view: main state is UI_MAIN_RECONNECTING while waiting");
+    ui_relay_view(&in, &r);
+    check(wcscmp(r.tag, L"自动重连") == 0 && has(r.title, L"连接断了")
+          && has(r.title, L"正在自动重连"),
+          "reconnect view: relay shows the auto-reconnect tag and title");
+    check(wcscmp(r.turn, L"电脑") == 0 && r.neutral,
+          "reconnect view: relay says the computer is taking the next step");
+    check(has(r.next, L"第 2 次") && has(r.next, L"共 3 次")
+          && has(r.next, L"约 3 秒后重试") && has(r.next, L"取消"),
+          "reconnect view: waiting relay shows attempt number, total and a countdown");
+    ui_channel_view(&in, -96.0f, -96.0f, -96.0f, &cv);
+    check(!cv.live && has(cv.note, L"自动重连"),
+          "reconnect view: channel explains readings wait for reconnection");
+    ui_output_view(&in, &ov);
+    check(ov.state == UI_OUT_WAITING_CONNECT && has(ov.note, L"自动重连"),
+          "reconnect view: output says auto-reconnect is in progress instead of writing");
+
+    in.reconnect_trying = 1;
+    in.reconnect_attempt = 1;
+    in.reconnect_remaining_ms = 0;
+    ui_relay_view(&in, &r);
+    check(has(r.next, L"第 1 次") && has(r.next, L"共 3 次")
+          && has(r.next, L"正在尝试") && !has(r.next, L"秒后重试"),
+          "reconnect view: trying relay shows the attempt in progress instead of a countdown");
+    ui_primary_view(&in, &wv, &dv, &pv);
+    check(pv.action == UI_ACT_CANCEL && wcscmp(pv.label, L"取消自动重连") == 0
+          && pv.enabled && has(pv.helper, L"取消"),
+          "reconnect view: the primary action becomes cancel auto-reconnect");
+
+    in = base_input();
+    in.reconnect_active = 1;
+    in.reconnect_attempt = 3;
+    in.reconnect_total = 3;
+    in.reconnect_remaining_ms = 3600;
+    ui_relay_view(&in, &r);
+    check(has(r.next, L"第 3 次") && has(r.next, L"共 3 次")
+          && has(r.next, L"约 4 秒后重试"),
+          "reconnect view: the third wait countdown is shown with the attempt number");
+
+    /* 终态：3 次失败、用户取消、设置关闭、启动自动连接一次失败。 */
+    in = base_input();
+    in.has_error = 1;
+    in.error_kind = UI_ERR_RECONNECT_EXHAUSTED;
+    check(ui_main_state(&in) == UI_MAIN_ERROR, "reconnect view: exhausted is an error state");
+    ui_relay_view(&in, &r);
+    check(wcscmp(r.title, L"自动重连没有成功。") == 0
+          && has(r.next, L"3 次") && has(r.next, L"重新连接")
+          && wcscmp(r.turn, L"你") == 0,
+          "reconnect view: exhausted relay says auto-reconnect failed and points to manual retry");
+    ui_primary_view(&in, &wv, &dv, &pv);
+    check(wcscmp(pv.label, L"重新连接") == 0 && pv.enabled,
+          "reconnect view: exhausted error allows manual reconnect");
+    ui_error_view(&in, &ev);
+    check(has(ev.fact, L"自动重连") && has(ev.next, L"重新连接"),
+          "reconnect view: in-place error explains exhausted auto-reconnect");
+
+    in = base_input();
+    in.has_error = 1;
+    in.error_kind = UI_ERR_RECONNECT_CANCELED;
+    ui_relay_view(&in, &r);
+    check(wcscmp(r.title, L"已取消自动重连。") == 0 && has(r.next, L"重新连接"),
+          "reconnect view: cancel relay says auto-reconnect was canceled and offers manual retry");
+    ui_error_view(&in, &ev);
+    check(has(ev.fact, L"取消") && has(ev.fact, L"自动重连"),
+          "reconnect view: canceled error is explained in place");
+
+    in = base_input();
+    in.has_error = 1;
+    in.error_kind = UI_ERR_RECONNECT_DISABLED;
+    ui_relay_view(&in, &r);
+    check(has(r.title, L"自动重连") && has(r.title, L"关闭") && has(r.next, L"重新连接"),
+          "reconnect view: turning the setting off explains that retries stopped");
+    ui_error_view(&in, &ev);
+    check(has(ev.fact, L"自动重连") && has(ev.next, L"重新连接"),
+          "reconnect view: disabled error is explained in place");
+
+    in = base_input();
+    in.has_error = 1;
+    in.error_kind = UI_ERR_STARTUP_FAILED;
+    ui_relay_view(&in, &r);
+    check(has(r.title, L"启动时") && has(r.title, L"一次") && has(r.next, L"重新连接"),
+          "reconnect view: startup auto-connect failure says it tried once and returned control");
+    ui_error_view(&in, &ev);
+    check(has(ev.fact, L"启动时") && has(ev.next, L"重新连接"),
+          "reconnect view: startup failure is explained in place");
+
+    in = base_input();
+    in.transport = TRANSPORT_MODE_DIRECT;
+    in.has_error = 1;
+    in.error_kind = UI_ERR_RECONNECT_EXHAUSTED;
+    ui_relay_view(&in, &r);
+    check(wcscmp(r.title, L"自动重连没有成功。") == 0 && has(r.next, L"重新连接"),
+          "reconnect view: exhausted auto-reconnect copy applies to wireless direct too");
+    ui_primary_view(&in, &wv, &dv, &pv);
+    check(wcscmp(pv.label, L"重新加入") == 0 && pv.enabled,
+          "reconnect view: wireless direct keeps its rejoin action after exhausted auto-reconnect");
+}
+
+/* ---------------------------------------------------------- 07 设置抽屉视图 */
+static void test_settings_view(void)
+{
+    Prefs p;
+    UiSettingsView s;
+
+    prefs_defaults(&p);
+    ui_settings_view(&p, 0, &s);
+    check(s.auto_reconnect == 0 && s.auto_connect_start == 0,
+          "settings view: both independent automatic switches are shown off by default");
+    check(wcscmp(s.remembered_method, L"Wi-Fi") == 0
+          && wcscmp(s.remembered_target, L"还没有填过") == 0,
+          "settings view: defaults show Wi-Fi with no remembered address");
+    check(has(s.remembered_gain, L"100%") && has(s.remembered_gain, L"0.0 dB")
+          && wcscmp(s.remembered_volume, L"70%") == 0,
+          "settings view: default gain and monitor volume are shown");
+    check(s.clear_enabled && has(s.clear_label, L"清空")
+          && has(s.clear_label, L"连接方式") && has(s.clear_label, L"增益")
+          && has(s.clear_label, L"监听音量"),
+          "settings view: clear-memory entry is available when idle and names what it clears");
+    check(has(s.memory_note, L"不会记住") && has(s.memory_note, L"连接")
+          && has(s.memory_note, L"静音") && has(s.memory_note, L"监听"),
+          "settings view: memory note says connection, mute and monitor state are not remembered");
+    check(has(s.pass_note, L"口令") && has(s.pass_note, L"不另存明文")
+          && has(s.pass_note, L"不写日志") && has(s.pass_note, L"WLAN 配置"),
+          "settings view: passphrase note says only Windows WLAN config holds it and clearing never deletes WLAN profiles");
+    check(wcscmp(s.choice1_title, L"会话中断后自动重连") == 0
+          && has(s.choice1_desc, L"最多 3 次") && has(s.choice1_desc, L"取消")
+          && has(s.choice1_desc, L"手动断开"),
+          "settings view: auto-reconnect description states limit, cancel and manual-disconnect boundary");
+    check(wcscmp(s.choice2_title, L"启动时自动连接上次设备") == 0
+          && has(s.choice2_desc, L"只尝试一次") && has(s.choice2_desc, L"不会自动开启本机监听"),
+          "settings view: startup auto-connect description states one attempt and no auto monitor");
+    check(has(s.startup_note, L"不会自动打开本机监听")
+          && has(s.startup_note, L"口令") && has(s.startup_note, L"USB"),
+          "settings view: startup note says nothing starts listening and direct passphrase/USB are not saved");
+
+    p.auto_reconnect = 1;
+    p.auto_connect_start = 1;
+    p.last_transport = TRANSPORT_MODE_WIFI;
+    wcscpy(p.wifi_host, L"192.168.1.24");
+    wcscpy(p.wifi_port, L"8125");
+    p.gain_db10 = 95;
+    p.gain_ext = 1;
+    p.monitor_volume = 55;
+    ui_settings_view(&p, 0, &s);
+    check(s.auto_reconnect == 1 && s.auto_connect_start == 1,
+          "settings view: switch states mirror remembered preferences");
+    check(wcscmp(s.remembered_method, L"Wi-Fi") == 0
+          && wcscmp(s.remembered_target, L"192.168.1.24:8125") == 0
+          && has(s.remembered_gain, L"dB") && wcscmp(s.remembered_volume, L"55%") == 0,
+          "settings view: Wi-Fi address and port, gain and monitor volume are summarized");
+
+    p.last_transport = TRANSPORT_MODE_DIRECT;
+    wcscpy(p.direct_group, L"DIRECT-4X-bbbb");
+    ui_settings_view(&p, 0, &s);
+    check(wcscmp(s.remembered_method, L"无线直连") == 0
+          && wcscmp(s.remembered_target, L"DIRECT-4X-bbbb") == 0,
+          "settings view: direct join summarizes only the group name hint");
+
+    p.last_transport = TRANSPORT_MODE_BLUETOOTH;
+    wcscpy(p.bt_addr, L"AABBCCDDEEFF");
+    wcscpy(p.bt_name, L"Pixel 9");
+    ui_settings_view(&p, 0, &s);
+    check(wcscmp(s.remembered_method, L"蓝牙") == 0
+          && wcscmp(s.remembered_target, L"Pixel 9") == 0,
+          "settings view: Bluetooth summarizes the remembered device name");
+
+    p.last_transport = TRANSPORT_MODE_USB;
+    ui_settings_view(&p, 0, &s);
+    check(wcscmp(s.remembered_method, L"USB") == 0
+          && has(s.remembered_target, L"USB") && has(s.remembered_target, L"不单独记住"),
+          "settings view: USB says devices are not separately remembered");
+
+    ui_settings_view(&p, 1, &s);
+    check(!s.clear_enabled && has(s.clear_guard, L"先断开") && has(s.clear_guard, L"取消"),
+          "settings view: clearing memory is unavailable while connecting or reconnecting");
+}
+
 /* ---------------------------------------------------------------- 排查：事件 / 快照 / 复制诊断 */
 static int ts_looks_valid(const wchar_t *ts)
 {
@@ -2045,6 +2562,11 @@ int main(void)
     test_output();
     printf("\n== ui_model: local monitor / monitor lab ==\n");
     test_monitor();
+    test_prefs();
+    test_auto_reconnect();
+    test_startup_auto_connect();
+    test_reconnect_views();
+    test_settings_view();
     printf("\n== ui_diag: event log / snapshot / diagnostics ==\n");
     test_diag_log_append();
     test_diag_log_pause_clear_copy();

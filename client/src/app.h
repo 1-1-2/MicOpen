@@ -16,6 +16,8 @@
 #include <stdint.h>
 #include "transport.h"
 #include "monitor.h"
+#include "prefs.h"
+#include "auto_reconnect.h"
 
 /* ------------------------------------------------------------------ 版本 */
 /* 产品名统一 MicLink（D-01：截图不得出现任何参照产品名）。
@@ -324,6 +326,7 @@ void singleinst_shutdown(void);
 typedef struct {
     const wchar_t *host_pos;  /* --host 的原始（宽字符）值 */
     int         transport;
+    int         transport_set; /* 1 = 命令行显式给出了连接方式（或旧的 Wi-Fi 地址简写） */
     int         port;         /* --port，默认 8125 */
     int         media_port;   /* --media-port，0 = 随机分配（默认） */
     int         rate;         /* --rate 48000/16000/8000 → rate_idx 2/1/0 */
@@ -399,7 +402,11 @@ typedef struct {
     int   mute;                /* 本地静音（eng_set_mute 真实生效） */
     int   advanced_open;       /* Wi-Fi「更多连接设置」展开 */
     int   error;               /* 1 = 最近一次连接失败，尚未被修改/重试清除 */
+    int   error_kind;          /* UiErrorKind（0 = 普通错误） */
     int   diag_open;           /* 底部「排查」抽屉打开 */
+    int   settings_open;       /* 标题栏「设置」抽屉打开 */
+    int   settings_scroll;     /* 设置抽屉滚动偏移（设备像素） */
+    int   drag_set_scroll;     /* 正在拖动设置抽屉滚动条 */
     wchar_t form_host[256];    /* Wi-Fi 表单值（EDIT 控件的同源快照） */
     wchar_t form_port[32];
     wchar_t form_media[32];
@@ -421,6 +428,8 @@ typedef struct {
     wchar_t form_usb_serial[UI_USB_SERIAL_MAX]; /* 多台时选中的序列号 */
     int   usb_help_open;           /* USB「怎么准备 ADB」展开 */
     int   stat_half;           /* 500ms 节拍计数 */
+    Prefs prefs;               /* 记住的非敏感偏好（地址/设备提示、增益、监听音量、两个自动开关） */
+    AutoReconnect rc;          /* 会话意外中断后的有限自动重连状态机 */
     LogLine logs[LOG_LINES];
     int   log_head, log_count;
     EngineStats st;            /* 每帧快照（电平/环形/横条用） */
@@ -457,7 +466,13 @@ enum {
     ID_USB_RECHECK = ID_BT_DEV0 + UI_BT_MAX_PAIRED,
     ID_USB_HELP,
     ID_USB_DEV0,               /* +0..+UI_USB_MAX_DEVICES-1：多台设备行 */
-    ID_MAX_ = ID_USB_DEV0 + UI_USB_MAX_DEVICES
+    ID_MAX_ = ID_USB_DEV0 + UI_USB_MAX_DEVICES,
+    ID_SETTINGS,               /* 标题栏「设置」按钮 */
+    ID_SETTINGS_CLOSE,
+    ID_SET_AUTORECONNECT,      /* 设置：会话中断后自动重连 */
+    ID_SET_AUTOCONNECT,        /* 设置：启动时自动连接上次设备 */
+    ID_SET_CLEAR,              /* 设置：清空已记住的内容 */
+    ID_SETTINGS_SCROLL         /* 设置抽屉滚动条 */
 };
 
 /* 界面模块（详见各 .h） */

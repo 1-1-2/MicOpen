@@ -652,13 +652,17 @@ void ui_draw_titlebar(HDC dc)
         int mw = ui_measure_text(mid, midf);
         int mx = (g_ui.w - mw) / 2;
         if (mx < x + sd(54)) mx = x + sd(54);
-        if (mx + mw > g_lo.btn_theme.left - sd(12)) mx = g_lo.btn_theme.left - sd(12) - mw;
+        if (mx + mw > g_lo.btn_settings.left - sd(12)) mx = g_lo.btn_settings.left - sd(12) - mw;
         if (mx > x + sd(46))
             ui_text(dc, (RECT){ mx, 0, mx + mw + sd(4), th }, mid, midf, g_th.title_dim,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
 
-    /* 外观切换：一个按钮循环日间/夜间 */
+    /* 设置抽屉 + 外观切换：一个按钮循环日间/夜间 */
+    if (g_ui.hover == ID_SETTINGS)
+        ui_fill_round(dc, g_lo.btn_settings, sd(5), g_th.bar_line, 255);
+    ui_text(dc, g_lo.btn_settings, L"设置", tf, g_th.title_fg,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     if (g_ui.hover == ID_THEME)
         ui_fill_round(dc, g_lo.btn_theme, sd(5), g_th.bar_line, 255);
     ui_text(dc, g_lo.btn_theme, g_ui.dark ? L"外观 · 夜间" : L"外观 · 日间", tf,
@@ -692,6 +696,7 @@ static const wchar_t *link_short_tag(UiMainState s)
     case UI_MAIN_RECEIVING: case UI_MAIN_LOCAL_MUTED: return L"接收中";
     case UI_MAIN_ERROR: return L"错误";
     case UI_MAIN_DRIVER_NOT_READY: return L"未就绪";
+    case UI_MAIN_RECONNECTING: return L"自动重连";
     default: return L"未连接";
     }
 }
@@ -857,8 +862,8 @@ static void draw_method_tabs(HDC dc, int in_l, int in_r, int top, int h)
     for (i = 0; i < 4; i++) {
         RECT cell = { in_l + i * cw, top, in_l + (i + 1) * cw, top + sd(36) };
         int active = (g_ui.transport == i);
-        int en = !g_ui.running || active;
-        int hov = (g_ui.hover == ID_TRANS0 + i) && !active && !g_ui.running;
+        int en = !ui_session_locked() || active;
+        int hov = (g_ui.hover == ID_TRANS0 + i) && !active && !ui_session_locked();
         if (active) ui_fill_round(dc, cell, 0, g_th.paper, 255);
         else if (hov) ui_fill_round(dc, cell, 0, g_th.paper_low, 255);
         if (active)
@@ -1140,7 +1145,7 @@ void ui_draw_access(HDC dc)
     dy += sd(36) + sd(12);
 
     if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
-        if (g_ui.running) {
+        if (ui_session_locked()) {
             draw_direct_lock_summary(dc, in_l, in_r, dy, st.direct_local_ipv4);
             dy += sd(150) + sd(6);
             ui_text(dc, (RECT){ in_l, dy, in_r, dy + sd(22) }, L"输入已锁定，断开或取消后可以修改。",
@@ -1263,7 +1268,7 @@ void ui_draw_access(HDC dc)
                 dy += h + sd(6);
             }
         }
-    } else if (g_ui.running) {
+    } else if (ui_session_locked()) {
         if (g_ui.transport == TRANSPORT_MODE_WIFI) {
             draw_lock_summary(dc, in_l, in_r, dy);
             dy += sd(150) + sd(6);
@@ -1383,7 +1388,15 @@ void ui_draw_access(HDC dc)
             UiErrorCopy ec;
             RECT box = { in_l, dy, in_r, dy + sd(150) };
             wchar_t nextline[320];
-            ui_direct_error_view(g_ui.direct_error, &ec);
+            if (g_ui.error_kind) {
+                UiErrorView evx;
+                ui_current_error_view(&evx);
+                wcsncpy(ec.fact, evx.fact, 191); ec.fact[191] = 0;
+                wcsncpy(ec.cause, evx.cause, 191); ec.cause[191] = 0;
+                wcsncpy(ec.next, evx.next, 223); ec.next[223] = 0;
+            } else {
+                ui_direct_error_view(g_ui.direct_error, &ec);
+            }
             ui_fill_round(dc, box, sd(4), g_th.bad_bg, 255);
             ui_fill_round(dc, (RECT){ in_l, dy, in_l + sd(2), dy + sd(150) }, 0, g_th.bad, 255);
             ui_text(dc, (RECT){ tx, dy + sd(6), in_r - sd(8), dy + sd(28) }, ec.fact,
@@ -2022,6 +2035,117 @@ void ui_draw_toast(HDC dc)
             g_th.bar_fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
+/* ---------------------------------------------------------------- 设置抽屉 */
+void ui_draw_settings(HDC dc)
+{
+    RECT p = g_lo.set_panel;
+    UiSettingsView sv;
+    HFONT body, body_b, head, cap;
+    int saved;
+    int i;
+    if (!g_ui.settings_open) return;
+    body = ui_font(14, FW_NORMAL, 0);
+    body_b = ui_font(14, FW_SEMIBOLD, 0);
+    head = ui_font(16, FW_SEMIBOLD, 0);
+    cap = ui_font(12, FW_NORMAL, 0);
+    ui_settings_view(&g_ui.prefs, ui_session_locked(), &sv);
+
+    /* 抽屉背后压一层墨色薄幕，背景仍可辨认但明确不可操作。 */
+    {
+        RECT full = { 0, 0, g_ui.w, g_ui.h };
+        ui_fill_round(dc, full, 0, RGB(0, 0, 0), 70);
+    }
+    ui_fill_round(dc, p, sd(8), g_th.paper_hi, 255);
+    ui_stroke_round(dc, p, sd(8), g_th.line_2, 255, 1);
+
+    ui_text(dc, (RECT){ p.left + sd(22), p.top + sd(8), p.right - sd(84), p.top + sd(24) },
+            L"设置", cap, g_th.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    ui_text(dc, (RECT){ p.left + sd(22), p.top + sd(22), p.right - sd(84), p.top + sd(48) },
+            L"让它记住该记住的", ui_font(20, FW_SEMIBOLD, 0), g_th.ink,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    if (g_ui.hover == ID_SETTINGS_CLOSE)
+        ui_fill_round(dc, g_lo.set_close, sd(4), g_th.paper_low, 255);
+    ui_text(dc, g_lo.set_close, L"关闭", body, g_th.ink_2,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    ui_fill_round(dc, (RECT){ p.left, g_lo.set_body.top - sd(4), p.right, g_lo.set_body.top - sd(3) },
+                  0, g_th.line, 255);
+
+    saved = SaveDC(dc);
+    IntersectClipRect(dc, g_lo.set_body.left, g_lo.set_body.top,
+                      g_lo.set_body.right, g_lo.set_body.bottom);
+
+    /* 1. 记住的配置 */
+    ui_text(dc, g_lo.set_h_remember, L"记住的配置", head, g_th.ink,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    ui_text(dc, g_lo.set_h_remember, L"只恢复填写，不会自动开始", cap, g_th.ink_3,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    {
+        const wchar_t *labels[4] = { L"上次的连接方式", L"地址 / 设备", L"本地增益", L"监听音量" };
+        const wchar_t *values[4] = { sv.remembered_method, sv.remembered_target,
+                                     sv.remembered_gain, sv.remembered_volume };
+        for (i = 0; i < 4; i++) {
+            RECT r = g_lo.set_rows[i];
+            ui_text(dc, (RECT){ r.left, r.top, r.left + sd(150), r.bottom }, labels[i],
+                    body, g_th.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            ui_text(dc, (RECT){ r.left + sd(150), r.top, r.right, r.bottom }, values[i],
+                    body_b, g_th.ink, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            ui_fill_round(dc, (RECT){ r.left, r.bottom - 1, r.right, r.bottom }, 0, g_th.line, 255);
+        }
+    }
+    ui_text(dc, g_lo.set_memory_note, sv.memory_note, body, g_th.ink_2,
+            DT_LEFT | DT_TOP | DT_WORDBREAK);
+    ui_text(dc, g_lo.set_pass_note, sv.pass_note, body, g_th.ink_3,
+            DT_LEFT | DT_TOP | DT_WORDBREAK);
+    draw_button04(dc, g_lo.set_clear, sv.clear_label, BTN04_SECONDARY, sv.clear_enabled,
+                  g_ui.hover == ID_SET_CLEAR, 14);
+    if (sv.clear_guard[0])
+        ui_text(dc, g_lo.set_clear_guard, sv.clear_guard, body, g_th.clay_ink,
+                DT_LEFT | DT_TOP | DT_WORDBREAK);
+
+    /* 2. 两个独立的选择 */
+    ui_text(dc, g_lo.set_h_choices, L"两个独立的选择", head, g_th.ink,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    ui_text(dc, g_lo.set_h_choices, L"默认都关", cap, g_th.ink_3,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    draw_toggle04(dc, g_lo.set_sw1, sv.auto_reconnect, g_ui.hover == ID_SET_AUTORECONNECT);
+    ui_text(dc, (RECT){ g_lo.set_txt1.left, g_lo.set_txt1.top,
+                        g_lo.set_txt1.right, g_lo.set_txt1.top + sd(24) },
+            sv.choice1_title, body_b, g_th.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    ui_text(dc, (RECT){ g_lo.set_txt1.left, g_lo.set_txt1.top + sd(24),
+                        g_lo.set_txt1.right, g_lo.set_txt1.bottom },
+            sv.choice1_desc, body, g_th.ink_2, DT_LEFT | DT_TOP | DT_WORDBREAK);
+    draw_toggle04(dc, g_lo.set_sw2, sv.auto_connect_start, g_ui.hover == ID_SET_AUTOCONNECT);
+    ui_text(dc, (RECT){ g_lo.set_txt2.left, g_lo.set_txt2.top,
+                        g_lo.set_txt2.right, g_lo.set_txt2.top + sd(24) },
+            sv.choice2_title, body_b, g_th.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    ui_text(dc, (RECT){ g_lo.set_txt2.left, g_lo.set_txt2.top + sd(24),
+                        g_lo.set_txt2.right, g_lo.set_txt2.bottom },
+            sv.choice2_desc, body, g_th.ink_2, DT_LEFT | DT_TOP | DT_WORDBREAK);
+
+    /* 3. 启动的时候 */
+    ui_text(dc, g_lo.set_h_startup, sv.startup_title, head, g_th.ink,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    ui_text(dc, g_lo.set_startup_note, sv.startup_note, body, g_th.ink_3,
+            DT_LEFT | DT_TOP | DT_WORDBREAK);
+
+    RestoreDC(dc, saved);
+
+    if (g_lo.set_max_scroll > 0 && !IsRectEmpty(&g_lo.set_scroll_track)) {
+        RECT t = g_lo.set_scroll_track;
+        int tht = t.bottom - t.top;
+        int body_h = g_lo.set_body.bottom - g_lo.set_body.top;
+        int thumb_h = tht * body_h / (g_lo.set_content_h ? g_lo.set_content_h : 1);
+        int ty;
+        RECT th;
+        if (thumb_h < sd(30)) thumb_h = sd(30);
+        if (thumb_h > tht) thumb_h = tht;
+        ty = t.top + (tht - thumb_h) * g_lo.set_scroll_pos / (g_lo.set_max_scroll ? g_lo.set_max_scroll : 1);
+        ui_fill_round(dc, t, sd(2), g_th.line, 255);
+        SetRect(&th, t.left, ty, t.right, ty + thumb_h);
+        ui_fill_round(dc, th, sd(2), g_th.ink_3, 255);
+    }
+}
+
 /* ---------------------------------------------------------------- 整窗 */
 void ui_draw_all(HDC dc)
 {
@@ -2055,6 +2179,7 @@ void ui_draw_all(HDC dc)
     ui_draw_scrollbars(dc);
     ui_draw_footer(dc);
     ui_draw_diag(dc);
+    ui_draw_settings(dc);
     ui_draw_toast(dc);
 }
 

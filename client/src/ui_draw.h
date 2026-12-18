@@ -76,6 +76,7 @@ void  ui_draw_output(HDC dc);
 void  ui_draw_footer(HDC dc);
 void  ui_draw_scrollbars(HDC dc);
 void  ui_draw_diag(HDC dc);
+void  ui_draw_settings(HDC dc);
 void  ui_draw_toast(HDC dc);
 
 /* 操作反馈（复制成功/失败、清空等）：短暂显示在底部会话条上方。 */

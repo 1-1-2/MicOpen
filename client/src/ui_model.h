@@ -10,6 +10,7 @@
 
 #include "app.h"
 #include "join_session.h"
+#include "prefs.h"
 
 /* 主状态（04 顶部接力句与输出卡共用这一份分类） */
 typedef enum {
@@ -19,8 +20,18 @@ typedef enum {
     UI_MAIN_RECEIVING,
     UI_MAIN_LOCAL_MUTED,
     UI_MAIN_ERROR,
-    UI_MAIN_DRIVER_NOT_READY
+    UI_MAIN_DRIVER_NOT_READY,
+    UI_MAIN_RECONNECTING
 } UiMainState;
+
+/* 错误态的具体来源；UI_ERR_NONE 保持原有通用错误文案。 */
+typedef enum {
+    UI_ERR_NONE = 0,
+    UI_ERR_RECONNECT_EXHAUSTED,
+    UI_ERR_RECONNECT_CANCELED,
+    UI_ERR_RECONNECT_DISABLED,
+    UI_ERR_STARTUP_FAILED
+} UiErrorKind;
 
 typedef enum {
     UI_ACT_CONNECT = 0,
@@ -77,6 +88,13 @@ typedef struct {
     int direct_phase;              /* MIC_JOIN_SESSION_*（仅无线直连；其它方式为 0） */
     int direct_canceled;           /* 上一次加入被用户取消 */
     char direct_local_ipv4[16];    /* 本次加入得到的 P2P 本机地址（未知为空） */
+    /* 07：自动重连投影（由 AutoReconnect 状态机 + 时钟算出，只供显示） */
+    int error_kind;                /* UiErrorKind */
+    int reconnect_active;          /* WAITING 或 TRYING */
+    int reconnect_trying;          /* 1 = 某次尝试进行中 */
+    int reconnect_attempt;         /* 1..3 */
+    int reconnect_total;           /* 共 3 次 */
+    int reconnect_remaining_ms;    /* 等待倒计时剩余毫秒（仅 WAITING） */
 } UiStateInput;
 
 typedef struct {
@@ -279,6 +297,27 @@ typedef struct {
     wchar_t effect[256];            /* 处理模块的选择 / 可用性 / 实际效果状态 */
 } UiMonitorView;
 
+/* 设置抽屉的显示派生（只读投影 Prefs + 当前是否被会话锁住）。 */
+typedef struct {
+    wchar_t remembered_method[32];
+    wchar_t remembered_target[256];
+    wchar_t remembered_gain[64];
+    wchar_t remembered_volume[32];
+    int auto_reconnect;
+    int auto_connect_start;
+    int clear_enabled;
+    wchar_t clear_label[128];
+    wchar_t clear_guard[192];
+    wchar_t memory_note[384];
+    wchar_t pass_note[384];
+    wchar_t choice1_title[64];
+    wchar_t choice1_desc[384];
+    wchar_t choice2_title[64];
+    wchar_t choice2_desc[384];
+    wchar_t startup_title[64];
+    wchar_t startup_note[384];
+} UiSettingsView;
+
 void ui_wifi_validate(const UiWifiForm *form, UiWifiValidation *out);
 void ui_direct_validate(const UiDirectForm *form, const UiDirectAdapter *adapters,
                         int count, int selected, UiDirectValidation *out);
@@ -313,6 +352,7 @@ void ui_channel_view(const UiStateInput *in, float phone_db, float signal_db,
                      float peak_db, UiChannelView *out);
 void ui_output_view(const UiStateInput *in, UiOutputView *out);
 void ui_monitor_view(const UiStateInput *in, const MonitorStatus *mon, UiMonitorView *out);
+void ui_settings_view(const Prefs *prefs, int locked, UiSettingsView *out);
 void ui_phone_vol_text(int vol, wchar_t *out, int cap);
 
 const wchar_t *ui_method_label(int transport);

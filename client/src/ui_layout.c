@@ -100,6 +100,13 @@ static void layout_once(void)
             int tw = (tw1 > tw2 ? tw1 : tw2) + sd(28);
             g_lo.btn_theme = (RECT){ g_lo.btn_min.left - sd(12) - tw, (title_h - sd(28)) / 2,
                                      g_lo.btn_min.left - sd(12), (title_h + sd(28)) / 2 };
+            {
+                int sw = ui_measure_text(L"设置", ui_font(14, FW_NORMAL, 0)) + sd(28);
+                g_lo.btn_settings = (RECT){ g_lo.btn_theme.left - sd(8) - sw,
+                                            (title_h - sd(28)) / 2,
+                                            g_lo.btn_theme.left - sd(8),
+                                            (title_h + sd(28)) / 2 };
+            }
         }
     }
     g_lo.relay = (RECT){ 0, title_h, g_ui.w, title_h + relay_h };
@@ -144,7 +151,7 @@ static void layout_once(void)
         dy += sd(36) + sd(12);
 
         if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
-            if (!g_ui.running) {
+            if (!ui_session_locked()) {
                 /* 组名 */
                 dy += sd(22);
                 g_lo.ed_ssid = R4(in_l, dy, in_r, dy + sd(38));
@@ -192,7 +199,7 @@ static void layout_once(void)
                 /* 连接期间只读摘要（4 行，与 Wi-Fi 摘要同高） */
                 dy += sd(150) + sd(6) + sd(22) + sd(4);
             }
-        } else if (g_ui.running) {
+        } else if (ui_session_locked()) {
             if (g_ui.transport == TRANSPORT_MODE_WIFI) {
                 dy += sd(150) + sd(6) + sd(22) + sd(4);
             } else {
@@ -507,12 +514,125 @@ static void layout_once(void)
         g_lo.log_body   = (RECT){ dx0 + sd(14), by + sd(38), dx1 - sd(20), db - sd(34) };
         g_lo.log_track  = (RECT){ dx1 - sd(14), by + sd(42), dx1 - sd(8), db - sd(40) };
     }
+
+    /* ---------------- 设置抽屉几何（可滚动） ---------------- */
+    if (g_ui.settings_open) {
+        UiSettingsView sv;
+        int dw = sd(620), dx0, dx1, dt = title_h, db = g_ui.h - footer_h;
+        int sp = sd(22), scroll = g_ui.settings_scroll;
+        int l, r, inner, cy, body_top, i;
+
+        ui_settings_view(&g_ui.prefs, ui_session_locked(), &sv);
+        if (dw > g_ui.w - sd(24)) dw = g_ui.w - sd(24);
+        if (dw < sd(360)) dw = g_ui.w - sd(16);
+        dx1 = g_ui.w - sd(16);
+        dx0 = dx1 - dw;
+        if (dx0 < sd(8)) dx0 = sd(8);
+        g_lo.set_panel = (RECT){ dx0, dt, dx1, db };
+        g_lo.set_close = (RECT){ dx1 - sd(72), dt + sd(10), dx1 - sd(16), dt + sd(38) };
+        l = dx0 + sp;
+        r = dx1 - sp;
+        inner = r - l;
+        body_top = dt + sd(54);
+        g_lo.set_body = (RECT){ dx0 + sd(8), body_top, dx1 - sd(8), db - sd(8) };
+        cy = body_top - scroll;
+
+        g_lo.set_h_remember = (RECT){ l, cy, r, cy + sd(24) };
+        cy += sd(28);
+        for (i = 0; i < 4; i++) {
+            g_lo.set_rows[i] = (RECT){ l, cy, r, cy + sd(28) };
+            cy += sd(28);
+        }
+        cy += sd(4);
+        {
+            int h = ui_text_wrap_h(sv.memory_note, inner, 14, FW_NORMAL, 0);
+            g_lo.set_memory_note = (RECT){ l, cy, r, cy + h };
+            cy += h + sd(2);
+            h = ui_text_wrap_h(sv.pass_note, inner, 14, FW_NORMAL, 0);
+            g_lo.set_pass_note = (RECT){ l, cy, r, cy + h };
+            cy += h + sd(10);
+        }
+        {
+            int bw = ui_measure_text(sv.clear_label, ui_font(14, FW_SEMIBOLD, 0)) + sd(30);
+            if (bw > inner) bw = inner;
+            g_lo.set_clear = (RECT){ l, cy, l + bw, cy + sd(34) };
+            cy += sd(34) + sd(4);
+            if (sv.clear_guard[0]) {
+                int gh = ui_text_wrap_h(sv.clear_guard, inner, 14, FW_NORMAL, 0);
+                g_lo.set_clear_guard = (RECT){ l, cy, r, cy + gh };
+                cy += gh + sd(4);
+            }
+            cy += sd(14);
+        }
+        g_lo.set_h_choices = (RECT){ l, cy, r, cy + sd(24) };
+        cy += sd(30);
+        {
+            int tx0 = l + sd(56), tw = r - tx0;
+            int dh = ui_text_wrap_h(sv.choice1_desc, tw, 14, FW_NORMAL, 0);
+            int rh = sd(22) + sd(2) + dh + sd(12);
+            g_lo.set_choice1 = (RECT){ l, cy, r, cy + rh };
+            g_lo.set_sw1 = (RECT){ l, cy + sd(3), l + sd(44), cy + sd(3) + sd(26) };
+            g_lo.set_txt1 = (RECT){ tx0, cy, r, cy + rh };
+            cy += rh + sd(4);
+        }
+        {
+            int tx0 = l + sd(56), tw = r - tx0;
+            int dh = ui_text_wrap_h(sv.choice2_desc, tw, 14, FW_NORMAL, 0);
+            int rh = sd(22) + sd(2) + dh + sd(12);
+            g_lo.set_choice2 = (RECT){ l, cy, r, cy + rh };
+            g_lo.set_sw2 = (RECT){ l, cy + sd(3), l + sd(44), cy + sd(3) + sd(26) };
+            g_lo.set_txt2 = (RECT){ tx0, cy, r, cy + rh };
+            cy += rh + sd(6);
+        }
+        cy += sd(10);
+        g_lo.set_h_startup = (RECT){ l, cy, r, cy + sd(24) };
+        cy += sd(30);
+        {
+            int h = ui_text_wrap_h(sv.startup_note, inner, 14, FW_NORMAL, 0);
+            g_lo.set_startup_note = (RECT){ l, cy, r, cy + h };
+            cy += h + sd(8);
+        }
+        g_lo.set_content_h = (cy + scroll) - body_top;
+        {
+            int body_h = g_lo.set_body.bottom - g_lo.set_body.top;
+            int max_scroll = g_lo.set_content_h - body_h + sd(6);
+            if (max_scroll < 0) max_scroll = 0;
+            g_lo.set_max_scroll = max_scroll;
+            if (g_ui.settings_scroll > max_scroll) g_ui.settings_scroll = max_scroll;
+            if (g_ui.settings_scroll < 0) g_ui.settings_scroll = 0;
+            g_lo.set_scroll_pos = g_ui.settings_scroll;
+            if (max_scroll > 0) {
+                g_lo.set_scroll_track = (RECT){ dx1 - sd(10), body_top + sd(2),
+                                                dx1 - sd(5), db - sd(14) };
+            }
+        }
+    }
 }
 
 int ui_hit_test(int x, int y)
 {
     POINT p = { x, y };
     int i;
+
+    if (g_ui.settings_open) {
+        if (PtInRect(&g_lo.set_close, p)) return ID_SETTINGS_CLOSE;
+        if (!PtInRect(&g_lo.set_panel, p)) return ID_SETTINGS_CLOSE;
+        if (PtInRect(&g_lo.set_body, p)) {
+            if (!IsRectEmpty(&g_lo.set_scroll_track)) {
+                RECT s = g_lo.set_scroll_track;
+                InflateRect(&s, sd(7), 0);
+                if (PtInRect(&s, p)) return ID_SETTINGS_SCROLL;
+            }
+            if (!ui_session_locked() && PtInRect(&g_lo.set_clear, p))
+                return ID_SET_CLEAR;
+            if (PtInRect(&g_lo.set_choice1, p) || PtInRect(&g_lo.set_sw1, p))
+                return ID_SET_AUTORECONNECT;
+            if (PtInRect(&g_lo.set_choice2, p) || PtInRect(&g_lo.set_sw2, p))
+                return ID_SET_AUTOCONNECT;
+            return ID_NONE;
+        }
+        return ID_NONE;
+    }
 
     if (g_ui.diag_open) {
         if (PtInRect(&g_lo.diag_close, p)) return ID_DIAG_CLOSE;
@@ -530,6 +650,7 @@ int ui_hit_test(int x, int y)
     if (PtInRect(&g_lo.btn_max, p)) return ID_MAX;
     if (PtInRect(&g_lo.btn_min, p)) return ID_MIN;
     if (PtInRect(&g_lo.btn_theme, p)) return ID_THEME;
+    if (PtInRect(&g_lo.btn_settings, p)) return ID_SETTINGS;
     if (PtInRect(&g_lo.btn_copy_diag, p)) return ID_COPYDIAG;
     if (PtInRect(&g_lo.btn_diag, p)) return ID_DIAG;
 
@@ -548,7 +669,7 @@ int ui_hit_test(int x, int y)
     if (PtInRect(&g_lo.sw_gainext, p)) return ID_GAINEXT;
     if (g_ui.running && g_ui.st.state == ST_STREAMING && PtInRect(&g_lo.sw_mute, p)) return ID_MUTE;
 
-    if (!g_ui.running) {
+    if (!ui_session_locked()) {
         if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
             if (!IsRectEmpty(&g_lo.btn_pass) && PtInRect(&g_lo.btn_pass, p))
                 return ID_PASS_TOGGLE;

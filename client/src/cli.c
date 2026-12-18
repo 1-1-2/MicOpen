@@ -229,7 +229,11 @@ int cli_parse(CliArgs *a, int argc, wchar_t **argv)
     for (i = 1; i < argc; i++) {
         const wchar_t *s = argv[i];
         if (s[0] != L'-' && s[0] != L'/') {
-            if (pos == 0) { a->host_pos = s; pos = 1; }
+            if (pos == 0) {
+                a->host_pos = s;
+                pos = 1;
+                if (!a->transport_set) { a->transport = 0; a->transport_set = 1; }
+            }
             else if (pos == 1) {
                 /* 位置参数简写 <host> <port>：同样走统一校验，
                  * 不再 parse_int 失败就静默 8125（D-01）。 */
@@ -244,6 +248,7 @@ int cli_parse(CliArgs *a, int argc, wchar_t **argv)
                 }
                 a->port = v;
                 pos = 2;
+                if (!a->transport_set) { a->transport = 0; a->transport_set = 1; }
             }
             continue;
         }
@@ -270,11 +275,14 @@ int cli_parse(CliArgs *a, int argc, wchar_t **argv)
             else if (!_wcsicmp(t,L"usb")) a->transport=3;
             else if (!_wcsicmp(t,L"tcp")) a->transport=4;
             else { g_parse_err="未知传输方式"; return 0; }
+            a->transport_set = 1;
             continue;
         }
         if (!_wcsicmp(s, L"host")) {
             if (!need_value(argc, argv, i)) return 0;
-            a->host_pos = argv[++i]; continue;
+            a->host_pos = argv[++i];
+            if (!a->transport_set) { a->transport = 0; a->transport_set = 1; }
+            continue;
         }
         if (!_wcsicmp(s, L"port")) {
             int v = 0, r;
@@ -615,10 +623,10 @@ int cli_run(CliArgs *a)
 
 void cli_apply_to_ui(const CliArgs *a)
 {
-    g_ui.transport = a->transport;
+    if (a->transport_set) g_ui.transport = a->transport;
     if (a->host_pos) SetWindowTextW(g_ui.edit_host, a->host_pos);
-    if (a->transport == 1) SetWindowTextW(g_ui.edit_host, L"");
-    SendMessageW(g_ui.edit_host, EM_SETREADONLY, a->transport == 1, 0);
+    if (a->transport_set && a->transport == 1) SetWindowTextW(g_ui.edit_host, L"");
+    SendMessageW(g_ui.edit_host, EM_SETREADONLY, g_ui.transport == 1, 0);
     if (a->media_port > 0 && g_ui.edit_media) {
         wchar_t buf[16];
         _snwprintf(buf, 16, L"%d", a->media_port);

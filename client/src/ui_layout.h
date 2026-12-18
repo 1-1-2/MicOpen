@@ -18,7 +18,7 @@
 
 typedef struct {
     RECT title;
-    RECT btn_min, btn_max, btn_close, btn_theme;
+    RECT btn_min, btn_max, btn_close, btn_theme, btn_settings;
     RECT relay;
     RECT console_clip;          /* 控制台可视区（客户区坐标） */
     RECT col_access, col_channel, col_output;
@@ -75,6 +75,15 @@ typedef struct {
     /* 排查抽屉（仅 diag_open 时有效） */
     RECT diag_panel, diag_close, diag_pause, diag_copy, diag_clear;
     RECT log_body, log_track;
+
+    /* 设置抽屉（仅 settings_open 时有效；覆盖标题条下方到会话条上方） */
+    RECT set_panel, set_body, set_close;
+    RECT set_h_remember, set_rows[4], set_memory_note, set_pass_note;
+    RECT set_clear, set_clear_guard;
+    RECT set_h_choices, set_choice1, set_sw1, set_txt1, set_choice2, set_sw2, set_txt2;
+    RECT set_h_startup, set_startup_note;
+    RECT set_scroll_track;
+    int  set_content_h, set_max_scroll, set_scroll_pos;
 } UiLayout;
 
 extern UiLayout g_lo;
@@ -99,5 +108,7 @@ void ui_current_bt_view(UiBluetoothView *out);
 void ui_current_usb_view(UiUsbView *out);
 void ui_current_error_view(UiErrorView *out);
 int  ui_current_lock_summary(UiSummaryRow *rows, int capacity);
+/* 清空记忆 / 自动重连设置是否被进行中的会话或重连锁住（main.c 实现）。 */
+int  ui_session_locked(void);
 
 #endif /* MICLINK_UI_LAYOUT_H */

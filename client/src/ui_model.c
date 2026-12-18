@@ -7,6 +7,7 @@
 #include <wchar.h>
 #include <string.h>
 #include <stdio.h>
+#include <math.h>
 
 static int is_space_w(wchar_t c) { return c == L' ' || c == L'\t' || c == L'\r' || c == L'\n'; }
 
@@ -403,6 +404,7 @@ void ui_direct_error_view(const char *raw_error_utf8, UiErrorCopy *out)
 UiMainState ui_main_state(const UiStateInput *in)
 {
     if (!in) return UI_MAIN_IDLE;
+    if (in->reconnect_active) return UI_MAIN_RECONNECTING;
     if (in->transport == TRANSPORT_MODE_DIRECT) {
         /* 无线直连：加入阶段与引擎加入后的音频等待是两件事。加入中即使引擎
          * 还没启动（ST_IDLE）也必须保持 CONNECTING，不能当成空闲。 */
@@ -711,6 +713,47 @@ const wchar_t *ui_method_action(int transport)
     }
 }
 
+/* 自动重连 / 启动自动连接的专用错误文案；普通错误返回 0 走原路径。 */
+static int relay_specific_error(const UiStateInput *in, UiRelayView *out)
+{
+    if (!in || !out) return 0;
+    switch (in->error_kind) {
+    case UI_ERR_RECONNECT_EXHAUSTED:
+        wcscpy(out->tag, L"自动重连未成功");
+        wcscpy(out->title, L"自动重连没有成功。");
+        wcscpy(out->turn, L"你");
+        wcscpy(out->next,
+               L"已经试了 3 次，已停止自动重试。确认手机仍在等待后，点「重新连接」手动再试。");
+        out->neutral = 0;
+        return 1;
+    case UI_ERR_RECONNECT_CANCELED:
+        wcscpy(out->tag, L"已取消重连");
+        wcscpy(out->title, L"已取消自动重连。");
+        wcscpy(out->turn, L"你");
+        wcscpy(out->next,
+               L"连接保持断开。点「重新连接」可手动再试；手动连接不会再自动重试。");
+        out->neutral = 0;
+        return 1;
+    case UI_ERR_RECONNECT_DISABLED:
+        wcscpy(out->tag, L"已停止重连");
+        wcscpy(out->title, L"已关闭自动重连，重试已停止。");
+        wcscpy(out->turn, L"你");
+        wcscpy(out->next,
+               L"点「重新连接」可手动再连；需要自动重试时再到设置里打开。");
+        out->neutral = 0;
+        return 1;
+    case UI_ERR_STARTUP_FAILED:
+        wcscpy(out->tag, L"启动连接未成功");
+        wcscpy(out->title, L"启动时的一次自动连接没有成功。");
+        wcscpy(out->turn, L"你");
+        wcscpy(out->next, L"已经停止自动尝试；点「重新连接」手动再试。");
+        out->neutral = 0;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 void ui_relay_view(const UiStateInput *in, UiRelayView *out)
 {
     UiMainState st;
@@ -721,8 +764,35 @@ void ui_relay_view(const UiStateInput *in, UiRelayView *out)
     out->state = st;
     out->neutral = 1;
 
+    if (st == UI_MAIN_RECONNECTING) {
+        int secs = 0;
+        wcscpy(out->tag, L"自动重连");
+        wcscpy(out->title, L"连接断了，正在自动重连。");
+        wcscpy(out->turn, L"电脑");
+        out->neutral = 1;
+        if (in->reconnect_remaining_ms > 0)
+            secs = (in->reconnect_remaining_ms + 999) / 1000;
+        if (in->reconnect_trying)
+            swprintf(out->next, 256,
+                     L"第 %d 次，共 %d 次。正在尝试…也可以取消，改用手动连接。",
+                     in->reconnect_attempt > 0 ? in->reconnect_attempt : 1,
+                     in->reconnect_total > 0 ? in->reconnect_total : 3);
+        else if (secs > 0)
+            swprintf(out->next, 256,
+                     L"第 %d 次，共 %d 次。约 %d 秒后重试。也可以取消，改用手动连接。",
+                     in->reconnect_attempt > 0 ? in->reconnect_attempt : 1,
+                     in->reconnect_total > 0 ? in->reconnect_total : 3, secs);
+        else
+            swprintf(out->next, 256,
+                     L"第 %d 次，共 %d 次。马上重试。也可以取消，改用手动连接。",
+                     in->reconnect_attempt > 0 ? in->reconnect_attempt : 1,
+                     in->reconnect_total > 0 ? in->reconnect_total : 3);
+        return;
+    }
+
     if (in->transport == TRANSPORT_MODE_DIRECT) {
         if (st == UI_MAIN_ERROR) {
+            if (relay_specific_error(in, out)) return;
             wcscpy(out->tag, L"需要处理");
             wcscpy(out->title, L"没有加入手机组。");
             wcscpy(out->turn, L"你");
@@ -815,6 +885,7 @@ void ui_relay_view(const UiStateInput *in, UiRelayView *out)
     }
 
     if (st == UI_MAIN_ERROR) {
+        if (relay_specific_error(in, out)) return;
         wcscpy(out->tag, L"需要处理");
         wcscpy(out->title, L"没有连上手机。");
         wcscpy(out->turn, L"你");
@@ -945,6 +1016,14 @@ void ui_primary_view_full(const UiStateInput *in, const UiWifiValidation *wifi,
     out->focus_field = UI_FIELD_NONE;
     out->direct_focus_field = UI_DIRECT_FIELD_NONE;
     if (!in) return;
+
+    if (in->reconnect_active) {
+        out->action = UI_ACT_CANCEL;
+        wcscpy(out->label, L"取消自动重连");
+        wcscpy(out->helper, L"正在自动重连；取消后要手动连接。");
+        out->enabled = 1;
+        return;
+    }
 
     if (in->transport == TRANSPORT_MODE_DIRECT) {
         if (in->running && in->direct_phase != MIC_JOIN_SESSION_ERROR) {
@@ -1145,7 +1224,9 @@ void ui_channel_view(const UiStateInput *in, float phone_db, float signal_db,
     }
 
     if (!out->live) {
-        if (st == UI_MAIN_CONNECTED_NO_MEDIA)
+        if (st == UI_MAIN_RECONNECTING)
+            wcscpy(out->note, L"自动重连进行中；接上并收到声音后，这里才会有读数。");
+        else if (st == UI_MAIN_CONNECTED_NO_MEDIA)
             wcscpy(out->note, L"控制连接已好，声音还没到。先看「来自手机」有没有读数。");
         else if (st == UI_MAIN_CONNECTING || st == UI_MAIN_ERROR)
             wcscpy(out->note, L"还没有声音进来。连上并开始接收后，这里才会有读数。");
@@ -1179,6 +1260,13 @@ void ui_output_view(const UiStateInput *in, UiOutputView *out)
     if (!out) return;
     memset(out, 0, sizeof(*out));
     if (!in) return;
+
+    if (in->reconnect_active) {
+        out->state = UI_OUT_WAITING_CONNECT;
+        wcscpy(out->label, L"等待连接");
+        wcscpy(out->note, L"自动重连进行中；接上并收到声音后才会开始写入。");
+        return;
+    }
 
     streaming = in->running && in->engine_state == ST_STREAMING;
     error = (in->running && in->engine_state == ST_ERROR)
@@ -1396,6 +1484,32 @@ void ui_error_view(const UiStateInput *in, UiErrorView *out)
     int t;
     if (!out) return;
     memset(out, 0, sizeof(*out));
+    if (in) {
+        switch (in->error_kind) {
+        case UI_ERR_RECONNECT_EXHAUSTED:
+            wcscpy(out->fact, L"自动重连没有成功。");
+            wcscpy(out->cause, L"连续 3 次尝试都没有接上手机，已经停止自动重试。");
+            wcscpy(out->next, L"确认手机仍在等待画面，再点「重新连接」手动重试。");
+            return;
+        case UI_ERR_RECONNECT_CANCELED:
+            wcscpy(out->fact, L"已取消自动重连。");
+            wcscpy(out->cause, L"你取消了自动重试，连接保持断开。");
+            wcscpy(out->next, L"点「重新连接」可以手动再试。");
+            return;
+        case UI_ERR_RECONNECT_DISABLED:
+            wcscpy(out->fact, L"已关闭自动重连，重试已停止。");
+            wcscpy(out->cause, L"自动重试不会在后台继续。");
+            wcscpy(out->next, L"点「重新连接」手动再连；需要时再到设置里打开自动重连。");
+            return;
+        case UI_ERR_STARTUP_FAILED:
+            wcscpy(out->fact, L"启动时的一次自动连接没有成功。");
+            wcscpy(out->cause, L"启动时只会自动尝试一次，现在已经停止。");
+            wcscpy(out->next, L"确认手机在等待、地址正确，再点「重新连接」手动重试。");
+            return;
+        default:
+            break;
+        }
+    }
     t = in ? in->transport : TRANSPORT_MODE_WIFI;
     if (t == TRANSPORT_MODE_BLUETOOTH) {
         wcscpy(out->fact, L"电脑没有连上蓝牙手机。");
@@ -1471,4 +1585,77 @@ int ui_lock_summary_rows(const UiStateInput *in, const UiWifiValidation *wifi,
         return summary_add(rows, capacity, n, L"USB 手机", value);
     }
     return summary_add(rows, capacity, n, L"连接方式", ui_method_label(t));
+}
+
+static void settings_gain_text(int db10, wchar_t *out, int cap)
+{
+    double db, pct;
+    if (db10 < -600) db10 = -600;
+    if (db10 > 140) db10 = 140;
+    db = (double)db10 / 10.0;
+    pct = pow(10.0, db / 20.0) * 100.0;
+    if (db10 == 0) swprintf(out, (size_t)cap, L"100%% · 0.0 dB");
+    else if (pct < 10.0) swprintf(out, (size_t)cap, L"%.1f%% · %+.1f dB", pct, db);
+    else swprintf(out, (size_t)cap, L"%d%% · %+.1f dB", (int)(pct + 0.5), db);
+}
+
+void ui_settings_view(const Prefs *prefs, int locked, UiSettingsView *out)
+{
+    Prefs d;
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!prefs) {
+        prefs_defaults(&d);
+        prefs = &d;
+    }
+    set_text(out->remembered_method, 32, ui_method_label(prefs->last_transport));
+    switch (prefs->last_transport) {
+    case TRANSPORT_MODE_WIFI:
+        if (prefs->wifi_host[0]) {
+            swprintf(out->remembered_target, 256, L"%ls:%ls", prefs->wifi_host,
+                     prefs->wifi_port[0] ? prefs->wifi_port : L"8125");
+        } else {
+            set_text(out->remembered_target, 256, L"还没有填过");
+        }
+        break;
+    case TRANSPORT_MODE_DIRECT:
+        set_text(out->remembered_target, 256,
+                 prefs->direct_group[0] ? prefs->direct_group : L"还没有填过");
+        break;
+    case TRANSPORT_MODE_BLUETOOTH:
+        if (prefs->bt_name[0]) set_text(out->remembered_target, 256, prefs->bt_name);
+        else if (prefs->bt_addr[0]) set_text(out->remembered_target, 256, prefs->bt_addr);
+        else set_text(out->remembered_target, 256, L"还没有填过");
+        break;
+    case TRANSPORT_MODE_USB:
+        set_text(out->remembered_target, 256, L"USB 设备不单独记住");
+        break;
+    default:
+        set_text(out->remembered_target, 256, L"还没有填过");
+        break;
+    }
+    settings_gain_text(prefs->gain_db10, out->remembered_gain, 64);
+    swprintf(out->remembered_volume, 32, L"%d%%", clamp_int(prefs->monitor_volume, 0, 100));
+    out->auto_reconnect = prefs->auto_reconnect ? 1 : 0;
+    out->auto_connect_start = prefs->auto_connect_start ? 1 : 0;
+    out->clear_enabled = locked ? 0 : 1;
+
+    set_text(out->clear_label, 128,
+             L"清空已记住的连接方式、地址、增益和监听音量");
+    set_text(out->clear_guard, 192, locked
+             ? L"连接或自动重连进行中；先断开或取消，再清空已记住的内容。"
+             : L"");
+    set_text(out->memory_note, 384,
+             L"只恢复填写，不会自动开始。不会记住：当前是否连接、是否静音、是否监听。");
+    set_text(out->pass_note, 384,
+             L"无线直连口令只交给 Windows 的无线配置管理，MicLink 不另存明文、不写日志；清空记忆不会删除系统 WLAN 配置。");
+    set_text(out->choice1_title, 64, L"会话中断后自动重连");
+    set_text(out->choice1_desc, 384,
+             L"只在这段会话意外中断时试，最多 3 次，一次比一次多等一会儿，随时可以取消。手动断开或取消之后，它不会自己接回来。");
+    set_text(out->choice2_title, 64, L"启动时自动连接上次设备");
+    set_text(out->choice2_desc, 384,
+             L"只尝试一次。失败后把操作交还给你；就算接上了，也不会自动开启本机监听。");
+    set_text(out->startup_title, 64, L"启动的时候");
+    set_text(out->startup_note, 384,
+             L"打开 MicLink 时只恢复上次的连接方式和填写内容，不会自动打开本机监听。无线直连口令和 USB 设备不保存，需要你手动加入或连接。");
 }

@@ -15,6 +15,7 @@
 #include "ui_voicemeter.h"
 #include "ui_help.h"
 #include "join_session.h"
+#include "startup.h"
 #include "cli.h"
 #include "drvinst.h"
 #include "drvbridge.h"
@@ -41,6 +42,33 @@ static int g_direct_count;
 static HANDLE g_usb_thread;
 static int g_pending_connect;      /* 第二实例 / CLI --connect 等 USB 探测完成后再连 */
 static wchar_t g_pending_usb_serial[UI_USB_SERIAL_MAX];
+static wchar_t g_prefs_path[MAX_PATH];
+static int g_prefs_dirty;
+static int g_prefs_suppress;       /* 程序化改输入框时不把默认示例写进记忆 */
+static int g_prefs_save_warned;
+static int g_session_established;  /* 本次会话已经到达握手/接通的证据 */
+static int g_startup_attempt_active; /* 启动时那次唯一自动连接正在进行 */
+static int g_startup_auto_done;
+static StartupOnce g_startup_once;
+
+static uint64_t ui_now_ms(void) { return (uint64_t)GetTickCount64(); }
+
+static void prefs_save_now(void)
+{
+    if (!g_prefs_path[0]) { g_prefs_dirty = 0; return; }
+    if (!prefs_save(g_prefs_path, &g_ui.prefs)) {
+        if (!g_prefs_save_warned && g_ui.hwnd) {
+            g_prefs_save_warned = 1;
+            ui_log_add("无法保存设置记忆（不影响当前会话）", 0);
+        }
+    } else {
+        g_prefs_save_warned = 0;
+    }
+    g_prefs_dirty = 0;
+}
+
+static void prefs_mark_dirty(void) { g_prefs_dirty = 1; }
+static void prefs_flush(void) { if (g_prefs_dirty) prefs_save_now(); }
 
 static void widen_ascii(const char *src, wchar_t *dst, int cap)
 {
@@ -106,6 +134,7 @@ void ui_state_input(UiStateInput *out)
     out->gain_db10 = g_ui.gain_db10;
     out->driver_state = (int)g_ui.drv.state;
     out->has_error = g_ui.error ? 1 : 0;
+    out->error_kind = g_ui.error_kind;
     out->injected = g_ui.st.injected;
     out->device_ready = (g_ui.st.device_ok || g_ui.st.dev_handshake_ok) ? 1 : 0;
     out->monitor_wanted = g_ui.monitor;
@@ -117,6 +146,18 @@ void ui_state_input(UiStateInput *out)
         out->direct_canceled = js.canceled;
         snprintf(out->direct_local_ipv4, sizeof(out->direct_local_ipv4), "%s", js.local_ipv4);
     }
+    if (ar_is_active(&g_ui.rc)) {
+        out->reconnect_active = 1;
+        out->reconnect_trying = ar_is_trying(&g_ui.rc) ? 1 : 0;
+        out->reconnect_attempt = g_ui.rc.attempt;
+        out->reconnect_total = AR_MAX_ATTEMPTS;
+        out->reconnect_remaining_ms = ar_remaining_ms(&g_ui.rc, ui_now_ms());
+    }
+}
+
+int ui_session_locked(void)
+{
+    return (g_ui.running || ar_is_active(&g_ui.rc)) ? 1 : 0;
 }
 
 void ui_current_wifi_validation(UiWifiValidation *out)
@@ -467,7 +508,8 @@ static void place_mon_combo(void)
     if (!h) return;
     if (SendMessageW(h, CB_GETDROPPEDSTATE, 0, 0)) return;
     show = rect_onscreen(box) &&
-           !(g_ui.diag_open && !IsRectEmpty(&g_lo.diag_panel) && rect_overlap(box, g_lo.diag_panel));
+           !(g_ui.diag_open && !IsRectEmpty(&g_lo.diag_panel) && rect_overlap(box, g_lo.diag_panel)) &&
+           !(g_ui.settings_open && !IsRectEmpty(&g_lo.set_panel) && rect_overlap(box, g_lo.set_panel));
     if (show) {
         POINT origin = { box.left, box.top };
         MONITORINFO mi;
@@ -491,10 +533,20 @@ static void place_mon_combo(void)
 
 static void place_edits(void)
 {
-    int base = !g_ui.running && g_ui.transport == TRANSPORT_MODE_WIFI;
-    int base_direct = !g_ui.running && g_ui.transport == TRANSPORT_MODE_DIRECT;
-    int bt_edit = !g_ui.running && g_ui.transport == TRANSPORT_MODE_BLUETOOTH && g_ui.bt_manual;
+    int base = !ui_session_locked() && g_ui.transport == TRANSPORT_MODE_WIFI;
+    int base_direct = !ui_session_locked() && g_ui.transport == TRANSPORT_MODE_DIRECT;
+    int bt_edit = !ui_session_locked() && g_ui.transport == TRANSPORT_MODE_BLUETOOTH && g_ui.bt_manual;
     int dg = g_ui.diag_open && !IsRectEmpty(&g_lo.diag_panel);
+    if (g_ui.settings_open) {
+        show_edit(g_ui.edit_host, 0, g_lo.ed_host);
+        show_edit(g_ui.edit_port, 0, g_lo.ed_port);
+        show_edit(g_ui.edit_media, 0, g_lo.ed_media);
+        show_edit(g_ui.edit_ssid, 0, g_lo.ed_ssid);
+        show_edit(g_ui.edit_pass, 0, g_lo.ed_pass);
+        show_edit(g_ui.edit_bt, 0, g_lo.ed_bt);
+        place_mon_combo();
+        return;
+    }
     show_edit(g_ui.edit_host, base && rect_onscreen(g_lo.ed_host) &&
               !(dg && rect_overlap(g_lo.ed_host, g_lo.diag_panel)), g_lo.ed_host);
     show_edit(g_ui.edit_port, base && g_ui.advanced_open && rect_onscreen(g_lo.ed_port) &&
@@ -663,6 +715,24 @@ static int connect_session(void)
     } else {
         return 0;
     }
+    if (g_ui.transport == TRANSPORT_MODE_WIFI) {
+        wcsncpy(g_ui.prefs.wifi_host, g_ui.form_host, 255);
+        g_ui.prefs.wifi_host[255] = 0;
+        wcsncpy(g_ui.prefs.wifi_port, g_ui.form_port, 31);
+        g_ui.prefs.wifi_port[31] = 0;
+        prefs_mark_dirty();
+    } else if (g_ui.transport == TRANSPORT_MODE_BLUETOOTH) {
+        wchar_t endpoint_w[16];
+        widen_ascii(bt.endpoint, endpoint_w, 16);
+        wcsncpy(g_ui.prefs.bt_addr, endpoint_w, 15);
+        g_ui.prefs.bt_addr[15] = 0;
+        if (wcscmp(bt.target, endpoint_w) != 0)
+            wcsncpy(g_ui.prefs.bt_name, bt.target, 127);
+        else
+            g_ui.prefs.bt_name[0] = 0;
+        g_ui.prefs.bt_name[127] = 0;
+        prefs_mark_dirty();
+    }
     g_ui.error = 0;
     {
         EngLaunch launch;
@@ -711,6 +781,9 @@ static int start_direct_join(void)
         return 0;
     }
     if (v.selected < 0 || v.selected >= g_direct_count) return 0;
+    wcsncpy(g_ui.prefs.direct_group, g_ui.form_ssid, 95);
+    g_ui.prefs.direct_group[95] = 0;
+    prefs_mark_dirty();              /* 只记组名提示；口令始终只在内存/系统 WLAN 配置 */
     mic_join_session_config_init(&cfg);
     snprintf(cfg.ssid, sizeof(cfg.ssid), "%s", v.ssid_utf8);
     snprintf(cfg.passphrase, sizeof(cfg.passphrase), "%s", v.passphrase_utf8);
@@ -753,9 +826,122 @@ static int start_direct_join(void)
     return 1;
 }
 
+static int start_attempt_for_current(void)
+{
+    g_session_established = 0;
+    if (g_ui.transport == TRANSPORT_MODE_DIRECT) return start_direct_join();
+    return connect_session();
+}
+
+/* 取消当前正在尝试的那一次连接（自动重连被取消/关闭时用）；等待中无需调用。 */
+static void stop_current_attempt_for_cancel(void)
+{
+    if (!g_ui.running) return;
+    if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
+        mic_join_session_stop();
+        refresh_direct_adapters();
+    } else {
+        eng_stop();
+    }
+    g_ui.running = 0;
+    if (g_ui.mute) { g_ui.mute = 0; eng_set_mute(0); }
+}
+
+static void cancel_auto_reconnect(ArCancelReason reason)
+{
+    int was_trying;
+    if (!ar_is_active(&g_ui.rc)) return;
+    was_trying = ar_is_trying(&g_ui.rc);
+    ar_cancel(&g_ui.rc, reason);
+    if (was_trying) stop_current_attempt_for_cancel();
+    g_session_established = 0;
+    g_startup_attempt_active = 0;
+    g_ui.error = 1;
+    g_ui.error_kind = (reason == AR_CANCEL_SETTING) ? UI_ERR_RECONNECT_DISABLED
+                                                    : UI_ERR_RECONNECT_CANCELED;
+    ui_log_add(reason == AR_CANCEL_SETTING
+                   ? "已关闭「会话中断后自动重连」，停止重试"
+                   : "已取消自动重连，连接保持断开", 0);
+    g_dirty = 1;
+}
+
+static void reconnect_attempt_failed_now(uint64_t now)
+{
+    int attempt = g_ui.rc.attempt;
+    int more = ar_attempt_failed(&g_ui.rc, now);
+    if (more) {
+        char line[192];
+        int secs = (int)((g_ui.rc.wait_ms + 999) / 1000);
+        snprintf(line, sizeof(line), "自动重连：第 %d 次没有接上，约 %d 秒后再试",
+                 attempt, secs);
+        ui_log_add(line, 0);
+        g_ui.error = 0;
+        g_ui.error_kind = UI_ERR_NONE;
+    } else {
+        ui_log_add("自动重连 3 次都没有接上，已停止重试", 1);
+        g_ui.error = 1;
+        g_ui.error_kind = UI_ERR_RECONNECT_EXHAUSTED;
+    }
+    g_dirty = 1;
+}
+
+/* 所有「会话自己结束」的统一入口：区分手动停止、启动一次性尝试、自动重连尝试与
+ * 真正的意外断线；只有最后一种且开关开启才交给 AutoReconnect。 */
+static void on_session_ended(int is_error, uint64_t now)
+{
+    int established = g_session_established;
+    (void)is_error;
+    g_session_established = 0;
+    if (ar_is_trying(&g_ui.rc)) {
+        reconnect_attempt_failed_now(now);
+        return;
+    }
+    if (g_startup_attempt_active) {
+        g_startup_attempt_active = 0;
+        startup_once_result(&g_startup_once, 0);
+        g_ui.error = 1;
+        g_ui.error_kind = UI_ERR_STARTUP_FAILED;
+        ui_log_add("启动时的一次自动连接没有成功，已停止自动尝试；请手动重试", 1);
+        g_dirty = 1;
+        return;
+    }
+    if (ar_on_session_end(&g_ui.rc, AR_END_UNEXPECTED, established, now)) {
+        g_ui.error = 0;
+        g_ui.error_kind = UI_ERR_NONE;
+        ui_log_add("连接意外中断，开始自动重连：最多 3 次，可以随时取消", 0);
+    } else {
+        g_ui.error = 1;
+        g_ui.error_kind = UI_ERR_NONE;
+    }
+    g_dirty = 1;
+}
+
+static void reconnect_poll_and_start(uint64_t now)
+{
+    if (g_ui.rc.state != AR_ST_WAITING) return;
+    if (!ar_poll(&g_ui.rc, now)) return;
+    {
+        char line[128];
+        snprintf(line, sizeof(line), "自动重连：第 %d/%d 次尝试",
+                 g_ui.rc.attempt, AR_MAX_ATTEMPTS);
+        ui_log_add(line, 0);
+    }
+    g_ui.error = 0;
+    g_ui.error_kind = UI_ERR_NONE;
+    g_session_established = 0;
+    g_startup_attempt_active = 0;
+    if (!start_attempt_for_current())
+        reconnect_attempt_failed_now(now);
+    g_dirty = 1;
+}
+
 /* 唯一主操作：连接/重试、取消、断开都从现有状态派生后走这里。 */
 static void toggle_connection(void)
 {
+    if (ar_is_active(&g_ui.rc)) {
+        cancel_auto_reconnect(AR_CANCEL_USER);
+        return;
+    }
     if (g_ui.running) {
         if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
             MicJoinSessionStatus before;
@@ -767,8 +953,12 @@ static void toggle_connection(void)
             mic_join_session_stop(); /* 取消/断开; worker 停止引擎并只回滚本次尝试 */
             g_ui.running = 0;
             g_ui.error = 0;
+            g_ui.error_kind = UI_ERR_NONE;
             g_ui.direct_error[0] = 0;
             if (g_ui.mute) { g_ui.mute = 0; eng_set_mute(0); }
+            ar_on_session_end(&g_ui.rc, AR_END_MANUAL, 1, ui_now_ms());
+            g_session_established = 0;
+            g_startup_attempt_active = 0;
             ui_log_add(was_active ? "已断开无线直连" : "已取消加入", 0);
             refresh_direct_adapters();
             g_dirty = 1;
@@ -778,25 +968,36 @@ static void toggle_connection(void)
         eng_stop();
         g_ui.running = 0;
         g_ui.error = 0;
+        g_ui.error_kind = UI_ERR_NONE;
         if (g_ui.mute) {
             g_ui.mute = 0;
             eng_set_mute(0);
         }
+        ar_on_session_end(&g_ui.rc, AR_END_MANUAL, 1, ui_now_ms());
+        g_session_established = 0;
+        g_startup_attempt_active = 0;
         ui_log_add(was_streaming ? "已断开连接" : "已取消连接", 0);
         g_dirty = 1;
         return;
     }
+    if (g_ui.drv.state != DRV_READY) return;
     if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
-        if (g_ui.drv.state != DRV_READY) return;
+        ar_reset_outcome(&g_ui.rc);
+        g_ui.error_kind = UI_ERR_NONE;
+        g_startup_attempt_active = 0;
+        g_session_established = 0;
         start_direct_join();
         return;
     }
     if (g_ui.transport == TRANSPORT_MODE_BLUETOOTH || g_ui.transport == TRANSPORT_MODE_USB) {
+        ar_reset_outcome(&g_ui.rc);
+        g_ui.error_kind = UI_ERR_NONE;
+        g_startup_attempt_active = 0;
+        g_session_established = 0;
         connect_session();
         return;
     }
     if (g_ui.transport != TRANSPORT_MODE_WIFI) return;
-    if (g_ui.drv.state != DRV_READY) return;
     {
         UiWifiValidation v;
         ui_current_wifi_validation(&v);
@@ -805,6 +1006,10 @@ static void toggle_connection(void)
             return;
         }
     }
+    ar_reset_outcome(&g_ui.rc);
+    g_ui.error_kind = UI_ERR_NONE;
+    g_startup_attempt_active = 0;
+    g_session_established = 0;
     connect_session();
 }
 
@@ -1042,6 +1247,8 @@ static void slider_apply(int x)
     if (pos > 1000) pos = 1000;
     g_ui.gain_db10 = ui_pos_to_db10(pos);
     eng_set_gain_db(g_ui.gain_db10);
+    g_ui.prefs.gain_db10 = g_ui.gain_db10;
+    prefs_mark_dirty();
     g_dirty = 1;
 }
 
@@ -1057,6 +1264,8 @@ static void monitor_slider_apply(int x)
     if (pct > 100) pct = 100;
     monitor_volume(pct);
     g_ui.mon.volume = pct;
+    g_ui.prefs.monitor_volume = pct;
+    prefs_mark_dirty();
     g_dirty = 1;
 }
 
@@ -1125,20 +1334,164 @@ static void scroll_v_to(int y)
     InvalidateRect(g_ui.hwnd, NULL, FALSE);
 }
 
+/* ------------------------------------------------- 偏好记忆 / 设置 / 启动自动连接 */
+static void set_edit_silent(HWND h, const wchar_t *text)
+{
+    if (!h) return;
+    g_prefs_suppress++;
+    SetWindowTextW(h, text ? text : L"");
+    g_prefs_suppress--;
+}
+
+static void clear_remembered_preferences(void)
+{
+    if (ui_session_locked()) return;
+    prefs_clear_remembered(&g_ui.prefs);
+    g_ui.transport = TRANSPORT_MODE_WIFI;
+    g_ui.seg_rate = 0;
+    g_ui.buf_idx = 1;
+    g_ui.gain_db10 = 0;
+    g_ui.gain_ext = 0;
+    g_ui.advanced_open = 0;
+    g_ui.usb_help_open = 0;
+    g_ui.direct_show_pass = 0;
+    g_ui.bt_manual = 0;
+    g_ui.error = 0;
+    g_ui.error_kind = UI_ERR_NONE;
+    g_ui.direct_error[0] = 0;
+    g_ui.form_host[0] = 0;
+    wcscpy(g_ui.form_port, L"8125");
+    g_ui.form_media[0] = 0;
+    g_ui.form_ssid[0] = 0;
+    g_ui.form_pass[0] = 0;
+    g_ui.form_bt_addr[0] = 0;
+    g_ui.form_bt_manual[0] = 0;
+    g_ui.form_usb_serial[0] = 0;
+    set_edit_silent(g_ui.edit_host, g_ui.form_host);
+    set_edit_silent(g_ui.edit_port, g_ui.form_port);
+    set_edit_silent(g_ui.edit_media, g_ui.form_media);
+    set_edit_silent(g_ui.edit_ssid, g_ui.form_ssid);
+    set_edit_silent(g_ui.edit_pass, g_ui.form_pass);
+    set_edit_silent(g_ui.edit_bt, g_ui.form_bt_manual);
+    if (g_ui.edit_pass) {
+        SendMessageW(g_ui.edit_pass, EM_SETPASSWORDCHAR, (WPARAM)0x25CF, 0);
+        InvalidateRect(g_ui.edit_pass, NULL, TRUE);
+    }
+    eng_set_gain_ext(0);
+    eng_set_gain_db(0);
+    monitor_volume(g_ui.prefs.monitor_volume);
+    monitor_snapshot(&g_ui.mon);
+    g_ui.monitor = g_ui.mon.wanted;
+    g_prefs_dirty = 1;
+    prefs_save_now();
+    ui_log_add("已清空记住的连接方式、地址、增益和监听音量（未删除系统 WLAN 配置）", 0);
+    ui_layout_compute();
+    place_edits();
+    g_dirty = 1;
+}
+
+static int bt_pref_paired_match(void)
+{
+    int i;
+    if (!g_ui.prefs.bt_addr[0]) return 0;
+    for (i = 0; i < g_ui.bt_count; i++)
+        if (wide_eq_ascii(g_ui.prefs.bt_addr, g_ui.bt_devices[i].address)) return 1;
+    return 0;
+}
+
+static void log_startup_note(const wchar_t *note)
+{
+    char u[512];
+    char line[600];
+    if (!note || !note[0]) return;
+    if (WideCharToMultiByte(CP_UTF8, 0, note, -1, u, (int)sizeof(u), NULL, NULL) <= 0) return;
+    snprintf(line, sizeof(line), "启动自动连接未执行：%s", u);
+    ui_log_add(line, 0);
+}
+
+static void startup_auto_connect_now(void)
+{
+    StartupPlan plan;
+    if (g_startup_auto_done) return;
+    g_startup_auto_done = 1;
+    if (!g_ui.prefs.auto_connect_start) return;
+    plan = startup_plan(&g_ui.prefs, bt_pref_paired_match());
+    startup_once_init(&g_startup_once, &plan);
+    if (!plan.should_attempt) {
+        log_startup_note(plan.note);
+        return;
+    }
+    if (g_ui.drv.state != DRV_READY) {
+        ui_log_add("启动自动连接未执行：虚拟麦克风驱动未就绪，交还手动", 0);
+        return;
+    }
+    if (!startup_once_should_attempt(&g_startup_once)) return;
+    if (plan.transport == TRANSPORT_MODE_BLUETOOTH && g_ui.prefs.bt_addr[0]) {
+        wcsncpy(g_ui.form_bt_addr, g_ui.prefs.bt_addr, 15);
+        g_ui.form_bt_addr[15] = 0;
+        g_ui.bt_manual = 0;
+    }
+    g_ui.error = 0;
+    g_ui.error_kind = UI_ERR_NONE;
+    g_session_established = 0;
+    g_startup_attempt_active = 1;
+    ui_log_add("启动时自动连接上次设备：只尝试一次", 0);
+    if (!start_attempt_for_current()) {
+        g_startup_attempt_active = 0;
+        startup_once_result(&g_startup_once, 0);
+        g_ui.error = 1;
+        g_ui.error_kind = UI_ERR_STARTUP_FAILED;
+        ui_log_add("启动时自动连接没有成功，已停止自动尝试；请手动重试", 1);
+    }
+    ui_layout_compute();
+    place_edits();
+    g_dirty = 1;
+}
+
+static int settings_scroll_thumb_h(void)
+{
+    RECT t = g_lo.set_scroll_track;
+    int tht = t.bottom - t.top;
+    int body_h = g_lo.set_body.bottom - g_lo.set_body.top;
+    int h = tht * body_h / (g_lo.set_content_h ? g_lo.set_content_h : 1);
+    if (h < sd(30)) h = sd(30);
+    if (h > tht) h = tht;
+    return h;
+}
+
+static void settings_scroll_to(int y)
+{
+    RECT t = g_lo.set_scroll_track;
+    int tht = t.bottom - t.top, hh = settings_scroll_thumb_h(), travel = tht - hh, v;
+    if (travel <= 0 || g_lo.set_max_scroll <= 0) return;
+    v = (y - t.top - hh / 2) * g_lo.set_max_scroll / travel;
+    if (v < 0) v = 0;
+    if (v > g_lo.set_max_scroll) v = g_lo.set_max_scroll;
+    g_ui.settings_scroll = v;
+    ui_layout_compute();
+    place_edits();
+    g_dirty = 1;
+    InvalidateRect(g_ui.hwnd, NULL, FALSE);
+}
+
 /* ---------------------------------------------------------------- 交互 */
 void ui_on_click(int id, int x, int y)
 {
     if (id >= ID_BT_DEV0 && id < ID_BT_DEV0 + UI_BT_MAX_PAIRED) {
         int idx = id - ID_BT_DEV0;
-        if (!g_ui.running && idx >= 0 && idx < g_ui.bt_count) {
+        if (!ui_session_locked() && idx >= 0 && idx < g_ui.bt_count) {
             widen_ascii(g_ui.bt_devices[idx].address, g_ui.form_bt_addr, 16);
+            widen_ascii(g_ui.bt_devices[idx].address, g_ui.prefs.bt_addr, 16);
+            wcsncpy(g_ui.prefs.bt_name, g_ui.bt_devices[idx].name, 127);
+            g_ui.prefs.bt_name[127] = 0;
+            prefs_mark_dirty();
             g_ui.bt_manual = 0;
             g_ui.error = 0;
             ui_log_add("已选择已配对的蓝牙手机", 0);
         }
     } else if (id >= ID_USB_DEV0 && id < ID_USB_DEV0 + UI_USB_MAX_DEVICES) {
         int idx = id - ID_USB_DEV0;
-        if (!g_ui.running && idx >= 0 && idx < g_ui.usb_probe.count
+        if (!ui_session_locked() && idx >= 0 && idx < g_ui.usb_probe.count
             && idx < UI_USB_MAX_DEVICES
             && g_ui.usb_probe.serials[idx][0]) {
             widen_ascii(g_ui.usb_probe.serials[idx], g_ui.form_usb_serial, UI_USB_SERIAL_MAX);
@@ -1150,29 +1503,71 @@ void ui_on_click(int id, int x, int y)
     case ID_MAX: ShowWindow(g_ui.hwnd, IsZoomed(g_ui.hwnd) ? SW_RESTORE : SW_MAXIMIZE); return;
     case ID_CLOSE: DestroyWindow(g_ui.hwnd); return;
     case ID_THEME: ui_toggle_theme(); return;
+    case ID_SETTINGS:
+        g_ui.settings_open = !g_ui.settings_open;
+        g_ui.settings_scroll = 0;
+        if (g_ui.settings_open) g_ui.diag_open = 0;
+        break;
+    case ID_SETTINGS_CLOSE:
+        g_ui.settings_open = 0;
+        break;
+    case ID_SET_AUTORECONNECT: {
+        int on = g_ui.prefs.auto_reconnect ? 0 : 1;
+        g_ui.prefs.auto_reconnect = on;
+        g_prefs_dirty = 1;
+        prefs_save_now();
+        ui_log_add(on ? "设置：会话中断后自动重连 · 开"
+                      : "设置：会话中断后自动重连 · 关", 0);
+        if (!on && ar_is_active(&g_ui.rc)) {
+            cancel_auto_reconnect(AR_CANCEL_SETTING);
+            ar_set_enabled(&g_ui.rc, 0, ui_now_ms());
+        } else {
+            ar_set_enabled(&g_ui.rc, on, ui_now_ms());
+        }
+        break;
+    }
+    case ID_SET_AUTOCONNECT:
+        g_ui.prefs.auto_connect_start = g_ui.prefs.auto_connect_start ? 0 : 1;
+        g_prefs_dirty = 1;
+        prefs_save_now();
+        ui_log_add(g_ui.prefs.auto_connect_start
+                       ? "设置：启动时自动连接上次设备 · 开（只尝试一次，成功也不自动开监听）"
+                       : "设置：启动时自动连接上次设备 · 关", 0);
+        break;
+    case ID_SET_CLEAR:
+        clear_remembered_preferences();
+        break;
+    case ID_SETTINGS_SCROLL:
+        g_ui.drag_set_scroll = 1;
+        SetCapture(g_ui.hwnd);
+        settings_scroll_to(y);
+        break;
     case ID_CONN: toggle_connection(); break;
     case ID_ADV:
-        if (!g_ui.running) g_ui.advanced_open = !g_ui.advanced_open;
+        if (!ui_session_locked()) g_ui.advanced_open = !g_ui.advanced_open;
         break;
     case ID_TRANS0: case ID_TRANS1: case ID_TRANS2: case ID_TRANS3:
-        if (!g_ui.running) {
+        if (!ui_session_locked()) {
             int nt = id - ID_TRANS0;
             if (nt != g_ui.transport) {
                 if (g_ui.transport == TRANSPORT_MODE_DIRECT) mic_join_session_stop();
                 g_ui.transport = nt;
                 g_ui.error = 0;
+                g_ui.error_kind = UI_ERR_NONE;
                 g_ui.direct_error[0] = 0;
                 g_ui.advanced_open = 0;
                 g_ui.usb_help_open = 0;
                 if (nt == TRANSPORT_MODE_DIRECT) refresh_direct_adapters();
                 if (nt == TRANSPORT_MODE_BLUETOOTH) bt_refresh();
                 else if (nt == TRANSPORT_MODE_USB) usb_probe_start();
+                g_ui.prefs.last_transport = nt;
+                prefs_mark_dirty();
                 ui_log_add("已切换连接方式", 0);
             }
         }
         break;
     case ID_BT_MANUAL:
-        if (!g_ui.running) {
+        if (!ui_session_locked()) {
             g_ui.bt_manual = !g_ui.bt_manual;
             if (g_ui.edit_bt) SetWindowTextW(g_ui.edit_bt, g_ui.form_bt_manual);
             ui_log_add(g_ui.bt_manual ? "蓝牙：改用手动 12 位地址"
@@ -1180,19 +1575,19 @@ void ui_on_click(int id, int x, int y)
         }
         break;
     case ID_BT_RECHECK:
-        if (!g_ui.running) bt_refresh();
+        if (!ui_session_locked()) bt_refresh();
         break;
     case ID_BT_OPEN_SETTINGS:
         open_bluetooth_settings();
         break;
     case ID_USB_RECHECK:
-        if (!g_ui.running) usb_probe_start();
+        if (!ui_session_locked()) usb_probe_start();
         break;
     case ID_USB_HELP:
         g_ui.usb_help_open = !g_ui.usb_help_open;
         break;
     case ID_PASS_TOGGLE:
-        if (!g_ui.running && g_ui.transport == TRANSPORT_MODE_DIRECT) {
+        if (!ui_session_locked() && g_ui.transport == TRANSPORT_MODE_DIRECT) {
             g_ui.direct_show_pass = !g_ui.direct_show_pass;
             if (g_ui.edit_pass) {
                 SendMessageW(g_ui.edit_pass, EM_SETPASSWORDCHAR,
@@ -1203,7 +1598,7 @@ void ui_on_click(int id, int x, int y)
         break;
     case ID_ADAPTER0: case ID_ADAPTER1: case ID_ADAPTER2: case ID_ADAPTER3:
     case ID_ADAPTER4: case ID_ADAPTER5: case ID_ADAPTER6: case ID_ADAPTER7:
-        if (!g_ui.running && g_ui.transport == TRANSPORT_MODE_DIRECT) {
+        if (!ui_session_locked() && g_ui.transport == TRANSPORT_MODE_DIRECT) {
             int idx = id - ID_ADAPTER0;
             if (idx >= 0 && idx < g_direct_count &&
                 ui_direct_adapter_selectable(&g_direct_adapters[idx]) &&
@@ -1221,10 +1616,10 @@ void ui_on_click(int id, int x, int y)
         }
         break;
     case ID_RATE0: case ID_RATE1: case ID_RATE2:
-        if (!g_ui.running) { g_ui.seg_rate = id - ID_RATE0; g_ui.error = 0; }
+        if (!ui_session_locked()) { g_ui.seg_rate = id - ID_RATE0; g_ui.error = 0; }
         break;
     case ID_BUF0: case ID_BUF1: case ID_BUF2:
-        if (!g_ui.running) { g_ui.buf_idx = id - ID_BUF0; g_ui.error = 0; }
+        if (!ui_session_locked()) { g_ui.buf_idx = id - ID_BUF0; g_ui.error = 0; }
         break;
     case ID_SLIDER:
         g_ui.drag_slider = 1;
@@ -1243,6 +1638,9 @@ void ui_on_click(int id, int x, int y)
         int old_gain = g_ui.gain_db10;
         g_ui.gain_ext = !g_ui.gain_ext;
         g_ui.gain_db10 = eng_set_gain_ext(g_ui.gain_ext);
+        g_ui.prefs.gain_ext = g_ui.gain_ext ? 1 : 0;
+        g_ui.prefs.gain_db10 = g_ui.gain_db10;
+        prefs_mark_dirty();
         ui_log_add(g_ui.gain_ext
                        ? "扩展增益已开启：上限 +14.0 dB（501%）。高输入电平可能削波"
                        : "扩展增益已关闭：上限回到 +6.0 dB（200%）", 0);
@@ -1293,7 +1691,7 @@ void ui_on_click(int id, int x, int y)
         break;
     case ID_DIAG:
         g_ui.diag_open = !g_ui.diag_open;
-        if (g_ui.diag_open) ui_log_scroll(0);
+        if (g_ui.diag_open) { g_ui.settings_open = 0; ui_log_scroll(0); }
         break;
     case ID_DIAG_CLOSE: g_ui.diag_open = 0; break;
     case ID_COPYLOG: copy_log_snapshot(); break;
@@ -1336,7 +1734,9 @@ void ui_on_release(void)
     g_ui.drag_scroll_h = 0;
     g_ui.drag_scroll_v = 0;
     g_ui.drag_monvol = 0;
+    g_ui.drag_set_scroll = 0;
     if (GetCapture() == g_ui.hwnd) ReleaseCapture();
+    prefs_flush();
     g_dirty = 1;
 }
 
@@ -1356,42 +1756,47 @@ static void paint(HWND hwnd)
     EndPaint(hwnd, &ps);
 }
 
-static unsigned long layout_signature(void)
+static unsigned long long layout_signature(void)
 {
     UiStateInput st;
     UiChannelView cv;
     UiOutputView ov;
-    unsigned long s = 0;
+    unsigned long long s = 0;
     ui_state_input(&st);
     ui_channel_view(&st, ui_meter_phone_db(), ui_meter_signal_db(), ui_meter_peak_db(), &cv);
     ui_output_view(&st, &ov);
-    s |= (unsigned long)(g_ui.running ? 1 : 0);
-    s |= (unsigned long)(g_ui.st.state & 7) << 1;
-    s |= (unsigned long)(g_ui.st.frames > 0 ? 1 : 0) << 4;
-    s |= (unsigned long)(g_ui.mute ? 1 : 0) << 5;
-    s |= (unsigned long)(g_ui.transport & 3) << 6;
-    s |= (unsigned long)(g_ui.drv.state & 7) << 8;
-    s |= (unsigned long)(g_ui.error ? 1 : 0) << 11;
-    s |= (unsigned long)(g_ui.advanced_open ? 1 : 0) << 12;
-    s |= (unsigned long)(g_ui.monitor ? 1 : 0) << 13;
-    s |= (unsigned long)(g_ui.diag_open ? 1 : 0) << 14;
-    s |= (unsigned long)(g_ui.gain_ext ? 1 : 0) << 15;
-    s |= (unsigned long)(g_ui.gain_db10 > 30 ? 1 : 0) << 16;
-    s |= (unsigned long)(g_ui.gain_db10 <= -360 ? 1 : 0) << 17;
-    s |= (unsigned long)(cv.live ? 1 : 0) << 18;
-    s |= (unsigned long)(cv.from_known ? 1 : 0) << 19;
-    s |= (unsigned long)(cv.flag_on ? 1 : 0) << 20;
-    s |= (unsigned long)(cv.note_strong ? 1 : 0) << 21;
-    s |= (unsigned long)(g_ui.st.state == ST_STREAMING && g_ui.mute ? 1 : 0) << 22;
-    s |= (unsigned long)(ov.state & 7) << 23;
+    s |= (unsigned long long)(g_ui.running ? 1 : 0);
+    s |= (unsigned long long)(g_ui.st.state & 7) << 1;
+    s |= (unsigned long long)(g_ui.st.frames > 0 ? 1 : 0) << 4;
+    s |= (unsigned long long)(g_ui.mute ? 1 : 0) << 5;
+    s |= (unsigned long long)(g_ui.transport & 3) << 6;
+    s |= (unsigned long long)(g_ui.drv.state & 7) << 8;
+    s |= (unsigned long long)(g_ui.error ? 1 : 0) << 11;
+    s |= (unsigned long long)(g_ui.advanced_open ? 1 : 0) << 12;
+    s |= (unsigned long long)(g_ui.monitor ? 1 : 0) << 13;
+    s |= (unsigned long long)(g_ui.diag_open ? 1 : 0) << 14;
+    s |= (unsigned long long)(g_ui.gain_ext ? 1 : 0) << 15;
+    s |= (unsigned long long)(g_ui.gain_db10 > 30 ? 1 : 0) << 16;
+    s |= (unsigned long long)(g_ui.gain_db10 <= -360 ? 1 : 0) << 17;
+    s |= (unsigned long long)(cv.live ? 1 : 0) << 18;
+    s |= (unsigned long long)(cv.from_known ? 1 : 0) << 19;
+    s |= (unsigned long long)(cv.flag_on ? 1 : 0) << 20;
+    s |= (unsigned long long)(cv.note_strong ? 1 : 0) << 21;
+    s |= (unsigned long long)(g_ui.st.state == ST_STREAMING && g_ui.mute ? 1 : 0) << 22;
+    s |= (unsigned long long)(ov.state & 7) << 23;
     if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
         MicJoinSessionStatus js;
         mic_join_session_status(&js);
-        s |= (unsigned long)(js.phase & 7) << 26;
-        s |= (unsigned long)(js.engine_started ? 1 : 0) << 29;
+        s |= (unsigned long long)(js.phase & 7) << 26;
+        s |= (unsigned long long)(js.engine_started ? 1 : 0) << 29;
     }
-    s |= (unsigned long)(g_ui.bt_manual ? 1 : 0) << 30;
-    s |= (unsigned long)(g_ui.usb_help_open ? 1 : 0) << 31;
+    s |= (unsigned long long)(g_ui.bt_manual ? 1 : 0) << 30;
+    s |= (unsigned long long)(g_ui.usb_help_open ? 1 : 0) << 31;
+    s |= (unsigned long long)(g_ui.error_kind & 7) << 32;
+    s |= (unsigned long long)(ar_is_active(&g_ui.rc) ? 1 : 0) << 35;
+    s |= (unsigned long long)(ar_is_trying(&g_ui.rc) ? 1 : 0) << 36;
+    s |= (unsigned long long)(g_ui.rc.attempt & 3) << 37;
+    s |= (unsigned long long)(g_ui.settings_open ? 1 : 0) << 39;
     return s;
 }
 
@@ -1403,30 +1808,52 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         g_ui.hwnd = hwnd;
         g_ui.seg_rate = 0;
         g_ui.buf_idx = 1;
-        g_ui.gain_db10 = 0;
-        g_ui.transport = TRANSPORT_MODE_WIFI;
-        wcscpy(g_ui.form_host, L"192.168.1.100");
-        wcscpy(g_ui.form_port, L"8125");
+        if (g_ui.prefs.gain_db10 < GAIN_DB10_MIN) g_ui.prefs.gain_db10 = GAIN_DB10_MIN;
+        if (g_ui.prefs.gain_ext && g_ui.prefs.gain_db10 > GAIN_DB10_MAX_EXT)
+            g_ui.prefs.gain_db10 = GAIN_DB10_MAX_EXT;
+        if (!g_ui.prefs.gain_ext && g_ui.prefs.gain_db10 > GAIN_DB10_MAX)
+            g_ui.prefs.gain_db10 = GAIN_DB10_MAX;
+        g_ui.gain_ext = g_ui.prefs.gain_ext ? 1 : 0;
+        g_ui.gain_db10 = g_ui.prefs.gain_db10;
+        g_ui.transport = (g_ui.prefs.last_transport >= TRANSPORT_MODE_WIFI
+                          && g_ui.prefs.last_transport <= TRANSPORT_MODE_USB)
+                             ? g_ui.prefs.last_transport
+                             : TRANSPORT_MODE_WIFI;
+        wcscpy(g_ui.form_host, g_ui.prefs.wifi_host[0]
+                                  ? g_ui.prefs.wifi_host : L"192.168.1.100");
+        wcscpy(g_ui.form_port, g_ui.prefs.wifi_port[0]
+                                  ? g_ui.prefs.wifi_port : L"8125");
         g_ui.form_media[0] = 0;
-        wcscpy(g_ui.form_ssid, L"");
+        wcsncpy(g_ui.form_ssid, g_ui.prefs.direct_group, 95);
+        g_ui.form_ssid[95] = 0;
         wcscpy(g_ui.form_pass, L"");
+        wcsncpy(g_ui.form_bt_addr, g_ui.prefs.bt_addr, 15);
+        g_ui.form_bt_addr[15] = 0;
+        g_ui.bt_manual = 0;
+        g_ui.form_bt_manual[0] = 0;
+        g_ui.form_usb_serial[0] = 0;
         g_ui.direct_show_pass = 0;
         g_ui.direct_sel = -1;
         g_ui.direct_error[0] = 0;
+        g_ui.error_kind = UI_ERR_NONE;
+        ar_init(&g_ui.rc, g_ui.prefs.auto_reconnect);
+        eng_set_gain_ext(g_ui.gain_ext);
+        eng_set_gain_db(g_ui.gain_db10);
         rebuild_brushes();
         if (GetEnvironmentVariableW(L"MICLINK_SHOW_HELP", NULL, 0) > 0)
             PostMessageW(hwnd, WM_APP + 3, 0, 0);
-        g_ui.edit_host = CreateWindowExW(0, L"EDIT", L"192.168.1.100",
+        g_prefs_suppress++;
+        g_ui.edit_host = CreateWindowExW(0, L"EDIT", g_ui.form_host,
             WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_LEFT, 0, 0, 10, 10, hwnd, (HMENU)100, NULL, NULL);
-        g_ui.edit_port = CreateWindowExW(0, L"EDIT", L"8125",
+        g_ui.edit_port = CreateWindowExW(0, L"EDIT", g_ui.form_port,
             WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_LEFT, 0, 0, 10, 10, hwnd, (HMENU)101, NULL, NULL);
-        g_ui.edit_media = CreateWindowExW(0, L"EDIT", L"",
+        g_ui.edit_media = CreateWindowExW(0, L"EDIT", g_ui.form_media,
             WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_LEFT, 0, 0, 10, 10, hwnd, (HMENU)102, NULL, NULL);
-        g_ui.edit_ssid = CreateWindowExW(0, L"EDIT", L"",
+        g_ui.edit_ssid = CreateWindowExW(0, L"EDIT", g_ui.form_ssid,
             WS_CHILD | ES_AUTOHSCROLL | ES_LEFT, 0, 0, 10, 10, hwnd, (HMENU)103, NULL, NULL);
-        g_ui.edit_pass = CreateWindowExW(0, L"EDIT", L"",
+        g_ui.edit_pass = CreateWindowExW(0, L"EDIT", g_ui.form_pass,
             WS_CHILD | ES_AUTOHSCROLL | ES_LEFT | ES_PASSWORD, 0, 0, 10, 10, hwnd, (HMENU)104, NULL, NULL);
-        g_ui.edit_bt = CreateWindowExW(0, L"EDIT", L"",
+        g_ui.edit_bt = CreateWindowExW(0, L"EDIT", g_ui.form_bt_manual,
             WS_CHILD | ES_AUTOHSCROLL | ES_LEFT, 0, 0, 10, 10, hwnd, (HMENU)105, NULL, NULL);
         SetWindowTheme(g_ui.edit_host, L" ", L" ");
         SetWindowTheme(g_ui.edit_port, L" ", L" ");
@@ -1449,8 +1876,15 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             SendMessageW(g_ui.edit_pass, EM_SETLIMITTEXT, 63, 0);
             SendMessageW(g_ui.edit_bt, EM_SETLIMITTEXT, 63, 0);
         }
+        g_prefs_suppress--;
         monitor_init();
         monitor_snapshot(&g_ui.mon);
+        if (g_ui.mon.volume != g_ui.prefs.monitor_volume) {
+            monitor_volume(g_ui.prefs.monitor_volume < 0 ? 0
+                           : g_ui.prefs.monitor_volume > 100 ? 100
+                                                              : g_ui.prefs.monitor_volume);
+            monitor_snapshot(&g_ui.mon);
+        }
         g_ui.monitor = g_ui.mon.wanted;
         g_ui.cb_mon_device = CreateWindowExW(0, L"COMBOBOX", L"",
             WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
@@ -1500,8 +1934,26 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (code == EN_CHANGE && (id == 100 || id == 101 || id == 102 ||
                                   id == 103 || id == 104 || id == 105)) {
             form_sync_from_controls();
+            if (!g_prefs_suppress) {
+                if (id == 100) {
+                    wcsncpy(g_ui.prefs.wifi_host, g_ui.form_host, 255);
+                    g_ui.prefs.wifi_host[255] = 0;
+                    prefs_mark_dirty();
+                } else if (id == 101) {
+                    wcsncpy(g_ui.prefs.wifi_port, g_ui.form_port, 31);
+                    g_ui.prefs.wifi_port[31] = 0;
+                    prefs_mark_dirty();
+                } else if (id == 103) {
+                    wcsncpy(g_ui.prefs.direct_group, g_ui.form_ssid, 95);
+                    g_ui.prefs.direct_group[95] = 0;
+                    prefs_mark_dirty();
+                }
+                /* 102 媒体端口 / 104 直连口令 / 105 蓝牙手动地址不在记忆里；
+                 * 尤其 104 的 EN_CHANGE 绝不能写入 prefs。 */
+            }
             if (g_ui.error) {
                 g_ui.error = 0;
+                g_ui.error_kind = UI_ERR_NONE;
                 g_ui.direct_error[0] = 0;
             }
             ui_layout_compute();
@@ -1516,7 +1968,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         MonitorStatus mon;
         int was = g_ui.running;
         int mon_changed;
-        unsigned long sig;
+        unsigned long long sig;
         if (g_ui.toast[0] && g_ui.toast_until
             && (long)(GetTickCount() - g_ui.toast_until) >= 0) {
             g_ui.toast[0] = 0;
@@ -1531,11 +1983,32 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                               wcscmp(g_mon_last_selected, mon.selected_id) != 0;
             g_ui.mon = mon;
             g_ui.monitor = mon.wanted;
+            if (mon.volume >= 0 && mon.volume <= 100
+                && mon.volume != g_ui.prefs.monitor_volume) {
+                /* 监听实验室里的音量改动与主栏滑杆是同一份状态，也要记住。 */
+                g_ui.prefs.monitor_volume = mon.volume;
+                prefs_mark_dirty();
+            }
             g_dirty = 1;
             if (sel_changed) monitor_combo_refresh(0);
             else monitor_combo_sync();
         }
         g_ui.st = st;
+        if (g_ui.running && (st.state == ST_HANDSHAKE || st.state == ST_STREAMING)) {
+            if (!g_session_established) {
+                g_session_established = 1;
+                if (ar_is_trying(&g_ui.rc)) {
+                    ar_attempt_succeeded(&g_ui.rc);
+                    ui_log_add("自动重连成功，继续当前连接", 2);
+                    g_ui.error = 0;
+                    g_ui.error_kind = UI_ERR_NONE;
+                }
+                if (g_startup_attempt_active) {
+                    g_startup_attempt_active = 0;
+                    startup_once_result(&g_startup_once, 1);
+                }
+            }
+        }
         if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
             if (g_ui.running) {
                 MicJoinSessionStatus js;
@@ -1546,9 +2019,9 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     ui_log_add(js.error[0] ? js.error : "无线直连加入失败", 1);
                     mic_join_session_stop(); /* worker 已终态：回收并清空状态；错误另存供界面映射 */
                     g_ui.running = 0;
-                    g_ui.error = 1;
                     if (g_ui.mute) { g_ui.mute = 0; eng_set_mute(0); }
                     refresh_direct_adapters();
+                    on_session_ended(1, ui_now_ms());
                     g_dirty = 1;
                 } else if (js.phase == MIC_JOIN_SESSION_IDLE) {
                     /* 对端正常关闭或 worker 自行结束（非用户断开路径）。 */
@@ -1557,22 +2030,24 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     if (g_ui.mute) { g_ui.mute = 0; eng_set_mute(0); }
                     ui_log_add("无线直连会话已结束", 0);
                     refresh_direct_adapters();
+                    on_session_ended(0, ui_now_ms());
                     g_dirty = 1;
                 }
             }
         } else if (g_ui.running && (st.state == ST_IDLE || st.state == ST_ERROR)) {
             g_ui.running = 0;
-            g_ui.error = (st.state == ST_ERROR) ? 1 : g_ui.error;
             if (st.state == ST_ERROR) ui_log_add(st.last_error, 1);
             if (g_ui.mute) { g_ui.mute = 0; eng_set_mute(0); }
+            on_session_ended(st.state == ST_ERROR, ui_now_ms());
             g_dirty = 1;
         }
+        reconnect_poll_and_start(ui_now_ms());
         ui_meter_update(&st, g_ui.running);
         poll_driver_job();
 
         sig = layout_signature();
         {
-            static unsigned long last_sig;
+            static unsigned long long last_sig;
             if (sig != last_sig || mon_changed) {
                 last_sig = sig;
                 ui_layout_compute();
@@ -1587,6 +2062,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             g_dirty = 1;
         }
         g_ui.tick++;
+        if (g_prefs_dirty && (g_ui.tick % 31 == 0)) prefs_save_now();
         if (g_ui.tick % 250 == 0) monitor_combo_refresh(0);
         if (g_ui.tick % 125 == 0) {
             DrvJobStatus js;
@@ -1616,7 +2092,8 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
             }
         }
-        if (g_ui.running || was || ui_meter_state() != 0 || g_ui.drag_slider ||
+        if (g_ui.running || was || ui_meter_state() != 0 || ar_is_active(&g_ui.rc) ||
+            g_ui.drag_slider ||
             g_ui.drag_scroll_h || g_ui.drag_scroll_v || g_ui.drag_monvol) {
             InvalidateRect(hwnd, NULL, FALSE);
         } else if (g_dirty) {
@@ -1634,6 +2111,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_APP + 2:
+        if (ar_is_active(&g_ui.rc)) cancel_auto_reconnect(AR_CANCEL_USER);
         if (!g_ui.running) toggle_connection();
         return 0;
     case WM_APP + 3:
@@ -1677,10 +2155,28 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             toggle_connection();
         return 0;
     }
+    case WM_APP + 6:
+        startup_auto_connect_now();
+        return 0;
     case WM_MOUSEWHEEL: {
         int d = GET_WHEEL_DELTA_WPARAM(wp);
         POINT point = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         ScreenToClient(hwnd, &point);
+        if (g_ui.settings_open) {
+            if (PtInRect(&g_lo.set_panel, point)) {
+                int v = g_ui.settings_scroll + (d < 0 ? sd(48) : -sd(48));
+                if (v < 0) v = 0;
+                if (v > g_lo.set_max_scroll) v = g_lo.set_max_scroll;
+                if (v != g_ui.settings_scroll) {
+                    g_ui.settings_scroll = v;
+                    ui_layout_compute();
+                    place_edits();
+                    g_dirty = 1;
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
+            }
+            return 0;
+        }
         if (g_ui.diag_open) {
             if (PtInRect(&g_lo.diag_panel, point)) ui_log_scroll(-(d / WHEEL_DELTA) * 3);
             InvalidateRect(hwnd, NULL, FALSE);
@@ -1742,10 +2238,14 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ui_log_scroll_to(y);
             InvalidateRect(hwnd, NULL, FALSE);
         }
+        if (g_ui.drag_set_scroll) {
+            settings_scroll_to(y);
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
         if (g_ui.drag_scroll_h) scroll_h_to(x);
         if (g_ui.drag_scroll_v) scroll_v_to(y);
         SetCursor(LoadCursorW(NULL, (LPCWSTR)((h == ID_SLIDER || h == ID_MON_VOL || h == ID_SCROLL_H) ? IDC_SIZEWE :
-                              h == ID_SCROLL_V ? IDC_SIZENS :
+                              (h == ID_SCROLL_V || h == ID_SETTINGS_SCROLL) ? IDC_SIZENS :
                               (h != ID_NONE) ? IDC_HAND : IDC_ARROW)));
         return 0;
     }
@@ -1768,7 +2268,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_CAPTURECHANGED:
         g_ui.drag_log = g_ui.drag_slider = g_ui.drag_scroll_h = g_ui.drag_scroll_v =
-            g_ui.drag_monvol = 0;
+            g_ui.drag_monvol = g_ui.drag_set_scroll = 0;
         return 0;
     case WM_DEVICECHANGE:
         monitor_combo_refresh(1);
@@ -1783,9 +2283,11 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_KEYDOWN:
         if (wp == VK_ESCAPE) {
             if (ui_help_is_open()) ui_help_close();
+            else if (g_ui.settings_open) { g_ui.settings_open = 0; ui_layout_compute(); place_edits(); InvalidateRect(hwnd, NULL, FALSE); }
             else if (g_ui.diag_open) { g_ui.diag_open = 0; ui_layout_compute(); place_edits(); InvalidateRect(hwnd, NULL, FALSE); }
         }
-        if (wp == VK_RETURN && GetFocus() != g_ui.edit_host && GetFocus() != g_ui.edit_port &&
+        if (wp == VK_RETURN && !g_ui.settings_open &&
+            GetFocus() != g_ui.edit_host && GetFocus() != g_ui.edit_port &&
             GetFocus() != g_ui.edit_media && GetFocus() != g_ui.edit_ssid &&
             GetFocus() != g_ui.edit_pass)
             toggle_connection();
@@ -1811,7 +2313,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (p.x < bw) return HTLEFT;
         if (p.x > g_ui.w - bw) return HTRIGHT;
         if (p.y < ui_title_h()) {
-            if (PtInRect(&g_lo.btn_theme, p) || PtInRect(&g_lo.btn_min, p) ||
+            if (PtInRect(&g_lo.btn_settings, p) || PtInRect(&g_lo.btn_theme, p) || PtInRect(&g_lo.btn_min, p) ||
                 PtInRect(&g_lo.btn_max, p) || PtInRect(&g_lo.btn_close, p))
                 return HTCLIENT;
             return HTCAPTION;
@@ -1826,6 +2328,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_DESTROY:
         KillTimer(hwnd, 1);
+        prefs_flush();
         if (g_usb_thread) {
             transport_cancel();            /* 让后台探测尽快结束并回收它自己的 ADB 进程 */
             WaitForSingleObject(g_usb_thread, 1500);
@@ -1853,6 +2356,7 @@ static void on_forwarded(const wchar_t *cmdline)
     cli_set_defaults(&a);
     if (cli_parse(&a, argc, argv)) {
         if (a.driver_pack) drv_set_external_pack(a.driver_pack);
+        if (a.connect) g_startup_auto_done = 1; /* 第二实例的 --connect 优先于启动自动连接 */
         if (a.connect && !g_ui.running) {
             wchar_t port[16];
             if (a.transport >= 0 && a.transport <= 3) {
@@ -1952,6 +2456,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE prev, LPSTR cmd, int show)
         theme_apply(g_args.dark ? 1 : 0);
         g_ui.dark = g_th.dark;
     }
+    prefs_default_path(g_prefs_path, MAX_PATH);
+    prefs_load(g_prefs_path, &g_ui.prefs);
 
     {
         WNDCLASSEXW wc;
@@ -2009,7 +2515,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE prev, LPSTR cmd, int show)
     SetWindowPos(hwnd, NULL, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 
+    g_prefs_suppress++;
     cli_apply_to_ui(&g_args);
+    g_prefs_suppress--;
     form_sync_from_controls();
     if (g_ui.transport == TRANSPORT_MODE_DIRECT) refresh_direct_adapters();
     if (g_ui.transport == TRANSPORT_MODE_BLUETOOTH) {
@@ -2043,6 +2551,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE prev, LPSTR cmd, int show)
 
     if (g_args.connect && g_args.host_pos && g_ui.transport != TRANSPORT_MODE_USB)
         PostMessageW(hwnd, WM_APP + 2, 0, 0);
+    if (g_args.connect) {
+        g_startup_auto_done = 1;
+    } else {
+        PostMessageW(hwnd, WM_APP + 6, 0, 0);
+    }
 
     while (GetMessageW(&m, NULL, 0, 0) > 0) {
         if (monitor_handle_message(&m)) continue;
