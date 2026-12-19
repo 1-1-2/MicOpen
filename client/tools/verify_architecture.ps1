@@ -134,8 +134,11 @@ $sources = @(
     'src/join.c', 'src/join_session.c',
     'src/prefs.c', 'src/auto_reconnect.c', 'src/startup.c'
 )
+# Zig's cc ignores GCC's -mwindows (it warns "argument unused during
+# compilation") and leaves the PE as a console binary. Use the linker flag so
+# this verification rebuild keeps build\womic.exe a Windows GUI executable.
 $buildArgs = @(
-    'cc', '-Os', '-s', '-mwindows', '-std=c99', '-Wall', '-Wno-unused-function',
+    'cc', '-Os', '-s', '-Wl,--subsystem,windows', '-std=c99', '-Wall', '-Wno-unused-function',
     '-DMICLINK_HAVE_OPUS=1', '-Ideps/opus/include', '-Wl,--gc-sections',
     '-o', 'build\womic.exe'
 ) + $sources + @(
@@ -171,6 +174,9 @@ foreach ($need in @('build\monitor.o', 'build\app_res.o', 'deps\opus\lib\libopus
 Push-Location $client
 try {
     Invoke-Native 'rebuild womic.exe (portable zig)' $Zig $buildArgs
+    Invoke-Native 'check womic.exe PE contract' $Python @(
+        (Join-Path $client 'tools\check_pe.py'), 'build\womic.exe', 'app'
+    )
     Invoke-Native 'compile test_architecture.exe' $Zig $testCompileArgs
     Invoke-Native 'run test_architecture.exe' $testExePath @()
     Invoke-Native 'compile test_ui_model.exe' $Zig $uiTestCompileArgs

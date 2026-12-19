@@ -9,16 +9,18 @@
 判据（读 PE 节表 + 只在 .rsrc 的原始字节范围内找标识，避免把 .rdata 里的
 同名字符串常量算进来）：
 
-  app         · .rsrc 非空、VS_VERSION_INFO 已嵌入、产品名存在
+  app         · PE 子系统必须是 Windows GUI (2)（否则双击会开控制台黑框）
+              · .rsrc 非空、VS_VERSION_INFO 已嵌入、产品名存在
               · manifest 必须是 asInvoker（应用本体日常不弹 UAC）
               · **.rsrc 里不许出现 MICLDRV1** —— 应用本体必须一个第三方驱动字节都不带
               · **整份二进制不许出现解包功能的标识串** —— 应用侧不带解包能力（R-42 改道）
-  drvinst     · .rsrc 非空、VS_VERSION_INFO 已嵌入、产品名存在
+  drvinst     · PE 子系统必须是 Console (3)（菜单/脚本安装器）
+              · .rsrc 非空、VS_VERSION_INFO 已嵌入、产品名存在
               · manifest 必须是 requireAdministrator（双击自动申请提权）
               · **.rsrc 里必须有 MICLDRV1**，且头合法（ver=1, count<=8）
                 count=0 是源码树的空包兜底（合法形态，只提示不判失败）
               · **整份二进制不许出现解包功能的标识串** —— 发布版安装器不带该能力
-  drvinst-dev · 与 drvinst 相同的外壳要求
+  drvinst-dev · 与 drvinst 相同的 PE 子系统与外壳要求
               · **必须出现解包功能的标识串** —— 开发分支确实带上了这个能力
                 （否则宏没生效，/import-setup 会变成空壳）
 
@@ -64,6 +66,11 @@ def sections(data: bytes) -> list[tuple[str, int, int, int]]:
     return out
 
 
+def pe_subsystem(data: bytes) -> int:
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    return struct.unpack_from("<H", data, pe + 24 + 68)[0]
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 3 or argv[2] not in ("app", "drvinst", "drvinst-dev"):
         print(__doc__)
@@ -80,6 +87,12 @@ def main(argv: list[str]) -> int:
         return cond
 
     secs = sections(data)
+    expected_subsystem = 2 if kind == "app" else 3
+    actual_subsystem = pe_subsystem(data)
+    chk(actual_subsystem == expected_subsystem,
+        "PE 子系统为 %d（期望 %d：%s）" % (
+            actual_subsystem, expected_subsystem,
+            "Windows GUI" if expected_subsystem == 2 else "Console"))
     rsrc = [s for s in secs if s[0] == ".rsrc"]
     chk(bool(rsrc) and max(s[1] for s in rsrc) > 8192,
         ".rsrc 段存在且非空 (%d B)" % (max(s[1] for s in rsrc) if rsrc else 0))
