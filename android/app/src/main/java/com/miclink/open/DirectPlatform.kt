@@ -239,7 +239,23 @@ class AndroidDirectPlatform(private val context: Context) : DirectPlatform {
     override fun createGroup(callback: (DirectActionResult) -> Unit) {
         val m = manager ?: return
         val ch = channel ?: return
-        // 公开 API 无参建组：GO 频段跟随手机当前 Wi-Fi（本地已验证唯一可行手段）。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                // WPS E1 diagnostic: force the GO onto a 2.4 GHz social channel
+                // instead of following the phone's current STA channel. The
+                // Builder defaults to a temporary group (no persistent record).
+                val config = WifiP2pConfig.Builder()
+                    .setNetworkName("DIRECT-mg-wps")
+                    .setPassphrase("miclink-wps-2437")
+                    .setGroupOperatingFrequency(2437)
+                    .build()
+                m.createGroup(ch, config, actionListener(callback))
+                return
+            } catch (e: RuntimeException) {
+                log("createGroup(freq=2437) failed: ${e.javaClass.simpleName}: ${e.message}")
+            }
+        }
+        // Fallback: GO frequency follows the phone's current Wi-Fi.
         m.createGroup(ch, actionListener(callback))
     }
 

@@ -1,0 +1,5 @@
+winrt-runtime>=4.0,<5
+winrt-Windows.Devices.WiFiDirect>=4.0
+winrt-Windows.Devices.Enumeration>=4.0
+winrt-Windows.Foundation>=4.0
+winrt-Windows.Networking>=4.0

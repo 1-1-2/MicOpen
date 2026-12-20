@@ -105,6 +105,25 @@ class DirectSessionTest {
         assertTrue(h.failures.isEmpty())
     }
 
+    @Test fun goStartsDiscoveryAfterReadyAndStopsOnClose() {
+        val h = harness(true) { configureGoCreate() }
+        h.start()
+        assertEquals(1, h.fake.discoverCount)
+        h.session.close()
+        assertEquals(1, h.fake.stopDiscoveryCount)
+    }
+
+    @Test fun goDiscoveryFailureRetriesAfterDelay() {
+        val h = harness(true) {
+            configureGoCreate()
+            onDiscover = { DirectActionResult(false, 2) }
+        }
+        h.start()
+        assertEquals(1, h.fake.discoverCount)
+        h.fake.advance(15_000)
+        assertEquals(2, h.fake.discoverCount)
+    }
+
     @Test fun goCreateAckAloneDoesNotDeliverUntilGroupIsFormedAndAddressReady() {
         val h = harness(true) {
             onCreateGroup = { f ->

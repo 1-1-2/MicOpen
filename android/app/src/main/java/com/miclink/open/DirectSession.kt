@@ -74,8 +74,10 @@ class DirectSession(
     private var startDeadline: DirectTask? = null
     private var retryTask: DirectTask? = null
     private var rediscoverTask: DirectTask? = null
+    private var goDiscoveryTask: DirectTask? = null
     private var passphraseTask: DirectTask? = null
     private var releaseTask: DirectTask? = null
+    private var goDiscoveryRequested = false
 
     /** 手机加入方向：当前搜索到的电脑（按组主优先、名称排序）。 */
     var peers: List<DirectPeer> = emptyList()
@@ -169,6 +171,42 @@ class DirectSession(
             fail("建组权限已被撤销")
         } catch (e: RuntimeException) {
             fail("建组失败：${e.message}")
+        }
+    }
+
+    /**
+     * 手机 GO 建组后保持 Wi-Fi Direct 可发现，供 Windows AEP/GC 搜索。
+     * Android 10 没有公开的 startListening，使用 discoverPeers；发现失败时延迟重试，
+     * 不在普通 WPA2 加入路径中改变任何行为。
+     */
+    private fun makeGoDiscoverable() {
+        if (!phoneGo || closed || !delivered) return
+        goDiscoveryRequested = true
+        try {
+            platform.discoverPeers { result ->
+                if (closed || !phoneGo || !delivered) return@discoverPeers
+                if (result.success) {
+                    log("GO peer discovery started")
+                } else {
+                    log("GO peer discovery failed reason=${result.reason}")
+                    scheduleGoRediscover()
+                }
+            }
+        } catch (_: SecurityException) {
+            log("GO peer discovery permission denied")
+            scheduleGoRediscover()
+        } catch (e: RuntimeException) {
+            log("GO peer discovery unavailable: ${e.javaClass.simpleName}")
+            scheduleGoRediscover()
+        }
+    }
+
+    private fun scheduleGoRediscover() {
+        if (!phoneGo || closed || !delivered) return
+        goDiscoveryTask?.cancel()
+        goDiscoveryTask = platform.schedule(REDISCOVER_DELAY_MS) {
+            goDiscoveryTask = null
+            if (!closed && phoneGo && delivered) makeGoDiscoverable()
         }
     }
 
@@ -416,6 +454,7 @@ class DirectSession(
         log("group owner ready interface=${group.interfaceName} local=$address; IPv4 ready")
         deliverReady(address)
         if (!closed) message("已建组，等待电脑加入并连接")
+        makeGoDiscoverable()
     }
 
     private fun handleJoinGroup(token: Long, info: DirectConnectionInfo, group: DirectGroupInfo?) {
@@ -585,6 +624,7 @@ class DirectSession(
         startDeadline?.cancel(); startDeadline = null
         retryTask?.cancel(); retryTask = null
         rediscoverTask?.cancel(); rediscoverTask = null
+        goDiscoveryTask?.cancel(); goDiscoveryTask = null
         passphraseTask?.cancel(); passphraseTask = null
         passphraseScheduled = false
         peers = emptyList()
@@ -597,6 +637,13 @@ class DirectSession(
             // Receiver already gone.
         }
         if (phoneGo) {
+            if (goDiscoveryRequested) {
+                try {
+                    platform.stopDiscovery()
+                } catch (_: RuntimeException) {
+                    // Discovery not active / channel gone.
+                }
+            }
             cleanupOwnGroup()
         } else {
             if (discoveryRequested) {
