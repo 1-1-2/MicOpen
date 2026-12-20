@@ -1159,7 +1159,7 @@ void ui_draw_access(HDC dc)
     if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
         if (!ui_session_locked()) {
             const wchar_t *wps_hint =
-                L"点此选择手机并发起 WPS 配对；需在手机上点“连接”确认。下面仍可用组名与口令加入。";
+                L"点此选择手机并发起 WPS 配对；需在手机上点“连接”确认。";
             int wh = ui_text_wrap_h(wps_hint, inner, 14, FW_NORMAL, 0);
             draw_button04(dc, g_lo.btn_wps, L"WPS 配对（免口令）", BTN04_SECONDARY,
                           1, g_ui.hover == ID_WPS, 15);
@@ -1167,6 +1167,11 @@ void ui_draw_access(HDC dc)
             ui_text(dc, (RECT){ in_l, dy, in_r, dy + wh }, wps_hint, body, g_th.ink_3,
                     DT_LEFT | DT_TOP | DT_WORDBREAK);
             dy += wh + sd(8);
+            draw_button04(dc, g_lo.btn_wps_manual,
+                          g_ui.direct_manual_open ? L"收起口令加入"
+                                                  : L"使用组名与口令加入（备用）",
+                          BTN04_GHOST, 1, g_ui.hover == ID_WPS_MANUAL, 14);
+            dy += sd(30) + sd(4);
         }
         if (ui_session_locked()) {
             draw_direct_lock_summary(dc, in_l, in_r, dy, st.direct_local_ipv4);
@@ -1174,7 +1179,7 @@ void ui_draw_access(HDC dc)
             ui_text(dc, (RECT){ in_l, dy, in_r, dy + sd(22) }, L"输入已锁定，断开或取消后可以修改。",
                     body, g_th.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             dy += sd(22) + sd(4);
-        } else {
+        } else if (g_ui.direct_manual_open) {
             int selidx = ui_direct_selected_index();
             int cnt = ui_direct_adapter_count();
             int i;
@@ -1468,18 +1473,20 @@ void ui_draw_access(HDC dc)
     }
 
     /* 唯一主操作 + 门控/辅助句 */
-    draw_button04(dc, g_lo.btn_conn, pv.label,
-                  (pv.action == UI_ACT_DISCONNECT || pv.action == UI_ACT_CANCEL)
-                      ? BTN04_SECONDARY : BTN04_PRIMARY,
-                  pv.enabled, g_ui.hover == ID_CONN, 16);
-    {
-        const wchar_t *line = pv.guard[0] ? pv.guard : pv.helper;
-        if (line[0]) {
-            int gy = g_lo.btn_conn.bottom + sd(6);
-            int h = ui_text_wrap_h(line, inner, 14, FW_NORMAL, 0);
-            ui_text(dc, (RECT){ in_l, gy, in_r, gy + h }, line, body,
-                    pv.guard[0] ? g_th.clay_ink : g_th.ink_3,
-                    DT_LEFT | DT_TOP | DT_WORDBREAK);
+    if (!IsRectEmpty(&g_lo.btn_conn)) {
+        draw_button04(dc, g_lo.btn_conn, pv.label,
+                      (pv.action == UI_ACT_DISCONNECT || pv.action == UI_ACT_CANCEL)
+                          ? BTN04_SECONDARY : BTN04_PRIMARY,
+                      pv.enabled, g_ui.hover == ID_CONN, 16);
+        {
+            const wchar_t *line = pv.guard[0] ? pv.guard : pv.helper;
+            if (line[0]) {
+                int gy = g_lo.btn_conn.bottom + sd(6);
+                int h = ui_text_wrap_h(line, inner, 14, FW_NORMAL, 0);
+                ui_text(dc, (RECT){ in_l, gy, in_r, gy + h }, line, body,
+                        pv.guard[0] ? g_th.clay_ink : g_th.ink_3,
+                        DT_LEFT | DT_TOP | DT_WORDBREAK);
+            }
         }
     }
 }

@@ -415,6 +415,7 @@ typedef struct {
     wchar_t form_ssid[96];     /* 无线直连表单值（EDIT 控件的同源快照） */
     wchar_t form_pass[96];
     int   direct_show_pass;    /* 口令输入框当前是否明文显示 */
+    int   direct_manual_open;  /* 直连页：默认隐藏的组名/口令备用加入表单是否展开 */
     int   direct_sel;          /* 当前选中的网卡下标（main.c 的候选缓存） */
     char  direct_error[256];   /* 最近一次加入失败的原始原因（只给映射/排查，无口令） */
     /* 04 蓝牙 / USB 接入：表单快照 + 最近一次只读探测结果（不是连接事实） */
@@ -480,6 +481,7 @@ enum {
     ID_SET_CLEAR,              /* 设置：清空已记住的内容 */
     ID_SETTINGS_SCROLL,        /* 设置抽屉滚动条 */
     ID_WPS,                    /* 无线直连：WPS 免口令配对入口 */
+    ID_WPS_MANUAL,             /* 无线直连：展开/收起口令备用加入 */
     /* 以下是无障碍/键盘焦点用的逻辑 id，与原生子控件的 HWND 控件号（100..105,
      * 110）错开，避免与菜单/命令 id 混用。 */
     ID_EDIT_HOST = 200,

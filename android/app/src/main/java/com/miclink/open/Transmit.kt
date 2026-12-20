@@ -604,7 +604,7 @@ object Transmit {
         val name = group.networkName.takeIf { it.isNotBlank() } ?: return null
         val pass = group.passphrase?.takeIf { it.isNotBlank() }
         val intro = "手机已建组。在电脑的 MicLink 里选「无线直连」：点「WPS 配对」并在手机上确认；也可以用下面的组名与口令加入："
-        val footNote = "WPS 配对不需要口令；口令加入仍可用，但需在 MicLink 里手动填写。"
+        val footNote = "WPS 配对不需要口令；口令加入仍可用，需在 MicLink 里选用无线网卡并手动填写。"
         return if (pass != null) {
             DirectHandoff(
                 intro = intro,

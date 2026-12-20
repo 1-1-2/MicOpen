@@ -386,11 +386,25 @@ void connectDevice(Session& session,std::shared_ptr<Picker> const& p,DeviceInfor
             try {
                 p->ceremony=(int)e.PairingKind();
                 if (cancelled(*p)) return;
-                if (e.PairingKind()==DevicePairingKinds::ConfirmOnly
-                    || e.PairingKind()==DevicePairingKinds::DisplayPin
+                if (e.PairingKind()==DevicePairingKinds::ConfirmOnly) {
+                    /* The proven Python probe blocks this event handler thread
+                     * for 30s, calls Accept and then completes the deferral.
+                     * Calling Accept later from the UI-thread timer (after
+                     * marshaling the args) was accepted without error, but
+                     * Windows never started the WPS exchange. Keep Accept on
+                     * the event thread, matching the probe's working path. */
+                    auto deferral=e.GetDeferral();
+                    SetWindowTextW(p->status,L"请在手机上点“连接”确认邀请。\nWindows 将在约 30 秒后继续配对。");
+                    Sleep(30000);
+                    if (!cancelled(*p)) {
+                        SetWindowTextW(p->status,L"正在请 Windows 确认配对…");
+                        e.Accept();
+                        p->accepted=true;
+                    }
+                    deferral.Complete();
+                } else if (e.PairingKind()==DevicePairingKinds::DisplayPin
                     || e.PairingKind()==DevicePairingKinds::ProvidePin) {
                     auto prompt=std::make_shared<PairPrompt>();prompt->args=e;prompt->deferral=e.GetDeferral();
-                    prompt->confirmAt=GetTickCount64()+30000;
                     std::lock_guard lock(p->mutex);p->prompts.push_back(prompt);
                 }
             } catch (hresult_error const& error) {p->pairingError=error.code().value;p->aborted=true;}

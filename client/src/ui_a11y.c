@@ -286,6 +286,11 @@ int ui_a11y_build(UiA11yItem *out, int cap)
     } else if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
         add_button(&l, ID_WPS, L"WPS 配对（免口令）", 1, 0,
                    L"打开手机选择窗口并通过 WPS PBC 配对；需要在手机上确认连接邀请");
+        add_button(&l, ID_WPS_MANUAL,
+                   g_ui.direct_manual_open ? L"收起口令加入" : L"使用组名与口令加入（备用）",
+                   1, g_ui.direct_manual_open ? STATE_SYSTEM_EXPANDED : STATE_SYSTEM_COLLAPSED,
+                   L"备用口令加入方式；展开后填写组名、口令和无线网卡");
+        if (g_ui.direct_manual_open) {
         edit_text(g_ui.edit_ssid, g_ui.form_ssid, name, 512);
         add(&l, ID_EDIT_SSID, ROLE_SYSTEM_TEXT, 0, 1, NULL, L"组名",
             name, L"手机无线直连页面显示的组名");
@@ -320,6 +325,7 @@ int ui_a11y_build(UiA11yItem *out, int cap)
                 L"无线网卡选择的就地错误");
         add(&l, 0, ROLE_SYSTEM_STATICTEXT, 0, 0, NULL, ui_direct_hint_text(), NULL,
             L"无线直连加入说明：只使用所选网卡，产品不切换默认路由或上网网卡");
+        }
     } else if (g_ui.transport == TRANSPORT_MODE_BLUETOOTH) {
         for (i = 0; i < g_lo.bt_dev_count && i < UI_BT_MAX_PAIRED; i++) {
             wchar_t addr[16];
@@ -381,8 +387,9 @@ int ui_a11y_build(UiA11yItem *out, int cap)
         if (!IsRectEmpty(&g_lo.btn_error_diag))
             add_button(&l, ID_ERROR_DIAG, L"查看排查", 1, 0, L"打开排查抽屉查看原始错误");
     }
-    add_button(&l, ID_CONN, pv.label, pv.enabled, 0,
-               pv.guard[0] ? pv.guard : (pv.helper[0] ? pv.helper : NULL));
+    if (!IsRectEmpty(&g_lo.btn_conn))
+        add_button(&l, ID_CONN, pv.label, pv.enabled, 0,
+                   pv.guard[0] ? pv.guard : (pv.helper[0] ? pv.helper : NULL));
 
     /* ---------------- 通道 ---------------- */
     {
@@ -473,6 +480,7 @@ int ui_a11y_rect(int id, RECT *out)
     case ID_EDIT_BT: r = g_lo.ed_bt; break;
     case ID_PASS_TOGGLE: r = g_lo.btn_pass; break;
     case ID_WPS: r = g_lo.btn_wps; break;
+    case ID_WPS_MANUAL: r = g_lo.btn_wps_manual; break;
     case ID_ADV: r = g_lo.btn_adv; break;
     case ID_RATE0: case ID_RATE1: case ID_RATE2:
         r = g_lo.seg_rate[id - ID_RATE0]; break;

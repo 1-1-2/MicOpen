@@ -1704,6 +1704,12 @@ void ui_on_click(int id, int x, int y)
         if (!ui_session_locked() && g_ui.transport == TRANSPORT_MODE_DIRECT)
             start_direct_wps();
         break;
+    case ID_WPS_MANUAL:
+        if (!ui_session_locked() && g_ui.transport == TRANSPORT_MODE_DIRECT) {
+            g_ui.direct_manual_open = !g_ui.direct_manual_open;
+            if (!g_ui.direct_manual_open) g_ui.direct_error[0] = 0;
+        }
+        break;
     case ID_ADV:
         if (!ui_session_locked()) g_ui.advanced_open = !g_ui.advanced_open;
         break;
@@ -1977,6 +1983,7 @@ static unsigned long long layout_signature(void)
     }
     s |= (unsigned long long)(g_ui.bt_manual ? 1 : 0) << 30;
     s |= (unsigned long long)(g_ui.usb_help_open ? 1 : 0) << 31;
+    s |= (unsigned long long)(g_ui.direct_manual_open ? 1 : 0) << 33;
     s |= (unsigned long long)(g_ui.error_kind & 7) << 32;
     s |= (unsigned long long)(ar_is_active(&g_ui.rc) ? 1 : 0) << 35;
     s |= (unsigned long long)(ar_is_trying(&g_ui.rc) ? 1 : 0) << 36;

@@ -35,6 +35,7 @@ static void empty_rects(void)
     SetRectEmpty(&g_lo.ed_host); SetRectEmpty(&g_lo.ed_port); SetRectEmpty(&g_lo.ed_media);
     SetRectEmpty(&g_lo.ed_ssid); SetRectEmpty(&g_lo.ed_pass); SetRectEmpty(&g_lo.btn_pass);
     SetRectEmpty(&g_lo.btn_wps);
+    SetRectEmpty(&g_lo.btn_wps_manual);
     g_lo.adapter_row_count = 0;
     SetRectEmpty(&g_lo.btn_adv); SetRectEmpty(&g_lo.btn_conn);
     SetRectEmpty(&g_lo.btn_error_diag);
@@ -154,10 +155,13 @@ static void layout_once(void)
         if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
             if (!ui_session_locked()) {
                 const wchar_t *wps_hint =
-                    L"点此选择手机并发起 WPS 配对；需在手机上点“连接”确认。下面仍可用组名与口令加入。";
+                    L"点此选择手机并发起 WPS 配对；需在手机上点“连接”确认。";
                 g_lo.btn_wps = R4(in_l, dy, in_r, dy + sd(40));
                 dy += sd(40) + sd(6);
                 dy += ui_text_wrap_h(wps_hint, inner, 14, FW_NORMAL, 0) + sd(8);
+                g_lo.btn_wps_manual = R4(in_l, dy, in_r, dy + sd(30));
+                dy += sd(30) + sd(4);
+                if (g_ui.direct_manual_open) {
                 /* 组名 */
                 dy += sd(22);
                 g_lo.ed_ssid = R4(in_l, dy, in_r, dy + sd(38));
@@ -200,6 +204,7 @@ static void layout_once(void)
                     }
                     if (note[0]) dy += ui_text_wrap_h(note, inner, 14, FW_NORMAL, 0) + sd(4);
                     dy += ui_text_wrap_h(ui_direct_hint_text(), inner, 14, FW_NORMAL, 0) + sd(6);
+                }
                 }
             } else {
                 /* 连接期间只读摘要（4 行，与 Wi-Fi 摘要同高） */
@@ -393,12 +398,16 @@ static void layout_once(void)
         }
 
         /* 唯一主操作 */
-        g_lo.btn_conn = R4(in_l, dy, in_r, dy + sd(42));
-        dy += sd(42) + sd(6);
-        {
-            const wchar_t *line = pv.guard[0] ? pv.guard : pv.helper;
-            if (line[0]) dy += ui_text_wrap_h(line, inner, 14, FW_NORMAL, 0);
-            dy += sd(6);
+        if (!(g_ui.transport == TRANSPORT_MODE_DIRECT && !g_ui.direct_manual_open && !ui_session_locked())) {
+            g_lo.btn_conn = R4(in_l, dy, in_r, dy + sd(42));
+            dy += sd(42) + sd(6);
+            {
+                const wchar_t *line = pv.guard[0] ? pv.guard : pv.helper;
+                if (line[0]) dy += ui_text_wrap_h(line, inner, 14, FW_NORMAL, 0);
+                dy += sd(6);
+            }
+        } else {
+            SetRectEmpty(&g_lo.btn_conn);
         }
         dy += sd(10);
         if (dy > doc_bottom) doc_bottom = dy;
@@ -680,6 +689,8 @@ int ui_hit_test(int x, int y)
         if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
             if (!IsRectEmpty(&g_lo.btn_wps) && PtInRect(&g_lo.btn_wps, p))
                 return ID_WPS;
+            if (!IsRectEmpty(&g_lo.btn_wps_manual) && PtInRect(&g_lo.btn_wps_manual, p))
+                return ID_WPS_MANUAL;
             if (!IsRectEmpty(&g_lo.btn_pass) && PtInRect(&g_lo.btn_pass, p))
                 return ID_PASS_TOGGLE;
             for (i = 0; i < g_lo.adapter_row_count && i < 8; i++) {
