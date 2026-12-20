@@ -284,6 +284,8 @@ int ui_a11y_build(UiA11yItem *out, int cap)
             }
         }
     } else if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
+        add_button(&l, ID_WPS, L"WPS 配对（免口令）", 1, 0,
+                   L"打开手机选择窗口并通过 WPS PBC 配对；需要在手机上确认连接邀请");
         edit_text(g_ui.edit_ssid, g_ui.form_ssid, name, 512);
         add(&l, ID_EDIT_SSID, ROLE_SYSTEM_TEXT, 0, 1, NULL, L"组名",
             name, L"手机无线直连页面显示的组名");
@@ -470,6 +472,7 @@ int ui_a11y_rect(int id, RECT *out)
     case ID_EDIT_PASS: r = g_lo.ed_pass; break;
     case ID_EDIT_BT: r = g_lo.ed_bt; break;
     case ID_PASS_TOGGLE: r = g_lo.btn_pass; break;
+    case ID_WPS: r = g_lo.btn_wps; break;
     case ID_ADV: r = g_lo.btn_adv; break;
     case ID_RATE0: case ID_RATE1: case ID_RATE2:
         r = g_lo.seg_rate[id - ID_RATE0]; break;

@@ -1157,6 +1157,17 @@ void ui_draw_access(HDC dc)
     dy += sd(36) + sd(12);
 
     if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
+        if (!ui_session_locked()) {
+            const wchar_t *wps_hint =
+                L"点此选择手机并发起 WPS 配对；需在手机上点“连接”确认。下面仍可用组名与口令加入。";
+            int wh = ui_text_wrap_h(wps_hint, inner, 14, FW_NORMAL, 0);
+            draw_button04(dc, g_lo.btn_wps, L"WPS 配对（免口令）", BTN04_SECONDARY,
+                          1, g_ui.hover == ID_WPS, 15);
+            dy += sd(40) + sd(6);
+            ui_text(dc, (RECT){ in_l, dy, in_r, dy + wh }, wps_hint, body, g_th.ink_3,
+                    DT_LEFT | DT_TOP | DT_WORDBREAK);
+            dy += wh + sd(8);
+        }
         if (ui_session_locked()) {
             draw_direct_lock_summary(dc, in_l, in_r, dy, st.direct_local_ipv4);
             dy += sd(150) + sd(6);

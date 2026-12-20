@@ -28,6 +28,7 @@ typedef struct {
     RECT ed_host, ed_port, ed_media;
     RECT ed_bt;                  /* 蓝牙高级：手动 12 位地址输入框 */
     RECT ed_ssid, ed_pass, btn_pass;
+    RECT btn_wps;
     RECT adapter_rows[8];
     int  adapter_row_count;
     RECT btn_adv;

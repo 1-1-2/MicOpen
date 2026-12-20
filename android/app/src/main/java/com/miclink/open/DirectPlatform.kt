@@ -19,6 +19,7 @@ import androidx.core.content.ContextCompat
 import java.io.Closeable
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.security.SecureRandom
 
 /** A Wi-Fi Direct peer shown to the user (join direction only). */
 data class DirectPeer(val id: String, val name: String, val groupOwner: Boolean)
@@ -241,12 +242,22 @@ class AndroidDirectPlatform(private val context: Context) : DirectPlatform {
         val ch = channel ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             try {
-                // WPS E1 diagnostic: force the GO onto a 2.4 GHz social channel
-                // instead of following the phone's current STA channel. The
-                // Builder defaults to a temporary group (no persistent record).
+                // Keep the phone GO on a 2.4 GHz social channel so Wi-Fi Direct
+                // peers (including 2.4 GHz-only adapters) can find it and pair
+                // over WPS. Credentials are fresh for this group; the Builder
+                // defaults to a temporary group with no persistent record.
+                val rng = SecureRandom()
+                val networkName = "DIRECT-" + buildString(8) {
+                    repeat(8) { append("0123456789abcdef"[rng.nextInt(16)]) }
+                }
+                val passphrase = buildString(16) {
+                    repeat(16) {
+                        append("ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"[rng.nextInt(56)])
+                    }
+                }
                 val config = WifiP2pConfig.Builder()
-                    .setNetworkName("DIRECT-mg-wps")
-                    .setPassphrase("miclink-wps-2437")
+                    .setNetworkName(networkName)
+                    .setPassphrase(passphrase)
                     .setGroupOperatingFrequency(2437)
                     .build()
                 m.createGroup(ch, config, actionListener(callback))

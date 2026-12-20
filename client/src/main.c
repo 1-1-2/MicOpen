@@ -50,12 +50,22 @@ static int g_prefs_suppress;       /* 程序化改输入框时不把默认示例
 static int g_prefs_save_warned;
 static int g_session_established;  /* 本次会话已经到达握手/接通的证据 */
 static int g_startup_attempt_active; /* 启动时那次唯一自动连接正在进行 */
+static void *g_wps_session;        /* WPS 配对成功后的 WiFiDirectDevice 会话 */
+static volatile LONG g_wps_cancel; /* 供 WPS 选机/配对窗口取消使用 */
 static int g_startup_auto_done;
 static StartupOnce g_startup_once;
 static int g_dpi_override;          /* MICLINK_DPI 固定逻辑布局（截图/验收用） */
 static int g_ole_ok;
 
 static void toggle_connection(void);
+
+static void close_direct_wps(void)
+{
+    if (g_wps_session) {
+        transport_direct_wps_close(g_wps_session);
+        g_wps_session = NULL;
+    }
+}
 
 static uint64_t ui_now_ms(void) { return (uint64_t)GetTickCount64(); }
 void ui_mark_dirty(void) { g_dirty = 1; }
@@ -871,6 +881,65 @@ static int start_direct_join(void)
     return 1;
 }
 
+/* WPS 免口令配对：保留现有口令加入路径，新增一条 Windows GC 的 PBC 入口。
+ * 配对成功后用返回的 P2P 地址启动现有 DIRECT_JOIN 引擎，并持有 device 句柄。 */
+static int start_direct_wps(void)
+{
+    char remote[16] = {0}, local[16] = {0}, err[256] = {0};
+    EngLaunch launch;
+    void *session = NULL;
+    if (g_ui.running || g_ui.transport != TRANSPORT_MODE_DIRECT) return 0;
+    if (g_ui.drv.state != DRV_READY) return 0;
+    g_ui.error = 0;
+    g_ui.error_kind = UI_ERR_NONE;
+    g_ui.direct_error[0] = 0;
+    InterlockedExchange(&g_wps_cancel, 0);
+    if (g_ui.hwnd) EnableWindow(g_ui.hwnd, FALSE);
+    int paired = transport_direct_wps_pair(&g_wps_cancel, remote, (int)sizeof(remote),
+                                           local, (int)sizeof(local), err, (int)sizeof(err), &session);
+    if (g_ui.hwnd) {
+        EnableWindow(g_ui.hwnd, TRUE);
+        SetForegroundWindow(g_ui.hwnd);
+    }
+    if (!paired) {
+        snprintf(g_ui.direct_error, sizeof(g_ui.direct_error), "%s",
+                 err[0] ? err : "WPS 配对未完成");
+        ui_log_add(g_ui.direct_error, 1);
+        g_ui.error = 1;
+        g_dirty = 1;
+        return 0;
+    }
+    if (!eng_launch_init_direct_join(&launch, local, remote, 8125, 0,
+                                     ui_rate_from_seg(g_ui.seg_rate), ui_buf_ms_from_idx(g_ui.buf_idx),
+                                     g_ui.gain_db10,
+                                     g_args.feed_write ? DEV_FEED_WRITE : DEV_FEED_IOCTL,
+                                     err, (int)sizeof(err)) ||
+        !eng_start(&launch, err, (int)sizeof(err))) {
+        transport_direct_wps_close(session);
+        session = NULL;
+        snprintf(g_ui.direct_error, sizeof(g_ui.direct_error), "%s",
+                 err[0] ? err : "WPS 配对成功，但无法启动会话");
+        ui_log_add(g_ui.direct_error, 1);
+        g_ui.error = 1;
+        g_dirty = 1;
+        return 0;
+    }
+    g_wps_session = session;
+    g_ui.running = 1;
+    g_ui.error = 0;
+    g_ui.error_kind = UI_ERR_NONE;
+    g_ui.direct_error[0] = 0;
+    g_session_established = 0;
+    g_startup_attempt_active = 0;
+    ar_reset_outcome(&g_ui.rc);
+    ui_meter_reset();
+    eng_snapshot(&g_ui.st);
+    g_ui.st_disp = g_ui.st;
+    ui_log_add("WPS 配对成功，正在建立无线直连会话…", 2);
+    g_dirty = 1;
+    return 1;
+}
+
 static int start_attempt_for_current(void)
 {
     g_session_established = 0;
@@ -1003,6 +1072,22 @@ static void toggle_connection(void)
         return;
     }
     if (g_ui.running) {
+        if (g_ui.transport == TRANSPORT_MODE_DIRECT && g_wps_session) {
+            eng_stop();
+            close_direct_wps();
+            g_ui.running = 0;
+            g_ui.error = 0;
+            g_ui.error_kind = UI_ERR_NONE;
+            g_ui.direct_error[0] = 0;
+            if (g_ui.mute) { g_ui.mute = 0; eng_set_mute(0); }
+            ar_reset_outcome(&g_ui.rc);
+            g_session_established = 0;
+            g_startup_attempt_active = 0;
+            ui_log_add("已断开无线直连", 0);
+            ui_app_refresh_direct_adapters();
+            g_dirty = 1;
+            return;
+        }
         if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
             MicJoinSessionStatus before;
             MicJoinSessionStatus terminal;
@@ -1615,6 +1700,10 @@ void ui_on_click(int id, int x, int y)
         settings_scroll_to(y);
         break;
     case ID_CONN: toggle_connection(); break;
+    case ID_WPS:
+        if (!ui_session_locked() && g_ui.transport == TRANSPORT_MODE_DIRECT)
+            start_direct_wps();
+        break;
     case ID_ADV:
         if (!ui_session_locked()) g_ui.advanced_open = !g_ui.advanced_open;
         break;
@@ -2155,7 +2244,27 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
             }
         }
-        if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
+        if (g_ui.transport == TRANSPORT_MODE_DIRECT && g_wps_session) {
+            if (g_ui.running && (st.state == ST_IDLE || st.state == ST_ERROR)) {
+                int wps_error = st.state == ST_ERROR;
+                g_ui.running = 0;
+                if (wps_error) {
+                    snprintf(g_ui.direct_error, sizeof(g_ui.direct_error), "%s",
+                             st.last_error[0] ? st.last_error : "无线直连会话失败");
+                    ui_log_add(g_ui.direct_error, 1);
+                    g_ui.error = 1;
+                } else {
+                    g_ui.error = 0;
+                    ui_log_add("无线直连会话已结束", 0);
+                }
+                if (g_ui.mute) { g_ui.mute = 0; eng_set_mute(0); }
+                close_direct_wps();
+                ui_app_refresh_direct_adapters();
+                g_session_established = 0;
+                g_startup_attempt_active = 0;
+                g_dirty = 1;
+            }
+        } else if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
             if (g_ui.running) {
                 MicJoinSessionStatus js;
                 mic_join_session_status(&js);
@@ -2483,6 +2592,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         mic_join_session_stop();
         eng_stop();
+        close_direct_wps();
         monitor_shutdown();
         devio_close();
         singleinst_shutdown();

@@ -479,6 +479,7 @@ enum {
     ID_SET_AUTOCONNECT,        /* 设置：启动时自动连接上次设备 */
     ID_SET_CLEAR,              /* 设置：清空已记住的内容 */
     ID_SETTINGS_SCROLL,        /* 设置抽屉滚动条 */
+    ID_WPS,                    /* 无线直连：WPS 免口令配对入口 */
     /* 以下是无障碍/键盘焦点用的逻辑 id，与原生子控件的 HWND 控件号（100..105,
      * 110）错开，避免与菜单/命令 id 混用。 */
     ID_EDIT_HOST = 200,

@@ -57,6 +57,11 @@ int transport_usb_probe(TransportUsbProbe *out);
 void transport_parse_adb_devices(const char *output, TransportUsbProbe *out);
 void transport_set_logger(MicDirectLog logger);
 void transport_configure_direct(HWND owner, const MicDirectTheme *theme);
+/* Phone-GO WPS PBC pairing through miclink-direct.dll. On success *session is
+ * the held WiFiDirectDevice session; release it with transport_direct_wps_close. */
+int transport_direct_wps_pair(volatile LONG *cancel, char *remote, int rcap,
+                              char *local, int lcap, char *error, int cap, void **session);
+void transport_direct_wps_close(void *session);
 /* 模式 → 会话能力（连接层的唯一映射）。未知模式返回 0，out 清零。 */
 int transport_select(int mode, TransportChoice *out);
 /* 正式“手机建组、电脑加入”：把本机 P2P IPv4 同时写入媒体、回执和控制

@@ -137,6 +137,31 @@ static int direct_open(char *remote, char *local, char *error, int cap)
     direct_session = listen(&cancelled,direct_owner,&direct_theme,remote,16,local,16,error,cap);
     return direct_session != NULL;
 }
+int transport_direct_wps_pair(volatile LONG *cancel, char *remote, int rcap,
+                              char *local, int lcap, char *error, int cap, void **session)
+{
+    MicDirectWpsOpen open;
+    MicDirectSetLogger set_logger;
+    if (session) *session = NULL;
+    if (!session) { if (error && cap > 0) snprintf(error, cap, "内部错误：缺少直连会话输出"); return 0; }
+    if (!direct_available(error, cap)) return 0;
+    open = (MicDirectWpsOpen)GetProcAddress(direct_module, "ml_direct_wps_open");
+    if (!open) {
+        if (error && cap > 0) snprintf(error, cap, "无线直连模块缺少 WPS 配对接口，请更新完整客户端");
+        return 0;
+    }
+    set_logger = (MicDirectSetLogger)GetProcAddress(direct_module, "ml_direct_set_logger");
+    if (set_logger) set_logger(transport_logger);
+    *session = open(cancel, direct_owner, NULL, remote, rcap, local, lcap, error, cap);
+    return *session != NULL;
+}
+void transport_direct_wps_close(void *session)
+{
+    MicDirectWpsClose close_session;
+    if (!session || !direct_module) return;
+    close_session = (MicDirectWpsClose)GetProcAddress(direct_module, "ml_direct_wps_close");
+    if (close_session) close_session(session);
+}
 void transport_cancel(void) { InterlockedExchange(&cancelled, 1); }
 void transport_prepare(void) { InterlockedExchange(&cancelled, 0); }
 static int bounded_connect(SOCKET sock, SOCKADDR *addr, int len)

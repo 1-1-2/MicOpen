@@ -34,6 +34,7 @@ static void empty_rects(void)
     for (i = 0; i < 3; i++) { SetRectEmpty(&g_lo.seg_rate[i]); SetRectEmpty(&g_lo.seg_buf[i]); }
     SetRectEmpty(&g_lo.ed_host); SetRectEmpty(&g_lo.ed_port); SetRectEmpty(&g_lo.ed_media);
     SetRectEmpty(&g_lo.ed_ssid); SetRectEmpty(&g_lo.ed_pass); SetRectEmpty(&g_lo.btn_pass);
+    SetRectEmpty(&g_lo.btn_wps);
     g_lo.adapter_row_count = 0;
     SetRectEmpty(&g_lo.btn_adv); SetRectEmpty(&g_lo.btn_conn);
     SetRectEmpty(&g_lo.btn_error_diag);
@@ -152,6 +153,11 @@ static void layout_once(void)
 
         if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
             if (!ui_session_locked()) {
+                const wchar_t *wps_hint =
+                    L"点此选择手机并发起 WPS 配对；需在手机上点“连接”确认。下面仍可用组名与口令加入。";
+                g_lo.btn_wps = R4(in_l, dy, in_r, dy + sd(40));
+                dy += sd(40) + sd(6);
+                dy += ui_text_wrap_h(wps_hint, inner, 14, FW_NORMAL, 0) + sd(8);
                 /* 组名 */
                 dy += sd(22);
                 g_lo.ed_ssid = R4(in_l, dy, in_r, dy + sd(38));
@@ -672,6 +678,8 @@ int ui_hit_test(int x, int y)
 
     if (!ui_session_locked()) {
         if (g_ui.transport == TRANSPORT_MODE_DIRECT) {
+            if (!IsRectEmpty(&g_lo.btn_wps) && PtInRect(&g_lo.btn_wps, p))
+                return ID_WPS;
             if (!IsRectEmpty(&g_lo.btn_pass) && PtInRect(&g_lo.btn_pass, p))
                 return ID_PASS_TOGGLE;
             for (i = 0; i < g_lo.adapter_row_count && i < 8; i++) {
