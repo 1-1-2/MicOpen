@@ -626,7 +626,6 @@ void cli_apply_to_ui(const CliArgs *a)
     if (a->transport_set) g_ui.transport = a->transport;
     if (a->host_pos) SetWindowTextW(g_ui.edit_host, a->host_pos);
     if (a->transport_set && a->transport == 1) SetWindowTextW(g_ui.edit_host, L"");
-    SendMessageW(g_ui.edit_host, EM_SETREADONLY, g_ui.transport == 1, 0);
     if (a->media_port > 0 && g_ui.edit_media) {
         wchar_t buf[16];
         _snwprintf(buf, 16, L"%d", a->media_port);

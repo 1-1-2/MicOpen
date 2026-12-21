@@ -885,7 +885,7 @@ static int start_direct_join(void)
  * 配对成功后用返回的 P2P 地址启动现有 DIRECT_JOIN 引擎，并持有 device 句柄。 */
 static int start_direct_wps(void)
 {
-    char remote[16] = {0}, local[16] = {0}, err[256] = {0};
+    char remote[16] = {0}, local[16] = {0}, err[1024] = {0};
     EngLaunch launch;
     void *session = NULL;
     if (g_ui.running || g_ui.transport != TRANSPORT_MODE_DIRECT) return 0;

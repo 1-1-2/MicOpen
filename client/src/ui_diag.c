@@ -262,8 +262,24 @@ static void w_to_utf8(const wchar_t *s, char *out, int cap)
     if (!out || cap <= 0) return;
     out[0] = 0;
     if (!s) return;
-    if (WideCharToMultiByte(CP_UTF8, 0, s, -1, out, cap, NULL, NULL) <= 0) out[0] = 0;
-    out[cap - 1] = 0;
+    if (WideCharToMultiByte(CP_UTF8, 0, s, -1, out, cap, NULL, NULL) > 0) {
+        out[cap - 1] = 0;
+        return;
+    }
+    /* Too long for the fixed buffer: keep the longest whole-character prefix.
+     * Never cut through a multi-byte UTF-8 sequence (which showed up as a lone
+     * replacement glyph at the end of diagnostics) and never blank the line. */
+    {
+        int n = (int)wcslen(s), k;
+        for (k = n; k > 0; k--) {
+            int bytes = WideCharToMultiByte(CP_UTF8, 0, s, k, NULL, 0, NULL, NULL);
+            if (bytes > 0 && bytes < cap) {
+                int written = WideCharToMultiByte(CP_UTF8, 0, s, k, out, cap, NULL, NULL);
+                if (written > 0) { out[written] = 0; return; }
+            }
+        }
+    }
+    out[0] = 0;
 }
 
 int ui_log_format_snapshot(wchar_t *out, size_t cap)

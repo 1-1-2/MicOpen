@@ -372,7 +372,7 @@ void cli_set_defaults(CliArgs *a);
 
 /* ------------------------------------------------------------- 界面 */
 #define LOG_LINES 200
-#define LOG_LEN   640
+#define LOG_LEN   1024
 #define UI_BT_MAX_PAIRED   32   /* 蓝牙已配对设备快照上限（与旧菜单一致） */
 #define UI_USB_MAX_DEVICES TRANSPORT_USB_MAX_DEVICES
 #define UI_USB_SERIAL_MAX  TRANSPORT_USB_SERIAL_MAX
@@ -417,7 +417,7 @@ typedef struct {
     int   direct_show_pass;    /* 口令输入框当前是否明文显示 */
     int   direct_manual_open;  /* 直连页：默认隐藏的组名/口令备用加入表单是否展开 */
     int   direct_sel;          /* 当前选中的网卡下标（main.c 的候选缓存） */
-    char  direct_error[256];   /* 最近一次加入失败的原始原因（只给映射/排查，无口令） */
+    char  direct_error[1024];  /* 最近一次加入失败的原始原因（只给映射/排查，无口令）；容纳完整 WPS 诊断尾 */
     /* 04 蓝牙 / USB 接入：表单快照 + 最近一次只读探测结果（不是连接事实） */
     wchar_t form_bt_addr[16];      /* 选中的已配对设备地址（12 位大写十六进制） */
     int   bt_manual;               /* 高级：改用手动 12 位蓝牙地址 */

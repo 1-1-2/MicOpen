@@ -2526,6 +2526,41 @@ static void test_diag_log_append(void)
     ui_log_clear();
 }
 
+static int valid_utf8(const char *s)
+{
+    return s && s[0] && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, NULL, 0) > 0;
+}
+
+static void test_diag_log_long_utf8(void)
+{
+    static const char *full =
+        "无线直连[清理旧配对记录]：无法清理旧的配对记录；请让手机保持“无线直连”等待页并可发现后重试，仍失败可在 Windows 设置中移除该手机配对后重试；清理状态=3；旧端点清理=否(status=3，尝试=3) (0x80004005)";
+    const LogLine *l;
+    char overlong[4096];
+    int i;
+    size_t n = 0;
+
+    ui_log_clear();
+    ui_log_add(full, 1);
+    l = ui_log_get(0);
+    check(l && strlen(full) < LOG_LEN && strcmp(l->text, full) == 0,
+          "log: long WPS diagnostic keeps its full tail and HRESULT without truncation");
+    check(l && valid_utf8(l->text),
+          "log: long WPS diagnostic remains valid UTF-8");
+
+    for (i = 0; i < 500; i++) {
+        memcpy(overlong + n, "测", 3);
+        n += 3;
+    }
+    overlong[n] = 0;
+    ui_log_add(overlong, 1);
+    l = ui_log_get(0);
+    check(l && strlen(l->text) > 0 && strlen(l->text) < LOG_LEN
+          && strlen(l->text) % 3 == 0 && valid_utf8(l->text),
+          "log: overlong UTF-8 keeps a whole-character prefix without replacement glyphs");
+    ui_log_clear();
+}
+
 static void test_diag_log_pause_clear_copy(void)
 {
     static wchar_t buf[8192];
@@ -2768,6 +2803,7 @@ int main(void)
     test_settings_view();
     printf("\n== ui_diag: event log / snapshot / diagnostics ==\n");
     test_diag_log_append();
+    test_diag_log_long_utf8();
     test_diag_log_pause_clear_copy();
     test_diag_log_secrets();
     test_diag_format_feedback();

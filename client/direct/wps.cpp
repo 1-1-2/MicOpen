@@ -26,9 +26,8 @@ namespace {
 constexpr wchar_t className[] = L"MicLink.WiFiDirect.Selector.v1";
 std::optional<bool> aepFlag(DeviceInformation const& target,wchar_t const* key);
 struct PairPrompt {
-    DevicePairingRequestedEventArgs args{nullptr};
-    Deferral deferral{nullptr};
-    ULONGLONG confirmAt{};
+  DevicePairingRequestedEventArgs args{nullptr};
+  Deferral deferral{nullptr};
     ~PairPrompt() { try { if (deferral) deferral.Complete(); } catch (...) {} }
 };
 struct Picker {
@@ -94,19 +93,13 @@ void refresh(Picker& p) {
 void showPrompts(Picker& p) {
     std::vector<std::shared_ptr<PairPrompt>> incoming;
     { std::lock_guard lock(p.mutex); incoming.swap(p.prompts); }
-    std::vector<std::shared_ptr<PairPrompt>> pending;
     for (auto const& prompt:incoming) {
         if (cancelled(p)) continue;
         auto kind=prompt->args.PairingKind();
         if (kind==DevicePairingKinds::ConfirmOnly) {
-            if (GetTickCount64()>=prompt->confirmAt) {
-                SetWindowTextW(p.status,L"正在请 Windows 确认配对…");
-                prompt->args.Accept();
-                p.accepted=true;
-            } else {
-                pending.push_back(prompt);
-                SetWindowTextW(p.status,L"请在手机上点“连接”确认邀请。\nWindows 将在约 30 秒后继续配对。");
-            }
+            SetWindowTextW(p.status,L"正在请 Windows 确认配对…");
+            prompt->args.Accept();
+            p.accepted=true;
         } else if (kind==DevicePairingKinds::DisplayPin) {
             auto text=L"请在手机上输入此配对 PIN："+prompt->args.Pin()+L"\n确认后继续；此 PIN 不写入日志。";
             SetWindowTextW(p.status,text.c_str());
@@ -119,10 +112,6 @@ void showPrompts(Picker& p) {
             SetWindowTextW(p.status,L"请输入手机上显示的配对 PIN，然后点击确认。");
             SetFocus(p.pin);
         }
-    }
-    if (!pending.empty()) {
-        std::lock_guard lock(p.mutex);
-        for (auto const& prompt:pending) p.prompts.push_back(prompt);
     }
 }
 LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM a, LPARAM b) {
@@ -313,6 +302,13 @@ bool ipv4(std::string const& s) {
     unsigned a,b,c,d;char tail;
     return sscanf_s(s.c_str(),"%u.%u.%u.%u%c",&a,&b,&c,&d,&tail,1)==4 && a>0 && a<224 && a!=127 && b<256 && c<256 && d<256;
 }
+bool fillEndpoints(WiFiDirectDevice const& device,char* remote,int rcap,char* local,int lcap) {
+    for (auto const& pair:device.GetConnectionEndpointPairs()) {
+        auto r=to_string(pair.RemoteHostName().CanonicalName()),l=to_string(pair.LocalHostName().CanonicalName());
+        if (ipv4(r) && ipv4(l)) {snprintf(remote,rcap,"%s",r.c_str());snprintf(local,lcap,"%s",l.c_str());return true;}
+    }
+    return false;
+}
 const wchar_t* pairingStatus(DevicePairingResultStatus status) {
     switch (status) {
     case DevicePairingResultStatus::Failed:return L"未知配对失败";
@@ -365,6 +361,45 @@ void connectDevice(Session& session,std::shared_ptr<Picker> const& p,DeviceInfor
     p->pairingState=hstring(L"端点已配对=")+flagName(paired)+L"，可配对="+flagName(canPair)+L"，在场="+flagName(present);
     if (present==false)
         throw hresult_error(HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED),L"所选设备已不在场，请重新搜索并选择手机");
+    bool reuseTried=false;
+    if (isPaired) {
+        /* The phone keeps its GO alive between computer sessions and the AEP
+         * pairing record still holds valid credentials. Reusing it avoids a
+         * fragile UnpairAsync + WPS round-trip (Windows can return AccessDenied
+         * here while the same record connects fine). Give this a bounded try;
+         * if the phone recreated its group with new credentials, fall back to
+         * the normal unpair + WPS path below. */
+        reuseTried=true;
+        p->stage=L"复用现有配对";
+        SetWindowTextW(p->status,L"正在用已有配对重连手机…");
+        ULONGLONG savedDeadline=p->deadline;
+        ULONGLONG reuseUntil=GetTickCount64()+8000;
+        p->deadline=reuseUntil;
+        bool userStopped=false;
+        try {
+            auto existing=await(*p,WiFiDirectDevice::FromIdAsync(target.Id()));
+            if (existing) {
+                if (existing.ConnectionStatus()==WiFiDirectConnectionStatus::Connected) {
+                    p->stage=L"读取直连地址";
+                    if (fillEndpoints(existing,remote,rcap,local,lcap)) {
+                        session.device=existing;
+                        p->deadline=savedDeadline;
+                        return;
+                    }
+                }
+                existing.Close();
+            }
+        } catch (hresult_canceled const&) {
+            if (InterlockedCompareExchange(p->cancel,0,0)!=0 || (p->aborted && GetTickCount64()<reuseUntil))
+                userStopped=true;
+        } catch (...) {}
+        p->aborted=false;
+        p->deadline=savedDeadline;
+        if (userStopped) throw hresult_canceled();
+        p->pairingState=L"已尝试复用现有配对但未连上";
+        SetWindowTextW(p->status,L"正在配对与连接… 请查看手机上的确认提示。");
+        p->stage=L"清理旧配对记录";
+    }
     if (isPaired) {
         p->stage=L"清理旧配对记录";
         bool unpairOk=false;
@@ -386,6 +421,7 @@ void connectDevice(Session& session,std::shared_ptr<Picker> const& p,DeviceInfor
         p->pairingState=hstring(L"旧端点清理=")+
             (unpairOk?L"是":L"否")+L"(status="+to_hstring((int)unpairStatus)+
             L"，尝试="+to_hstring(unpairTries+(unpairOk?1:0))+L")";
+        if (reuseTried) p->pairingState=p->pairingState+L"，已尝试复用现有配对";
         if (cancelled(*p)) throw hresult_canceled();
         if (!unpairOk)
             throw hresult_error(E_FAIL,
@@ -413,17 +449,14 @@ void connectDevice(Session& session,std::shared_ptr<Picker> const& p,DeviceInfor
                 p->ceremony=(int)e.PairingKind();
                 if (cancelled(*p)) return;
                 if (e.PairingKind()==DevicePairingKinds::ConfirmOnly) {
-                    /* The proven Python probe blocks this event handler thread
-                     * for 30s, calls Accept and then completes the deferral.
-                     * Calling Accept later from the UI-thread timer (after
-                     * marshaling the args) was accepted without error, but
-                     * Windows never started the WPS exchange. Keep Accept on
-                     * the event thread, matching the probe's working path. */
+                    /* Accept must run on this pairing event thread; an earlier
+                     * UI-thread timer Accept was reported as accepted but never
+                     * started WPS. The old 30s Sleep only copied the probe's
+                     * fixed delay and is not a protocol requirement. Accept now
+                     * and let the phone's "连接" confirmation drive the rest. */
                     auto deferral=e.GetDeferral();
-                    SetWindowTextW(p->status,L"请在手机上点“连接”确认邀请。\nWindows 将在约 30 秒后继续配对。");
-                    Sleep(30000);
+                    SetWindowTextW(p->status,L"请在手机上点“连接”确认邀请。\n确认后会自动继续。");
                     if (!cancelled(*p)) {
-                        SetWindowTextW(p->status,L"正在请 Windows 确认配对…");
                         e.Accept();
                         p->accepted=true;
                     }
@@ -467,10 +500,7 @@ void connectDevice(Session& session,std::shared_ptr<Picker> const& p,DeviceInfor
     if (session.device.ConnectionStatus()!=WiFiDirectConnectionStatus::Connected)
         throw hresult_error(E_FAIL,L"配对记录已存在，但无线直连链路尚未建立");
     p->stage=L"读取直连地址";
-    for (auto const& pair:session.device.GetConnectionEndpointPairs()) {
-        auto r=to_string(pair.RemoteHostName().CanonicalName()),l=to_string(pair.LocalHostName().CanonicalName());
-        if (ipv4(r) && ipv4(l)) {snprintf(remote,rcap,"%s",r.c_str());snprintf(local,lcap,"%s",l.c_str());return;}
-    }
+    if (fillEndpoints(session.device,remote,rcap,local,lcap)) return;
     throw hresult_error(E_FAIL,L"无线直连已建立，但系统没有提供 IPv4 端点");
 }
 void report(Picker const& p,char* error,int cap) noexcept {
