@@ -362,40 +362,62 @@ void connectDevice(Session& session,std::shared_ptr<Picker> const& p,DeviceInfor
     if (present==false)
         throw hresult_error(HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED),L"所选设备已不在场，请重新搜索并选择手机");
     bool reuseTried=false;
+    int reuseAttempts=0;
     if (isPaired) {
         /* The phone keeps its GO alive between computer sessions and the AEP
          * pairing record still holds valid credentials. Reusing it avoids a
          * fragile UnpairAsync + WPS round-trip (Windows can return AccessDenied
-         * here while the same record connects fine). Give this a bounded try;
-         * if the phone recreated its group with new credentials, fall back to
-         * the normal unpair + WPS path below. */
+         * here while the same record connects fine). It can fail transiently
+         * while the phone is still settling after a disconnect, so retry within
+         * a bounded window before touching UnpairAsync. If the phone recreated
+         * its group with new credentials, fall back to the normal unpair + WPS
+         * path below. */
         reuseTried=true;
         p->stage=L"复用现有配对";
         SetWindowTextW(p->status,L"正在用已有配对重连手机…");
         ULONGLONG savedDeadline=p->deadline;
-        ULONGLONG reuseUntil=GetTickCount64()+8000;
-        p->deadline=reuseUntil;
+        ULONGLONG reuseUntil=GetTickCount64()+12000;
         bool userStopped=false;
-        try {
-            auto existing=await(*p,WiFiDirectDevice::FromIdAsync(target.Id()));
-            if (existing) {
-                if (existing.ConnectionStatus()==WiFiDirectConnectionStatus::Connected) {
-                    p->stage=L"读取直连地址";
-                    if (fillEndpoints(existing,remote,rcap,local,lcap)) {
-                        session.device=existing;
-                        p->deadline=savedDeadline;
-                        return;
+        while (!cancelled(*p) && GetTickCount64()<reuseUntil) {
+            ++reuseAttempts;
+            p->deadline=reuseUntil;
+            p->aborted=false;
+            try {
+                auto existing=await(*p,WiFiDirectDevice::FromIdAsync(target.Id()));
+                if (existing) {
+                    if (existing.ConnectionStatus()==WiFiDirectConnectionStatus::Connected) {
+                        p->stage=L"读取直连地址";
+                        if (fillEndpoints(existing,remote,rcap,local,lcap)) {
+                            /* Do not leave the advertisement running through an
+                             * existing-pairing session: previous teardown stopped
+                             * it only after device.Close(), which left Windows
+                             * refusing the next pair/unpair (AccessDenied). */
+                            try {if (session.publisher) session.publisher.Stop();} catch (...) {}
+                            session.publisher=nullptr;
+                            p->deadline=savedDeadline;
+                            ULONGLONG stopUntil=GetTickCount64()+300;
+                            while (GetTickCount64()<stopUntil && !cancelled(*p)) pump(*p);
+                            session.device=existing;
+                            return;
+                        }
                     }
+                    try {existing.Close();} catch (...) {}
                 }
-                existing.Close();
-            }
-        } catch (hresult_canceled const&) {
-            if (InterlockedCompareExchange(p->cancel,0,0)!=0 || (p->aborted && GetTickCount64()<reuseUntil))
-                userStopped=true;
-        } catch (...) {}
+            } catch (hresult_canceled const&) {
+                if (InterlockedCompareExchange(p->cancel,0,0)!=0 || (p->aborted && GetTickCount64()<reuseUntil))
+                    userStopped=true;
+                /* Deadline reached: no time left for another attempt. */
+                break;
+            } catch (...) {}
+            p->aborted=false;
+            if (cancelled(*p)) break;
+            ULONGLONG nextTry=GetTickCount64()+1200;
+            while (GetTickCount64()<nextTry && !cancelled(*p) && GetTickCount64()<reuseUntil) pump(*p);
+            if (GetTickCount64()>=reuseUntil) break;
+        }
         p->aborted=false;
         p->deadline=savedDeadline;
-        if (userStopped) throw hresult_canceled();
+        if (userStopped || cancelled(*p)) throw hresult_canceled();
         p->pairingState=L"已尝试复用现有配对但未连上";
         SetWindowTextW(p->status,L"正在配对与连接… 请查看手机上的确认提示。");
         p->stage=L"清理旧配对记录";
@@ -421,7 +443,7 @@ void connectDevice(Session& session,std::shared_ptr<Picker> const& p,DeviceInfor
         p->pairingState=hstring(L"旧端点清理=")+
             (unpairOk?L"是":L"否")+L"(status="+to_hstring((int)unpairStatus)+
             L"，尝试="+to_hstring(unpairTries+(unpairOk?1:0))+L")";
-        if (reuseTried) p->pairingState=p->pairingState+L"，已尝试复用现有配对";
+        if (reuseTried) p->pairingState=p->pairingState+L"，已尝试复用现有配对"+to_hstring(reuseAttempts)+L"次";
         if (cancelled(*p)) throw hresult_canceled();
         if (!unpairOk)
             throw hresult_error(E_FAIL,

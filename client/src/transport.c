@@ -164,7 +164,7 @@ void transport_direct_wps_close(void *session)
 }
 void transport_cancel(void) { InterlockedExchange(&cancelled, 1); }
 void transport_prepare(void) { InterlockedExchange(&cancelled, 0); }
-static int bounded_connect(SOCKET sock, SOCKADDR *addr, int len)
+static int bounded_connect_ms(SOCKET sock, SOCKADDR *addr, int len, DWORD timeout_ms)
 {
     u_long nonblock = 1;
     DWORD started = GetTickCount();
@@ -175,7 +175,7 @@ static int bounded_connect(SOCKET sock, SOCKADDR *addr, int len)
         for (;;) {
             fd_set wr, ex; struct timeval tv = {0, 100000};
             int result, status = 0, n = sizeof(status);
-            if (cancelled || GetTickCount() - started > 6000) { WSASetLastError(WSAETIMEDOUT); return -1; }
+            if (cancelled || GetTickCount() - started > timeout_ms) { WSASetLastError(WSAETIMEDOUT); return -1; }
             FD_ZERO(&wr); FD_ZERO(&ex); FD_SET(sock,&wr); FD_SET(sock,&ex);
             result = select(0,NULL,&wr,&ex,&tv);
             if (result < 0) return -1;
@@ -186,6 +186,10 @@ static int bounded_connect(SOCKET sock, SOCKADDR *addr, int len)
     }
     nonblock = 0;
     return ioctlsocket(sock,FIONBIO,&nonblock);
+}
+static int bounded_connect(SOCKET sock, SOCKADDR *addr, int len)
+{
+    return bounded_connect_ms(sock, addr, len, 6000);
 }
 #ifndef MICLINK_ADB_SHARED_PORT
 #define MICLINK_ADB_SHARED_PORT 5037
@@ -432,7 +436,13 @@ int transport_connect_choice(const TransportChoice *choice, const char *endpoint
                         closesocket(sock);return 0;
                     }
                 }
-                if (sock!=INVALID_SOCKET && bounded_connect(sock,(SOCKADDR*)&addr,sizeof(addr))==0) {
+                /* Right after WPS pairing the Windows WFD link can take a few
+                 * seconds to pass TCP SYNs even though Android already reports
+                 * the GC connected. A 6s window produced WSA=10060 while the
+                 * phone's control server was listening; give direct-join a
+                 * longer window and keep other transports at 6s. */
+                DWORD connect_timeout_ms = mode == TRANSPORT_MODE_DIRECT_JOIN ? 20000 : 6000;
+                if (sock!=INVALID_SOCKET && bounded_connect_ms(sock,(SOCKADDR*)&addr,sizeof(addr),connect_timeout_ms)==0) {
                     BOOL yes=TRUE;setsockopt(sock,IPPROTO_TCP,TCP_NODELAY,(char*)&yes,sizeof(yes));
                     out->sock = sock;
                     return 1;

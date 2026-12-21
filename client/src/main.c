@@ -62,6 +62,12 @@ static void toggle_connection(void);
 static void close_direct_wps(void)
 {
     if (g_wps_session) {
+        /* eng_stop() 已发 104 并关闭控制 socket，但手机要收到这条 TCP FIN
+         * 才会释放单连接服务。若紧接着 Close WiFiDirectDevice，P2P 链路先拆，
+         * FIN 可能没送达，手机就继续保留旧会话直到 5 秒心跳看门狗超时；
+         * 此时立即重配的新连接会被手机以 reset 拒绝（101 握手 WSA=10054）。
+         * 关闭 WFD 设备前留出短暂的 TCP 发送/对端读取窗口。 */
+        Sleep(500);
         transport_direct_wps_close(g_wps_session);
         g_wps_session = NULL;
     }
