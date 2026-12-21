@@ -96,6 +96,7 @@ class DirectHandoffTest {
         assertTrue(handoff.passphraseFoot!!.contains("停止采集后失效"))
         assertTrue(handoff.intro.contains("无线直连"))
         assertTrue(handoff.footNote.contains("无线网卡"))
+        assertEquals(credential.bandHint, handoff.bandHint)
 
         // 等待时的接力下一步：电脑用手机建组的组名和口令加入。
         val next = screen.nextText
@@ -121,6 +122,7 @@ class DirectHandoffTest {
         assertTrue(missing.guidance.contains("WLAN"))
         assertTrue(missing.guidance.contains("无线直连"))
         assertEquals("再读取一次", missing.rereadLabel)
+        assertEquals(credential.bandHint, handoff.bandHint)
 
         // 空白口令同样按缺失处理，不当作真实口令展示。
         for (blank in listOf("", "   ", "\t")) {
@@ -134,6 +136,26 @@ class DirectHandoffTest {
         val next = directWaiting(credential).nextText
         assertTrue(next.contains("组名"))
         assertTrue(next.contains("系统设置"))
+    }
+
+    @Test
+    fun handoffCarriesTheActualBandHintAndFallbackAdvice() {
+        val warning = "当前组跟随手机 Wi-Fi（5GHz）；如果电脑网卡只支持 2.4GHz，请先把手机改连 2.4GHz 网络后重新开始采集。"
+        val credential = DirectGroupCredential("MicLink-Quiet-5", "linen-8426", warning)
+        val handoff = directWaiting(credential).directHandoff!!
+        assertEquals(warning, handoff.bandHint)
+        assertTrue(handoff.bandHint.contains("5GHz"))
+        assertTrue(handoff.bandHint.contains("2.4GHz"))
+        assertTrue(handoff.bandHint.contains("重新开始采集"))
+
+        val noPassphrase = directWaiting(credential.copy(passphrase = null)).directHandoff!!
+        assertEquals(warning, noPassphrase.bandHint)
+
+        val positive = directWaiting(
+            credential.copy(bandHint = "已确认在 2.4GHz 建组，电脑用 2.4GHz 无线网卡即可。")
+        ).directHandoff!!
+        assertTrue(positive.bandHint.contains("已确认在 2.4GHz"))
+        assertFalse(positive.bandHint.contains("5GHz"))
     }
 
     @Test

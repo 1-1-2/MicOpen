@@ -478,6 +478,16 @@ private fun DirectHandoffCard(
             style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp, lineHeight = 19.sp),
             color = tokens.text2
         )
+        if (handoff.bandHint.isNotBlank()) {
+            Text(
+                text = handoff.bandHint,
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontSize = 12.sp,
+                    lineHeight = 19.sp
+                ),
+                color = tokens.text2
+            )
+        }
         DirectHandoffValueRow(label = "组名", value = handoff.groupName)
         if (handoff.passphrase != null) {
             Row(

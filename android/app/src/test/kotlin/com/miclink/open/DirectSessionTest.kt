@@ -36,13 +36,14 @@ class DirectSessionTest {
 
     private fun FakeDirectPlatform.configureGoCreate(
         name: String? = "MicLink-GO",
-        passphrase: String? = "12345678",
-        interfaceName: String? = "p2p-p2p0-0",
-        ownerAddress: String? = null,
-        withAddress: Boolean = true
-    ) {
-        onCreateGroup = { f ->
-            f.group = DirectGroupInfo(interfaceName, name, passphrase, ownerAddress)
+  passphrase: String? = "12345678",
+  interfaceName: String? = "p2p-p2p0-0",
+  ownerAddress: String? = null,
+  withAddress: Boolean = true,
+  frequencyMhz: Int? = null
+  ) {
+  onCreateGroup = { f ->
+  f.group = DirectGroupInfo(interfaceName, name, passphrase, ownerAddress, frequencyMhz = frequencyMhz)
             f.connection = DirectConnectionInfo(groupFormed = true, isGroupOwner = true, groupOwnerAddress = null)
             if (withAddress && interfaceName != null) {
                 f.addresses = listOf(DirectAddress(interfaceName, "192.168.49.1"))
@@ -260,29 +261,49 @@ class DirectSessionTest {
         assertEquals(listOf("192.168.49.1"), h.readyAddresses)
     }
 
-    @Test fun goBandHintFollowsStaFrequencyWithoutClaimingForcedBand() {
-        fun run(frequency: Int?): Harness {
+    @Test fun goBandHintUsesActualGroupBandThenRequestedBandThenStaFallback() {
+        fun run(sta: Int?, groupFrequency: Int?, requested: Int? = null): Harness {
             val h = harness(true) {
-                staFrequencyValue = frequency
-                configureGoCreate()
+                staFrequencyValue = sta
+                requestedGroupFrequencyValue = requested
+                configureGoCreate(frequencyMhz = groupFrequency)
             }
             h.start()
             return h
         }
 
-        val twoGhz = run(2412)
-        assertTrue(twoGhz.messages.first().contains("2.4GHz"))
-        assertTrue(twoGhz.credentials.single().bandHint.contains("2.4GHz"))
+        // 系统回报实际是 2.4GHz：即使手机 STA 在 5GHz，也如实告诉用户已确认 2.4GHz。
+        val actual24 = run(5200, 2437)
+        assertTrue(actual24.credentials.single().bandHint.contains("已确认在 2.4GHz"))
+        assertFalse(actual24.credentials.single().bandHint.contains("5GHz"))
+        assertTrue(actual24.messages.none { it.contains("5GHz") })
 
-        val fiveGhz = run(5200)
-        assertTrue(fiveGhz.messages.first().contains("5GHz"))
-        assertTrue(fiveGhz.messages.first().contains("2.4GHz"))
-        assertTrue(fiveGhz.credentials.single().bandHint.contains("5GHz"))
+        // 系统回报实际是 5GHz：实际值优先于请求或 STA 推断。
+        val actual5 = run(2412, 5200)
+        assertTrue(actual5.credentials.single().bandHint.contains("当前组在 5GHz"))
+        assertTrue(actual5.credentials.single().bandHint.contains("重新开始采集"))
+
+        // 系统没有回报实际频率，但平台成功请求 2437：如实说“已优先在 2.4GHz 建组”。
+        val pinned = run(5200, null, 2437)
+        assertTrue(pinned.credentials.single().bandHint.contains("已优先在 2.4GHz"))
+        assertFalse(pinned.credentials.single().bandHint.contains("5GHz"))
+        assertTrue(pinned.messages.none { it.contains("5GHz") })
+
+        // 回退路径（旧 Android 或指定频率抛异常）：跟随手机当前 Wi-Fi，只有这时才建议切 2.4GHz。
+        val fallback5 = run(5200, null)
+        assertTrue(fallback5.credentials.single().bandHint.contains("跟随手机 Wi-Fi（5GHz）"))
+        assertTrue(fallback5.credentials.single().bandHint.contains("2.4GHz"))
+        assertTrue(fallback5.credentials.single().bandHint.contains("重新开始采集"))
+        assertTrue(fallback5.messages.none { it.contains("5GHz") })
+
+        val fallback24 = run(2412, null)
+        assertTrue(fallback24.credentials.single().bandHint.contains("2.4GHz"))
+        assertFalse(fallback24.credentials.single().bandHint.contains("5GHz"))
 
         for (unknown in listOf(null, 0, 3000)) {
-            val h = run(unknown)
-            assertTrue(h.messages.first().contains("建议"))
-            assertTrue(h.credentials.single().bandHint.contains("建议"))
+            val h = run(unknown, null)
+            assertTrue(h.credentials.single().bandHint.contains("无法读取建组频段"))
+            assertTrue(h.credentials.single().bandHint.contains("2.4GHz"))
         }
     }
 

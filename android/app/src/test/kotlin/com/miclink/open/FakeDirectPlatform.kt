@@ -11,6 +11,7 @@ class FakeDirectPlatform : DirectPlatform {
     override var supportsWifiDirect: Boolean = true
     override var wifiEnabled: Boolean = true
     var staFrequencyValue: Int? = 2412
+    var requestedGroupFrequencyValue: Int? = null
     var openResult: Boolean = true
 
     /** 假时钟（毫秒）。 */
@@ -94,6 +95,7 @@ class FakeDirectPlatform : DirectPlatform {
     fun emit(event: DirectSystemEvent) { listener?.invoke(event) }
 
     override fun staFrequencyMhz(): Int? = staFrequencyValue
+    override val requestedGroupFrequencyMhz: Int? get() = requestedGroupFrequencyValue
 
     override fun open(onEvent: (DirectSystemEvent) -> Unit): Boolean {
         openCount++

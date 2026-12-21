@@ -122,9 +122,7 @@ class DirectSession(
             phase = Phase.CHECKING_EXISTING
             log("starting sdk=${platform.sdk} phoneGo=$phoneGo")
             if (phoneGo) {
-                bandHint = bandHint(platform.staFrequencyMhz())
                 log("starting GO path staFreq=${platform.staFrequencyMhz()}MHz")
-                message(bandHint)
             }
             platform.requestGroupInfo { existing ->
                 if (closed || phase != Phase.CHECKING_EXISTING) return@requestGroupInfo
@@ -430,6 +428,7 @@ class DirectSession(
             }
             return
         }
+        bandHint = goBandHint(group.frequencyMhz)
         observeCredential(group)
         if (!delivered) createdInterface = group.interfaceName
         val address = platform.groupIpv4(group.interfaceName)
@@ -780,10 +779,25 @@ class DirectSession(
         else -> Band.UNKNOWN
     }
 
-    /** 手机 STA 当前频段提示（不承诺 API 强制频段，也不含口令）。 */
-    private fun bandHint(staFrequencyMhz: Int?): String = when (classifyBand(staFrequencyMhz)) {
-        Band.TWO_GHZ -> "手机当前 Wi-Fi 在 2.4GHz，建组预计落在 2.4GHz，电脑用 2.4GHz 无线网卡可加入。"
-        Band.FIVE_GHZ -> "手机当前 Wi-Fi 在 5GHz，建组可能落在 5GHz；建议先在系统设置改连 2.4GHz 网络再建组。"
-        Band.UNKNOWN -> "无法读取手机当前 Wi-Fi 频段；建组频段跟随手机当前 Wi-Fi，建议连接 2.4GHz 网络。"
+    /**
+     * 建组后的真实频段提示（不含口令）。
+     *
+     * 优先读系统回报的实际组频段；拿不到时，如果平台成功请求了 2.4GHz 建组
+     * （Android 10+ 的 2437），说明是优先请求；只有回退到跟随手机当前 Wi-Fi
+     * 时才按 STA 频段提醒切换 2.4GHz。
+     */
+    private fun goBandHint(groupFrequencyMhz: Int?): String {
+        when (classifyBand(groupFrequencyMhz)) {
+            Band.TWO_GHZ -> return "已确认在 2.4GHz 建组，电脑用 2.4GHz 无线网卡即可。"
+            Band.FIVE_GHZ -> return "当前组在 5GHz；如果电脑网卡只支持 2.4GHz，请先把手机改连 2.4GHz 网络后重新开始采集。"
+            Band.UNKNOWN -> {}
+        }
+        if (classifyBand(platform.requestedGroupFrequencyMhz) == Band.TWO_GHZ)
+            return "已优先在 2.4GHz 建组，电脑用 2.4GHz 无线网卡即可。"
+        return when (classifyBand(platform.staFrequencyMhz())) {
+            Band.TWO_GHZ -> "建组跟随手机当前 Wi-Fi（2.4GHz），电脑用 2.4GHz 无线网卡即可。"
+            Band.FIVE_GHZ -> "当前组跟随手机 Wi-Fi（5GHz）；如果电脑网卡只支持 2.4GHz，请先把手机改连 2.4GHz 网络后重新开始采集。"
+            Band.UNKNOWN -> "无法读取建组频段；如果电脑网卡只支持 2.4GHz，请先把手机改连 2.4GHz 网络后再试。"
+        }
     }
 }

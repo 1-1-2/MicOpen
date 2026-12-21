@@ -79,6 +79,8 @@ data class DirectHandoff(
     val passphraseFoot: String?,
     /** 仅口令缺失时给出的事实、系统设置指引与再读取入口。 */
     val missing: DirectPassphraseMissing?,
+    /** 建组后的真实频段提示；非空时显示在交接卡上。 */
+    val bandHint: String,
     val footNote: String
 )
 
@@ -613,6 +615,7 @@ object Transmit {
                 copyLabel = "复制组名与口令",
                 passphraseFoot = "口令由这次建组生成，停止采集后失效。",
                 missing = null,
+                bandHint = group.bandHint,
                 footNote = footNote
             )
         } else {
@@ -627,6 +630,7 @@ object Transmit {
                     guidance = "请到手机的 设置 › WLAN › 高级 › 无线直连 里查看这次建组的密码，再填到电脑上。",
                     rereadLabel = "再读取一次"
                 ),
+                bandHint = group.bandHint,
                 footNote = footNote
             )
         }

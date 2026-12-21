@@ -30,7 +30,9 @@ data class DirectGroupInfo(
     val networkName: String?,
     val passphrase: String?,
     val ownerAddress: String?,
-    val clientCount: Int = 0
+    val clientCount: Int = 0,
+    /** Actual group frequency reported by the system; null/0 when unavailable. */
+    val frequencyMhz: Int? = null
 )
 
 /** Snapshot of the system's current P2P connection info. */
@@ -83,6 +85,14 @@ interface DirectPlatform {
     /** Current STA frequency in MHz, or null when it cannot be read. */
     fun staFrequencyMhz(): Int?
 
+    /**
+     * Frequency this platform explicitly requested for a phone-created group
+     * (MHz), or null when creation follows the phone's current Wi-Fi band.
+     * Used only as a fallback hint when the system cannot report actual group
+     * frequency after creation.
+     */
+    val requestedGroupFrequencyMhz: Int? get() = null
+
     /** Initialize the channel and system event callbacks; false when the service is unavailable. */
     fun open(onEvent: (DirectSystemEvent) -> Unit): Boolean
 
@@ -134,6 +144,9 @@ class AndroidDirectPlatform(private val context: Context) : DirectPlatform {
     private var receiverRegistered = false
     private var diagnostics: Closeable? = null
     private var listener: ((DirectSystemEvent) -> Unit)? = null
+    @Volatile private var requestedGroupFrequencyMhzValue: Int? = null
+
+    override val requestedGroupFrequencyMhz: Int? get() = requestedGroupFrequencyMhzValue
 
     override val sdk: Int get() = Build.VERSION.SDK_INT
 
@@ -240,6 +253,7 @@ class AndroidDirectPlatform(private val context: Context) : DirectPlatform {
     override fun createGroup(callback: (DirectActionResult) -> Unit) {
         val m = manager ?: return
         val ch = channel ?: return
+        requestedGroupFrequencyMhzValue = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             try {
                 // Keep the phone GO on a 2.4 GHz social channel so Wi-Fi Direct
@@ -260,9 +274,11 @@ class AndroidDirectPlatform(private val context: Context) : DirectPlatform {
                     .setPassphrase(passphrase)
                     .setGroupOperatingFrequency(2437)
                     .build()
+                requestedGroupFrequencyMhzValue = 2437
                 m.createGroup(ch, config, actionListener(callback))
                 return
             } catch (e: RuntimeException) {
+                requestedGroupFrequencyMhzValue = null
                 log("createGroup(freq=2437) failed: ${e.javaClass.simpleName}: ${e.message}")
             }
         }
@@ -409,11 +425,13 @@ private fun WifiP2pGroup.toInfo(): DirectGroupInfo {
     val pass = try { passphrase } catch (_: SecurityException) { null }
     val owner = try { owner?.deviceAddress } catch (_: SecurityException) { null }
     val clients = try { clientList?.size ?: 0 } catch (_: RuntimeException) { 0 }
+    val groupFrequency = try { frequency } catch (_: RuntimeException) { 0 }
     return DirectGroupInfo(
         interfaceName = iface,
         networkName = name,
         passphrase = pass,
         ownerAddress = owner,
-        clientCount = clients
+        clientCount = clients,
+        frequencyMhz = groupFrequency.takeIf { it > 0 }
     )
 }
