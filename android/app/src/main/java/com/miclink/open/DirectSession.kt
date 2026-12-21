@@ -33,6 +33,8 @@ class DirectSession(
         private const val INSPECT_RETRY_MS = 300L
         /** 发现被系统停止后，手机加入方向重新发起搜索的延迟。 */
         private const val REDISCOVER_DELAY_MS = 15_000L
+        /** 手机 GO 等待电脑期间发现停止后的快速续发延迟。 */
+        private const val GO_REDISCOVER_DELAY_MS = 1_000L
         /** 关闭后通道保留时间（让清理回调有机会完成），随后释放。 */
         private const val CHANNEL_RELEASE_MS = 3_000L
         /** 组名已出现但系统尚未给出口令时的有限额外等待。 */
@@ -201,10 +203,10 @@ class DirectSession(
         }
     }
 
-    private fun scheduleGoRediscover() {
+    private fun scheduleGoRediscover(delayMs: Long = REDISCOVER_DELAY_MS) {
         if (!phoneGo || closed || !delivered) return
         goDiscoveryTask?.cancel()
-        goDiscoveryTask = platform.schedule(REDISCOVER_DELAY_MS) {
+        goDiscoveryTask = platform.schedule(delayMs) {
             goDiscoveryTask = null
             if (!closed && phoneGo && delivered) makeGoDiscoverable()
         }
@@ -344,9 +346,12 @@ class DirectSession(
             DirectSystemEvent.ConnectionChanged ->
                 if (canInspect()) inspect()
             is DirectSystemEvent.DiscoveryChanged -> {
-                if (phoneGo) return
+                log("discovery active=${event.active}")
+                if (phoneGo) {
+                    if (!event.active) scheduleGoRediscover(GO_REDISCOVER_DELAY_MS)
+                    return
+                }
                 isDiscovering = event.active
-                log("discovery active=$isDiscovering")
                 if (!event.active && selectedPeer == null && prepared) {
                     rediscoverTask?.cancel()
                     rediscoverTask = platform.schedule(REDISCOVER_DELAY_MS) {

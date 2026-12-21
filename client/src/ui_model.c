@@ -369,6 +369,25 @@ void ui_direct_error_view(const char *raw_error_utf8, UiErrorCopy *out)
                  L"先看「排查」的原始信息，再核对本次直连的 profile、防火墙规则和网卡 metric；确认前不要重复加入。");
         return;
     }
+    if (has_txt(raw, "清理旧配对记录") || has_txt(raw, "旧端点清理=否") ||
+        has_txt(raw, "无法清理")) {
+        set_text(out->fact, 192, L"WPS 配对未完成：旧配对记录没清理掉。");
+        set_text(out->cause, 192, L"手机当前可能不可发现，或 Windows 的配对状态暂时忙碌。");
+        set_text(out->next, 224,
+                 L"请让手机保持“无线直连”等待页并重新可发现，再点「WPS 配对」重试；仍失败时可在 Windows 设置中删除该手机后重试。");
+        return;
+    }
+    if (has_txt(raw, "系统配对") || has_txt(raw, "未知配对失败") ||
+        has_txt(raw, "配对认证") || has_txt(raw, "配对方式") ||
+        has_txt(raw, "系统未完成配对") || has_txt(raw, "系统已有配对操作") ||
+        has_txt(raw, "尚未进入音频握手")) {
+        set_text(out->fact, 192, L"WPS 配对没有完成。");
+        set_text(out->cause, 192,
+                 L"手机可能没有停在无线直连等待页、没有确认连接邀请，或系统配对暂时忙碌。");
+        set_text(out->next, 224,
+                 L"请让手机保持无线直连等待页并在弹窗点“连接”，再点「WPS 配对」重试；详情看「排查」。");
+        return;
+    }
     if (has_txt(raw, "取消")) {
         set_text(out->fact, 192, L"已经取消了本次加入。");
         set_text(out->next, 224, L"要再次加入，点「加入手机无线直连组」。");

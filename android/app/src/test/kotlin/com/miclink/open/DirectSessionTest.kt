@@ -124,6 +124,16 @@ class DirectSessionTest {
         assertEquals(2, h.fake.discoverCount)
     }
 
+    @Test fun goDiscoveryStoppedBySystemRestartsWhileWaitingForComputer() {
+        val h = harness(true) { configureGoCreate() }
+        h.start()
+        assertEquals(1, h.fake.discoverCount)
+        h.fake.emit(DirectSystemEvent.DiscoveryChanged(active = false))
+        h.fake.advance(1_000)
+        assertEquals(2, h.fake.discoverCount)
+        h.session.close()
+    }
+
     @Test fun goCreateAckAloneDoesNotDeliverUntilGroupIsFormedAndAddressReady() {
         val h = harness(true) {
             onCreateGroup = { f ->

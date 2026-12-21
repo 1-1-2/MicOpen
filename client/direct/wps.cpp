@@ -367,12 +367,30 @@ void connectDevice(Session& session,std::shared_ptr<Picker> const& p,DeviceInfor
         throw hresult_error(HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED),L"所选设备已不在场，请重新搜索并选择手机");
     if (isPaired) {
         p->stage=L"清理旧配对记录";
-        auto unpair=await(*p,target.Pairing().UnpairAsync());
-        p->pairingState=hstring(L"旧端点取消配对=")+
-            (unpair.Status()==DeviceUnpairingResultStatus::Unpaired?L"是":L"否");
-        if (unpair.Status()!=DeviceUnpairingResultStatus::Unpaired
-            && unpair.Status()!=DeviceUnpairingResultStatus::AlreadyUnpaired)
-            throw hresult_error(E_FAIL,L"无法清理该手机旧的配对记录，请在 Windows 设置中取消后重试");
+        bool unpairOk=false;
+        DeviceUnpairingResultStatus unpairStatus=DeviceUnpairingResultStatus::Failed;
+        int unpairTries=0;
+        for (; unpairTries<3 && !cancelled(*p); ++unpairTries) {
+            if (unpairTries>0) {
+                ULONGLONG retryUntil=GetTickCount64()+1500;
+                while (GetTickCount64()<retryUntil && !cancelled(*p)) pump(*p);
+            }
+            auto unpair=await(*p,target.Pairing().UnpairAsync());
+            unpairStatus=unpair.Status();
+            if (unpairStatus==DeviceUnpairingResultStatus::Unpaired
+                || unpairStatus==DeviceUnpairingResultStatus::AlreadyUnpaired) {
+                unpairOk=true;
+                break;
+            }
+        }
+        p->pairingState=hstring(L"旧端点清理=")+
+            (unpairOk?L"是":L"否")+L"(status="+to_hstring((int)unpairStatus)+
+            L"，尝试="+to_hstring(unpairTries+(unpairOk?1:0))+L")";
+        if (cancelled(*p)) throw hresult_canceled();
+        if (!unpairOk)
+            throw hresult_error(E_FAIL,
+                L"无法清理旧的配对记录；请让手机保持“无线直连”等待页并可发现后重试，仍失败可在 Windows 设置中删除该手机后重试；清理状态="+
+                to_hstring((int)unpairStatus));
         ULONGLONG waitUntil=GetTickCount64()+3000;
         while (GetTickCount64()<waitUntil && !cancelled(*p)) pump(*p);
         target=resolveDevice(*p,target.Id());
@@ -470,6 +488,14 @@ extern "C" __declspec(dllexport) void* __cdecl ml_direct_wps_open(volatile LONG*
     try {
         init_apartment(apartment_type::single_threaded);session->apartment=true;
         createPicker(p);advertise(*session,*p);auto target=discover(p);
+        // Advertising is only needed for AEP discovery. Stop it before the GC
+        // invitation so Windows does not compete with the phone GO while the
+        // phone is asked to accept WPS. This matches the working Python probe,
+        // which discovers without keeping a publisher alive during PairAsync.
+        try {session->publisher.Stop();} catch (...) {}
+        session->publisher=nullptr;
+        ULONGLONG publisherStopUntil=GetTickCount64()+300;
+        while (GetTickCount64()<publisherStopUntil && !cancelled(*p)) pump(*p);
         connectDevice(*session,p,target,remote,rcap,local,lcap);return session.release();
     } catch (...) {report(*p,error,cap);return nullptr;}
 }
