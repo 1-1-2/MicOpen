@@ -1963,6 +1963,34 @@ void ui_draw_scrollbars(HDC dc)
 }
 
 /* ---------------------------------------------------------------- 排查抽屉 */
+static int log_message_width(void)
+{
+    RECT body = g_lo.log_body;
+    int w = body.right - (body.left + sd(148));
+    return w > 0 ? w : 1;
+}
+
+static int log_entry_height(const LogLine *L, int msg_width)
+{
+    wchar_t msg[LOG_LEN];
+    int h;
+    if (!L) return sd(22);
+    MultiByteToWideChar(CP_UTF8, 0, L->text, -1, msg, LOG_LEN);
+    msg[LOG_LEN - 1] = 0;
+    h = ui_text_wrap_h(msg, msg_width, 14, FW_NORMAL, 0) + sd(4);
+    return h < sd(22) ? sd(22) : h;
+}
+
+static int ui_log_total_rows(void)
+{
+    int i, total = 0, row_h = sd(22), msg_width = log_message_width();
+    for (i = 0; i < ui_log_count(); i++) {
+        int h = log_entry_height(ui_log_get(i), msg_width);
+        total += (h + row_h - 1) / row_h;
+    }
+    return total > 0 ? total : 1;
+}
+
 void ui_draw_diag(HDC dc)
 {
     RECT p = g_lo.diag_panel;
@@ -1995,35 +2023,46 @@ void ui_draw_diag(HDC dc)
     {
         COLORREF lc[4];
         RECT body = g_lo.log_body;
-        int line_h = sd(22);
+        int row_h = sd(22);
         int y0 = body.top + sd(2), i;
+        int msg_width = log_message_width();
+        int remaining;
+        int saved;
         lc[0] = g_th.ink_3; lc[1] = g_th.bad; lc[2] = g_th.moss; lc[3] = g_th.amber;
         ui_fill_round(dc, (RECT){ body.left, body.top, body.right + sd(12), body.bottom }, sd(4), g_th.paper, 255);
         ui_log_scroll(0);
-        for (i = ui_log_offset(); i < ui_log_count(); i++) {
+        remaining = ui_log_offset();
+        saved = SaveDC(dc);
+        IntersectClipRect(dc, body.left, body.top, body.right + sd(12), body.bottom);
+        for (i = 0; i < ui_log_count(); i++) {
             const LogLine *L = ui_log_get(i);
             wchar_t msg[LOG_LEN];
-            int k;
+            int k, h, rows, draw_y;
             if (!L) break;
-            if (y0 + line_h > body.bottom) break;
+            h = log_entry_height(L, msg_width);
+            rows = (h + row_h - 1) / row_h;
+            if (remaining >= rows) { remaining -= rows; continue; }
+            draw_y = y0 - remaining * row_h;
+            remaining = 0;
+            if (draw_y + h > body.bottom) break;
             k = (L->kind < 0 || L->kind > 3) ? 0 : L->kind;
             MultiByteToWideChar(CP_UTF8, 0, L->text, -1, msg, LOG_LEN);
             msg[LOG_LEN - 1] = 0;
-            ui_text(dc, (RECT){ body.left + sd(6), y0, body.left + sd(88), y0 + line_h }, L->ts,
+            ui_text(dc, (RECT){ body.left + sd(6), draw_y + sd(2), body.left + sd(88), draw_y + sd(22) }, L->ts,
                     ui_font(12, FW_NORMAL, 1), g_th.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            ui_text(dc, (RECT){ body.left + sd(92), y0, body.left + sd(142), y0 + line_h },
+            ui_text(dc, (RECT){ body.left + sd(92), draw_y + sd(2), body.left + sd(142), draw_y + sd(22) },
                     ui_log_level_label(L->kind),
                     ui_font(12, FW_SEMIBOLD, 1), lc[k], DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            ui_text(dc, (RECT){ body.left + sd(148), y0, body.right, y0 + line_h }, msg,
-                    ui_font(14, FW_NORMAL, 0), g_th.ink,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            y0 += line_h;
+            ui_text(dc, (RECT){ body.left + sd(148), draw_y + sd(2), body.right, draw_y + h }, msg,
+                    ui_font(14, FW_NORMAL, 0), g_th.ink, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+            y0 = draw_y + h;
         }
         if (!ui_log_count())
-            ui_text(dc, (RECT){ body.left + sd(8), y0, body.right, y0 + line_h },
+            ui_text(dc, (RECT){ body.left + sd(8), y0, body.right, y0 + row_h },
                     L"还没有事件。连接、驱动安装或出错时，这里会记下来。",
                     ui_font(14, FW_NORMAL, 0), g_th.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        if (ui_log_count() > ui_log_visible_rows()) {
+        RestoreDC(dc, saved);
+        if (ui_log_total_rows() > ui_log_visible_rows()) {
             RECT thumb = ui_log_thumb();
             ui_fill_round(dc, g_lo.log_track, sd(3), g_th.paper_low, 255);
             ui_fill_round(dc, thumb, sd(3), g_th.ink_3, 255);
@@ -2312,13 +2351,20 @@ int ui_log_visible_rows(void)
 
 void ui_log_scroll(int lines)
 {
-    ui_diag_scroll(lines, ui_log_visible_rows());
+    int rows = ui_log_visible_rows(), max, off;
+    int total = ui_log_total_rows();
+    max = total - rows;
+    if (max < 0) max = 0;
+    off = ui_log_offset() + lines;
+    if (off < 0) off = 0;
+    if (off > max) off = max;
+    ui_log_set_offset(off);
 }
 
 RECT ui_log_thumb(void)
 {
     RECT r = g_lo.log_track;
-    int height = r.bottom - r.top, count = ui_log_count(), rows = ui_log_visible_rows();
+    int height = r.bottom - r.top, count = ui_log_total_rows(), rows = ui_log_visible_rows();
     int size = count > rows ? height * rows / count : height;
     if (size < sd(20)) size = sd(20);
     if (size > height) size = height;
@@ -2332,7 +2378,7 @@ void ui_log_scroll_to(int y)
     RECT thumb = ui_log_thumb();
     int size = thumb.bottom - thumb.top;
     int travel = g_lo.log_track.bottom - g_lo.log_track.top - size;
-    int max = ui_log_count() - ui_log_visible_rows();
+    int max = ui_log_total_rows() - ui_log_visible_rows();
     if (travel <= 0 || max <= 0) return;
     ui_log_set_offset((y - g_lo.log_track.top - size / 2) * max / travel);
     ui_log_scroll(0);

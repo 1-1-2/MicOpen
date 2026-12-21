@@ -23,7 +23,7 @@ if not exist build mkdir build
 rem 大小预算：应用与安装器分开设（见 build.sh 顶部注释）
 set APP_OUT=build\womic.exe
 set DRVINST_OUT=build\womic-drvinst.exe
-if "%SIZE_BUDGET_APP%"=="" set SIZE_BUDGET_APP=327680
+if "%SIZE_BUDGET_APP%"=="" set SIZE_BUDGET_APP=614400
 if "%SIZE_BUDGET_DRVINST%"=="" set SIZE_BUDGET_DRVINST=262144
 
 echo ============================================

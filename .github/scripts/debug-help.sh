@@ -62,7 +62,8 @@ cat <<'TIPS'
   手动启动服务（调试音模式）：
     adb shell am start-service -n com.miclink.open/.MicCaptureService \
       -a com.miclink.open.action.START \
-      --ei extra.control_port 8125 --ei extra.volume 5 --ez extra.debug_tone true
+      --ei extra.control_port 8125 --ei extra.volume 5 --ez extra.debug_tone true \
+      --es extra.selection_mode WIFI --ez extra.selection_phone_go true
 
   收集诊断到 probe-results/diagnostics：
     bash .github/scripts/collect-diagnostics.sh

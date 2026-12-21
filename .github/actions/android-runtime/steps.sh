@@ -68,6 +68,20 @@ fi
 if [ "$stage" = "s11" ]; then
 set +e
 set -o pipefail
+# The UI/font verification above may leave the Activity/prestarted service in
+# a non-listening state. Start a fresh Wi-Fi debug-tone capture service before
+# the protocol client connects; this mirrors install-app.sh and does not use
+# the product UI.
+adb shell am force-stop com.miclink.open >/dev/null 2>&1 || true
+adb shell am start -n com.miclink.open/.MainActivity >/dev/null 2>&1 || true
+sleep 3
+adb shell am start-service -n com.miclink.open/.MicCaptureService \
+  -a com.miclink.open.action.START \
+  --ei extra.control_port 8125 --ei extra.volume 5 --ez extra.debug_tone true \
+  --es extra.selection_mode WIFI --ez extra.selection_phone_go true >/dev/null 2>&1 || true
+sleep 3
+echo "[interop] port 8125 listener:"
+adb shell "cat /proc/net/tcp 2>/dev/null | awk 'NR>1 {print \$2}' | grep -i ':1FBD' || echo '(not listening)'" || true
 INTEROP_DIR="$GITHUB_WORKSPACE/probe-results/interop"
 mkdir -p "$INTEROP_DIR"
 rc=1

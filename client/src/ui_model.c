@@ -374,7 +374,7 @@ void ui_direct_error_view(const char *raw_error_utf8, UiErrorCopy *out)
         set_text(out->fact, 192, L"WPS 配对未完成：旧配对记录没清理掉。");
         set_text(out->cause, 192, L"手机当前可能不可发现，或 Windows 的配对状态暂时忙碌。");
         set_text(out->next, 224,
-                 L"请让手机保持“无线直连”等待页并重新可发现，再点「WPS 配对」重试；仍失败时可在 Windows 设置中删除该手机后重试。");
+                 L"请让手机保持“无线直连”等待页并重新可发现，再点「WPS 配对」重试；仍失败时可在 Windows 设置中移除该手机配对后重试。");
         return;
     }
     if (has_txt(raw, "系统配对") || has_txt(raw, "未知配对失败") ||

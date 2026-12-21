@@ -389,7 +389,7 @@ void connectDevice(Session& session,std::shared_ptr<Picker> const& p,DeviceInfor
         if (cancelled(*p)) throw hresult_canceled();
         if (!unpairOk)
             throw hresult_error(E_FAIL,
-                L"无法清理旧的配对记录；请让手机保持“无线直连”等待页并可发现后重试，仍失败可在 Windows 设置中删除该手机后重试；清理状态="+
+                L"无法清理旧的配对记录；请让手机保持“无线直连”等待页并可发现后重试，仍失败可在 Windows 设置中移除该手机配对后重试；清理状态="+
                 to_hstring((int)unpairStatus));
         ULONGLONG waitUntil=GetTickCount64()+3000;
         while (GetTickCount64()<waitUntil && !cancelled(*p)) pump(*p);
@@ -397,6 +397,14 @@ void connectDevice(Session& session,std::shared_ptr<Picker> const& p,DeviceInfor
         isPaired=aepFlag(target,L"System.Devices.Aep.IsPaired").value_or(target.Pairing().IsPaired());
     }
     if (!isPaired) {
+        // Keep advertising while clearing a stale pairing record; UnpairAsync
+        // can return AccessDenied without it. Once pairing is actually about
+        // to start, stop advertising so Windows does not compete with the
+        // phone GO during the invitation (matches the working Python probe).
+        try {if (session.publisher) session.publisher.Stop();} catch (...) {}
+        session.publisher=nullptr;
+        ULONGLONG publisherStopUntil=GetTickCount64()+300;
+        while (GetTickCount64()<publisherStopUntil && !cancelled(*p)) pump(*p);
         p->stage=L"系统配对";
         ULONGLONG started=GetTickCount64();
         auto custom=target.Pairing().Custom();
@@ -488,14 +496,6 @@ extern "C" __declspec(dllexport) void* __cdecl ml_direct_wps_open(volatile LONG*
     try {
         init_apartment(apartment_type::single_threaded);session->apartment=true;
         createPicker(p);advertise(*session,*p);auto target=discover(p);
-        // Advertising is only needed for AEP discovery. Stop it before the GC
-        // invitation so Windows does not compete with the phone GO while the
-        // phone is asked to accept WPS. This matches the working Python probe,
-        // which discovers without keeping a publisher alive during PairAsync.
-        try {session->publisher.Stop();} catch (...) {}
-        session->publisher=nullptr;
-        ULONGLONG publisherStopUntil=GetTickCount64()+300;
-        while (GetTickCount64()<publisherStopUntil && !cancelled(*p)) pump(*p);
         connectDevice(*session,p,target,remote,rcap,local,lcap);return session.release();
     } catch (...) {report(*p,error,cap);return nullptr;}
 }

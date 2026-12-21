@@ -563,15 +563,14 @@ done
     || bad "T22 三脚本 --help 启动冒烟" "$t22_detail"
 
 # ---------------------------------------------------------------------------
-# T23：ui-capture.sh 界面取证脚本——控件解析、可点击优先、导航序列、复原
+# T23：ui-capture.sh 界面取证脚本——04 准备页/更多菜单/四个工作表 + 复原
 #
-# 背景：CI 此前只验协议闭环不验界面。ui-capture.sh 在模拟器上按控件文本导航
-# 并截图断言。本测试用有状态 stub adb + 手写 uiautomator fixture 验证：
-#   1) 同名文本（顶栏三段 vs 页内小标题）必须点中 clickable="true" 的那个；
-#   2) 五屏导航顺序（连接→音源→高级→外观→回连接），R-12：无抽屉、无横滑；
-#   3) 外观页用返回键回退（独立目的地），最终复原回「连接」页（不影响后续 interop）。
+# 本测试用有状态 stub adb + 手写 uiautomator fixture 验证：
+#   1) 同名文本/内容描述按可点击祖先定位，按真实界面点按；
+#   2) 六屏顺序：准备 → 更多 → 采集设置 → 外观 → 排查 → 帮助与关于；
+#   3) 关闭帮助后复原回准备页（不影响后续 interop）。
 # ---------------------------------------------------------------------------
-echo "== T23 ui-capture.sh：stub adb 下五屏取证 + 可点击优先 + 复原 =="
+echo "== T23 ui-capture.sh：stub adb 下 04 六屏取证 + 控件定位 + 复原 =="
 T23="$TMP/t23"; mkdir -p "$T23/bin" "$T23/fx"
 cat > "$T23/bin/adb" <<STUB_EOF
 #!/usr/bin/env bash
@@ -585,17 +584,15 @@ case "\$1" in
         if [ "\$3" = "tap" ]; then
           echo "tap \$4 \$5" >> "$T23/taps"
           case "\$4,\$5" in
-            # 顶栏三段中心（fixture bounds 的中点）+ 右上角外观（👕）
-            100,160) echo connect > "\$S" ;;
-            200,160) echo source > "\$S" ;;
-            300,160) echo advanced > "\$S" ;;
-            920,160) echo appearance > "\$S" ;;
-            350,1850) echo about > "\$S" ;;
+            984,181) echo more > "\$S" ;;
+            264,1622) echo capture_settings > "\$S" ;;
+            960,235) echo prepare > "\$S" ;;
+            222,1800) echo appearance > "\$S" ;;
+            960,1202) echo prepare > "\$S" ;;
+            222,1978) echo troubleshoot > "\$S" ;;
+            960,1492) echo prepare > "\$S" ;;
+            285,2156) echo help > "\$S" ;;
           esac
-        elif [ "\$3" = "keyevent" ]; then
-          # 返回键：外观 / 关于是独立目的地，回退到三段外壳（停在离开前的页）
-          [ "\$(cat "\$S")" = "appearance" ] && echo advanced > "\$S"
-          [ "\$(cat "\$S")" = "about" ] && echo advanced > "\$S"
         fi
         exit 0 ;;
     esac
@@ -610,34 +607,32 @@ esac
 exit 0
 STUB_EOF
 chmod +x "$T23/bin/adb"
-# 连接页：三段（可点）+ 同名页内小标题（不可点，验证"可点击优先"）+ 👕 + 主按钮/地址/音量
-cat > "$T23/fx/connect.xml" <<'X'
-<hierarchy rotation="0"><node text="1. 选择连接方式" clickable="false" bounds="[0,200][400,240]"/><node text="Wi-Fi" clickable="false" bounds="[0,200][400,240]"/><node text="无线直连" clickable="false" bounds="[0,200][400,240]"/><node text="USB" clickable="false" bounds="[0,200][400,240]"/><node text="蓝牙" clickable="false" bounds="[0,200][400,240]"/><node text="连接" content-desc="" clickable="true" bounds="[60,140][140,180]"/><node text="音源" content-desc="" clickable="true" bounds="[160,140][240,180]"/><node text="高级" content-desc="" clickable="true" bounds="[260,140][340,180]"/><node text="" content-desc="外观" clickable="true" bounds="[880,140][960,180]"/><node text="音源" content-desc="" clickable="false" bounds="[100,1000][300,1050]"/><node text="启动服务" content-desc="" clickable="true" bounds="[300,1600][780,1700]"/><node text="手机地址" content-desc="" clickable="false" bounds="[100,900][300,950]"/><node text="推流音量" content-desc="" clickable="false" bounds="[100,1200][300,1250]"/><node text="已发送" content-desc="" clickable="false" bounds="[600,2000][700,2050]"/><node text="回执：—" content-desc="" clickable="false" bounds="[100,2100][400,2150]"/></hierarchy>
+cat > "$T23/fx/prepare.xml" <<'X'
+<hierarchy rotation="0"><node text="准备 · 从手机开始" clickable="false" bounds="[48,300][400,380]"/><node text="Wi-Fi" clickable="false" bounds="[100,500][300,600]"/><node text="无线直连" clickable="false" bounds="[600,500][900,600]"/><node text="蓝牙" clickable="false" bounds="[100,700][300,800]"/><node text="USB" clickable="false" bounds="[600,700][900,800]"/><node text="开始采集" clickable="true" bounds="[444,2204][636,2255]"/><node text="" content-desc="外观" clickable="true" bounds="[804,145][876,217]"/><node text="" content-desc="更多" clickable="true" bounds="[948,145][1020,217]"/></hierarchy>
 X
-# 音源页：三段仍在顶栏（可点），chips 为麦克风 / 跟随系统
-cat > "$T23/fx/source.xml" <<'X'
-<hierarchy rotation="0"><node text="连接" content-desc="" clickable="true" bounds="[60,140][140,180]"/><node text="音源" content-desc="" clickable="true" bounds="[160,140][240,180]"/><node text="高级" content-desc="" clickable="true" bounds="[260,140][340,180]"/><node text="" content-desc="外观" clickable="true" bounds="[880,140][960,180]"/><node text="麦克风" content-desc="" clickable="true" bounds="[100,400][300,450]"/><node text="跟随系统（自动）" content-desc="" clickable="true" bounds="[100,800][600,850]"/></hierarchy>
+cat > "$T23/fx/more.xml" <<'X'
+<hierarchy rotation="0"><node text="再往旁边一点" clickable="false" bounds="[48,1389][408,1468]"/><node text="采集设置" clickable="false" bounds="[180,1595][348,1650]"/><node text="外观" clickable="false" bounds="[180,1773][264,1828]"/><node text="排查" clickable="false" bounds="[180,1951][264,2006]"/><node text="帮助与关于" clickable="false" bounds="[180,2129][390,2184]"/></hierarchy>
 X
-# 高级页：降噪开关 / 控制端口 / 关于与帮助（R-07 落到页底）
-cat > "$T23/fx/advanced.xml" <<'X'
-<hierarchy rotation="0"><node text="连接" content-desc="" clickable="true" bounds="[60,140][140,180]"/><node text="音源" content-desc="" clickable="true" bounds="[160,140][240,180]"/><node text="高级" content-desc="" clickable="true" bounds="[260,140][340,180]"/><node text="" content-desc="外观" clickable="true" bounds="[880,140][960,180]"/><node text="降噪（NS）" content-desc="" clickable="true" bounds="[100,600][400,650]"/><node text="控制端口" content-desc="" clickable="false" bounds="[100,900][300,950]"/><node text="关于与帮助" content-desc="" clickable="true" bounds="[100,1800][600,1900]"/></hierarchy>
+cat > "$T23/fx/capture_settings.xml" <<'X'
+<hierarchy rotation="0"><node text="音源模式" clickable="false" bounds="[48,381][852,436]"/><node text="输入设备" clickable="false" bounds="[48,1417][960,1472]"/><node text="跟随系统" clickable="false" bounds="[132,1529][300,1584]"/><node text="关闭采集设置" clickable="true" bounds="[924,199][996,271]"/></hierarchy>
 X
-# 关于页与外观页是独立目的地
-cat > "$T23/fx/about.xml" <<'X'
-<hierarchy rotation="0"><node text="使用方式" content-desc="" clickable="false" bounds="[100,500][300,550]"/></hierarchy>
-X
-# 外观页：独立目的地（无三段顶栏），主题模式 / 配色
 cat > "$T23/fx/appearance.xml" <<'X'
-<hierarchy rotation="0"><node text="主题模式" content-desc="" clickable="false" bounds="[100,500][300,550]"/><node text="配色" content-desc="" clickable="false" bounds="[100,800][200,850]"/></hierarchy>
+<hierarchy rotation="0"><node text="外观" clickable="false" bounds="[48,1130][120,1178]"/><node text="关闭外观" clickable="true" bounds="[924,1166][996,1238]"/><node text="暖纸" clickable="false" bounds="[264,1381][348,1436]"/><node text="夜墨" clickable="false" bounds="[264,1574][348,1629]"/><node text="跟随系统" clickable="false" bounds="[264,1767][432,1822]"/></hierarchy>
 X
-echo connect > "$T23/state"
+cat > "$T23/fx/troubleshoot.xml" <<'X'
+<hierarchy rotation="0"><node text="排查" clickable="false" bounds="[48,1420][120,1468]"/><node text="发生的事情，都在这里" clickable="false" bounds="[48,1468][648,1547]"/><node text="关闭排查" clickable="true" bounds="[924,1456][996,1528]"/><node text="暂停更新" clickable="true" bounds="[66,1743][234,1798]"/><node text="复制当前快照" clickable="true" bounds="[294,1743][546,1798]"/></hierarchy>
+X
+cat > "$T23/fx/help.xml" <<'X'
+<hierarchy rotation="0"><node text="帮助与关于" clickable="false" bounds="[48,163][228,211]"/><node text="关闭帮助与关于" clickable="true" bounds="[924,199][996,271]"/><node text="用得明白就好" clickable="false" bounds="[48,211][408,290]"/><node text="常见问题" clickable="false" bounds="[48,628][216,683]"/><node text="电脑找不到手机？" clickable="false" bounds="[48,731][384,786]"/></hierarchy>
+X
+echo prepare > "$T23/state"
 PATH="$T23/bin:$PATH" bash "$SCRIPTS/ui-capture.sh" "$T23/out" > "$T23/run.log" 2>&1
 t23_pass=$(grep -c '\[PASS\]' "$T23/run.log")
-assert_eq "$t23_pass" "16" "T23 六张界面截图的 16 项断言全 PASS"
+assert_eq "$t23_pass" "26" "T23 六张界面截图的 26 项断言全 PASS（含复原）"
 assert_eq "$(tr '\n' ' ' < "$T23/taps" 2>/dev/null | sed 's/ $//')" \
-          "tap 200 160 tap 300 160 tap 350 1850 tap 920 160 tap 100 160" \
-          "T23 导航序列正确（连接→音源→高级→外观→回连接，全程点中可点击项）"
-assert_eq "$(cat "$T23/state")" "connect" "T23 走完五屏后复原回连接页"
+          "tap 984 181 tap 264 1622 tap 960 235 tap 984 181 tap 222 1800 tap 960 1202 tap 984 181 tap 222 1978 tap 960 1492 tap 984 181 tap 285 2156 tap 960 235" \
+          "T23 点按序列正确（准备→更多→采集设置→外观→排查→帮助与关于）"
+assert_eq "$(cat "$T23/state")" "prepare" "T23 关闭帮助后复原回准备页"
 assert_eq "$(ls "$T23/out" | grep -c '\.png$')" "6" "T23 产出 6 张截图"
 
 # ---------------------------------------------------------------------------

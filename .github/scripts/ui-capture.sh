@@ -160,66 +160,67 @@ echo "[ui] 前置：确保 MainActivity 在前台"
 adb_t shell am start -n "$PKG/.MainActivity" >/dev/null 2>&1 || true
 sleep 3
 
-echo "[ui] 1/5 连接页（三段导航 + 状态卡 + 主按钮 + 音量 + 只读状态栏）"
-snap 01-connect
-for choice in '1. 选择连接方式' 'Wi-Fi' '无线直连' 'USB' '蓝牙'; do
-    if ! grep -qF "$choice" "$OUT/01-connect.xml"; then
-        echo "[FAIL] 连接方式选择未显示：$choice" >&2
-        exit 1
-    fi
-done
-# R-12：顶栏三段（放在原来「主页」标题的位置）
-assert_text 01-connect "连接" "三段导航-连接"
-assert_text 01-connect "音源" "三段导航-音源"
-assert_text 01-connect "高级" "三段导航-高级"
-# 主操作按钮是二态（D-15：文案「启动/停止」）：服务由 install-app.sh 预启动
-# （调试音）→ 显示「停止」；未启动时显示「启动」——两者其一即通过，不能写死
-# 单态（首轮曾误报 WARN）。
-if grep -qF "停止" "$OUT/01-connect.xml" 2>/dev/null || grep -qF "启动" "$OUT/01-connect.xml" 2>/dev/null; then
-    echo "  [PASS] 连接页-主操作按钮：启动/停止（二态任一）"
-else
-    echo "  [WARN] 连接页-主操作按钮（启动/停止）均未找到"
-fi
-assert_text 01-connect "推流音量" "连接页-推流音量点轨（D-18）"
-# 地址行可见文本只有 IP:端口（无标签），其无障碍 content-desc 带「手机地址」前缀
-assert_text 01-connect "手机地址" "连接页-手机地址（D-16）"
-# R-34：底部只读状态栏（右列最后一行「已发送」= 真实发包字节计数）
-assert_text 01-connect "已发送" "连接页-只读状态栏（R-34）"
-# R-38a：对账回执行（未推流时为「回执：—」，对端不回执时是警示句）
-assert_text 01-connect "回执" "连接页-对账回执行（R-38a）"
+echo "[ui] 1/6 准备页（04 首屏：方式选择 + 主按钮 + 外观/更多入口）"
+snap 01-prepare
+assert_text 01-prepare "准备 · 从手机开始" "准备页-标题"
+assert_text 01-prepare "Wi-Fi" "准备页-方式 Wi-Fi"
+assert_text 01-prepare "无线直连" "准备页-方式 无线直连"
+assert_text 01-prepare "蓝牙" "准备页-方式 蓝牙"
+assert_text 01-prepare "USB" "准备页-方式 USB"
+assert_text 01-prepare "开始采集" "准备页-主操作按钮"
+assert_text 01-prepare "外观" "顶栏-外观入口"
+assert_text 01-prepare "更多" "顶栏-更多入口"
 
-echo "[ui] 2/5 音源页（音源竖排列表 R-37 + 输入设备 chips）"
-tap_text "音源" "跟随系统"
-snap 02-source
-# D-19/D-20：音源与输入设备已 chips 化
-assert_text 02-source "麦克风" "音源页-音源 chips（麦克风档）"
-assert_text 02-source "跟随系统" "音源页-输入设备 chips（跟随系统）"
+echo "[ui] 2/6 更多（底部菜单：采集设置 / 外观 / 排查 / 帮助与关于）"
+tap_text "更多" "采集设置"
+snap 02-more
+assert_text 02-more "再往旁边一点" "更多-标题"
+assert_text 02-more "采集设置" "更多-采集设置"
+assert_text 02-more "外观" "更多-外观"
+assert_text 02-more "排查" "更多-排查"
+assert_text 02-more "帮助与关于" "更多-帮助与关于"
 
-echo "[ui] 3/5 高级页（系统效果 + 控制端口 + 采样率 + 调试音 + 关于）"
-tap_text "高级" "关于与帮助"
-snap 03-advanced
-assert_text 03-advanced "降噪" "高级页-降噪开关"
-assert_text 03-advanced "控制端口" "高级页-控制端口"
-# R-07：抽屉移除后「关于与帮助」落到高级页底部（文字按钮）
-assert_text 03-advanced "关于与帮助" "高级页-关于与帮助（R-07）"
+echo "[ui] 3/6 采集设置（音源模式 / 输入设备 / 跟随系统）"
+tap_text "采集设置" "音源模式"
+snap 03-capture-settings
+assert_text 03-capture-settings "音源模式" "采集设置-音源模式"
+assert_text 03-capture-settings "输入设备" "采集设置-输入设备"
+assert_text 03-capture-settings "跟随系统" "采集设置-跟随系统"
+tap_text "关闭采集设置" "更多"
 
-echo "[ui] 关于与帮助：验证使用说明并留图"
-tap_text "关于与帮助" "使用方式"
-snap 03b-about
-assert_text 03b-about "使用方式" "关于-使用方式"
-press_back
-
-echo "[ui] 4/5 外观页（顶栏右上角 👕 进入）"
-tap_text "外观" "主题模式"
+echo "[ui] 4/6 外观（暖纸 / 夜墨 / 跟随系统）"
+tap_text "更多" "再往旁边一点"
+tap_text "外观" "关闭外观"
 sleep 1
 snap 04-appearance
-assert_text 04-appearance "主题模式" "外观-主题模式"
-assert_text 04-appearance "配色" "外观-配色"
+assert_text 04-appearance "暖纸" "外观-暖纸"
+assert_text 04-appearance "夜墨" "外观-夜墨"
+assert_text 04-appearance "跟随系统" "外观-跟随系统"
+tap_text "关闭外观" "更多"
 
-echo "[ui] 5/5 复原：回到连接页（不影响后续 interop）"
-press_back
-tap_text "连接" "推流音量"
-snap 05-connect-back
+echo "[ui] 5/6 排查（事件记录 / 暂停 / 复制）"
+tap_text "更多" "再往旁边一点"
+tap_text "排查" "关闭排查"
+snap 05-troubleshoot
+assert_text 05-troubleshoot "发生的事情，都在这里" "排查-标题"
+assert_text 05-troubleshoot "暂停更新" "排查-暂停"
+assert_text 05-troubleshoot "复制当前快照" "排查-复制"
+tap_text "关闭排查" "更多"
+
+echo "[ui] 6/6 帮助与关于（常见问题 / 版本）"
+tap_text "更多" "再往旁边一点"
+tap_text "帮助与关于" "关闭帮助与关于"
+snap 06-help
+assert_text 06-help "用得明白就好" "帮助-标题"
+assert_text 06-help "常见问题" "帮助-常见问题"
+assert_text 06-help "电脑找不到手机？" "帮助-常见问题项"
+tap_text "关闭帮助与关于" "准备 · 从手机开始"
+dump_ui _return
+if grep -qF "准备 · 从手机开始" "$OUT/_return.xml" 2>/dev/null; then
+    echo "  [PASS] 复原：关闭帮助后回到准备页"
+else
+    echo "  [WARN] 复原后未见准备页标题"
+fi
 
 echo "[ui] 完成，产物如下："
 ls -la "$OUT"

@@ -54,7 +54,9 @@ timeout 90 adb shell am start-service -n "$PKG/.MicCaptureService" \
     -a "$PKG.action.START" \
     --ei extra.control_port 8125 \
     --ei extra.volume 5 \
-    --ez extra.debug_tone true 2>&1 || echo "[app] start-service 返回非 0（继续，下面看状态）"
+    --ez extra.debug_tone true \
+    --es extra.selection_mode WIFI \
+    --ez extra.selection_phone_go true 2>&1 || echo "[app] start-service 返回非 0（继续，下面看状态）"
 sleep 3
 
 echo "[app] 服务记录"
