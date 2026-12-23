@@ -866,6 +866,13 @@ class MicCaptureService : Service() {
                     }
                 }
                 AppLog.i(TAG, "电脑客户端已连接：${peerDescription}")
+                // 电脑已经找到并连上直连组：停止 GO 的 P2P 发现，避免
+                // discoverPeers 持续做扫描/短监听把组内音频周期性地打断。
+                mainHandler.post {
+                    if (isCurrentSession(sessionToken) && connection === client) {
+                        directSession?.stopGoDiscoveryForConnectedPeer()
+                    }
+                }
                 notifyState(STATE_CONNECTED, "电脑已连上：${peerDescription}", sessionToken)
                 updateNotification("电脑已连上，还没开始接收声音", sessionToken)
             } catch (e: IOException) {
@@ -1080,6 +1087,13 @@ class MicCaptureService : Service() {
         )
 
         if (owned && notify && isRunning && isCurrentSession(sessionToken)) {
+            // 电脑端连接已结束，手机仍在等待：重新开始 GO 发现，供下次 WPS 加入。
+            // 若期间已有新客户端接入，则保持停止发现（由新连接负责再次停止）。
+            mainHandler.post {
+                if (isCurrentSession(sessionToken) && connection == null) {
+                    directSession?.resumeGoDiscoverability()
+                }
+            }
             notifyState(STATE_LISTENING, "${connectionMode.title} · 等待电脑连接", sessionToken)
             updateNotification("等待电脑连接 · ${listeningAddress()}", sessionToken)
         }

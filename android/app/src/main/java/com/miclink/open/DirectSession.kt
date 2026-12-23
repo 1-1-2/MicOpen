@@ -80,6 +80,7 @@ class DirectSession(
     private var passphraseTask: DirectTask? = null
     private var releaseTask: DirectTask? = null
     private var goDiscoveryRequested = false
+    private var goDiscoveryNeeded = false
 
     /** 手机加入方向：当前搜索到的电脑（按组主优先、名称排序）。 */
     var peers: List<DirectPeer> = emptyList()
@@ -180,11 +181,11 @@ class DirectSession(
      * 不在普通 WPA2 加入路径中改变任何行为。
      */
     private fun makeGoDiscoverable() {
-        if (!phoneGo || closed || !delivered) return
+        if (!phoneGo || closed || !delivered || !goDiscoveryNeeded) return
         goDiscoveryRequested = true
         try {
             platform.discoverPeers { result ->
-                if (closed || !phoneGo || !delivered) return@discoverPeers
+                if (closed || !phoneGo || !delivered || !goDiscoveryNeeded) return@discoverPeers
                 if (result.success) {
                     log("GO peer discovery started")
                 } else {
@@ -202,12 +203,42 @@ class DirectSession(
     }
 
     private fun scheduleGoRediscover(delayMs: Long = REDISCOVER_DELAY_MS) {
-        if (!phoneGo || closed || !delivered) return
+        if (!phoneGo || closed || !delivered || !goDiscoveryNeeded) return
         goDiscoveryTask?.cancel()
         goDiscoveryTask = platform.schedule(delayMs) {
             goDiscoveryTask = null
-            if (!closed && phoneGo && delivered) makeGoDiscoverable()
+            if (!closed && phoneGo && delivered && goDiscoveryNeeded) makeGoDiscoverable()
         }
+    }
+
+    /**
+     * 电脑已连上控制通道：已经不再需要 GO 的 Wi‑Fi Direct 可发现性。
+     *
+     * discoverPeers 在 GO 上会让系统持续做 P2P Search（扫描 + 周期性短监听），
+     * 每次离信道约 200ms，会周期性打断 2.4GHz 组内音频数据面。这里在首个
+     * 电脑客户端接入时关掉发现，并让迟到的发现回调/系统事件不再把它重启。
+     */
+    fun stopGoDiscoveryForConnectedPeer() {
+        if (!phoneGo || closed || !delivered || !goDiscoveryNeeded) return
+        goDiscoveryNeeded = false
+        goDiscoveryTask?.cancel()
+        goDiscoveryTask = null
+        if (goDiscoveryRequested) {
+            try {
+                platform.stopDiscovery()
+            } catch (_: RuntimeException) {
+                // Discovery already stopped / channel gone.
+            }
+            log("GO peer discovery stopped: computer connected")
+        }
+    }
+
+    /** 电脑连接已清理、手机仍在等待：恢复 GO 可发现性，供下一次 WPS/直连加入。 */
+    fun resumeGoDiscoverability() {
+        if (!phoneGo || closed || !delivered || goDiscoveryNeeded) return
+        goDiscoveryNeeded = true
+        log("GO peer discovery resumed: waiting for computer")
+        makeGoDiscoverable()
     }
 
     // ------------------------------------------------------------------
@@ -346,7 +377,7 @@ class DirectSession(
             is DirectSystemEvent.DiscoveryChanged -> {
                 log("discovery active=${event.active}")
                 if (phoneGo) {
-                    if (!event.active) scheduleGoRediscover(GO_REDISCOVER_DELAY_MS)
+                    if (!event.active && goDiscoveryNeeded) scheduleGoRediscover(GO_REDISCOVER_DELAY_MS)
                     return
                 }
                 isDiscovering = event.active
@@ -458,6 +489,7 @@ class DirectSession(
         log("group owner ready interface=${group.interfaceName} local=$address; IPv4 ready")
         deliverReady(address)
         if (!closed) message("已建组，等待电脑加入并连接")
+        goDiscoveryNeeded = true
         makeGoDiscoverable()
     }
 
@@ -623,6 +655,7 @@ class DirectSession(
         log("stopping; delivered=$delivered phase=$phase")
         closed = true
         phase = Phase.CLOSED
+        goDiscoveryNeeded = false
         inspecting = false
         inspection++
         startDeadline?.cancel(); startDeadline = null

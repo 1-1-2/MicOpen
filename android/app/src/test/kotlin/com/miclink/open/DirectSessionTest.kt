@@ -135,6 +135,43 @@ class DirectSessionTest {
         h.session.close()
     }
 
+    @Test fun goStopsDiscoveryWhenComputerConnectsAndIgnoresLaterOffEvents() {
+        val h = harness(true) { configureGoCreate() }
+        h.start()
+        assertEquals(1, h.fake.discoverCount)
+        h.session.stopGoDiscoveryForConnectedPeer()
+        assertEquals(1, h.fake.stopDiscoveryCount)
+        // 系统在 stopDiscovery 后还会补发 DiscoveryChanged(false)；不能把发现重新拉起来。
+        h.fake.emit(DirectSystemEvent.DiscoveryChanged(active = false))
+        h.fake.emit(DirectSystemEvent.DiscoveryChanged(active = true))
+        h.fake.emit(DirectSystemEvent.DiscoveryChanged(active = false))
+        h.fake.advance(30_000)
+        assertEquals(1, h.fake.discoverCount)
+        assertEquals(1, h.fake.stopDiscoveryCount)
+        // 重复通知幂等：不能反复调用 stopDiscovery，也不能破坏已停止状态。
+        h.session.stopGoDiscoveryForConnectedPeer()
+        assertEquals(1, h.fake.stopDiscoveryCount)
+        h.session.close()
+    }
+
+    @Test fun goResumesDiscoveryAfterComputerDisconnectsWhileWaiting() {
+        val h = harness(true) { configureGoCreate() }
+        h.start()
+        h.session.stopGoDiscoveryForConnectedPeer()
+        h.fake.advance(30_000)
+        assertEquals(1, h.fake.discoverCount)
+        h.session.resumeGoDiscoverability()
+        assertEquals(2, h.fake.discoverCount)
+        // 恢复后系统再报 inactive，必须重新进入 1s 后重试路径。
+        h.fake.emit(DirectSystemEvent.DiscoveryChanged(active = false))
+        h.fake.advance(1_000)
+        assertEquals(3, h.fake.discoverCount)
+        // 已在发现中时重复恢复是幂等的。
+        h.session.resumeGoDiscoverability()
+        assertEquals(3, h.fake.discoverCount)
+        h.session.close()
+    }
+
     @Test fun goCreateAckAloneDoesNotDeliverUntilGroupIsFormedAndAddressReady() {
         val h = harness(true) {
             onCreateGroup = { f ->
