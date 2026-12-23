@@ -40,6 +40,14 @@ void monitor_effect(int enabled, int module); /* 0 Ring Out; 1 SpeexDSP AEC */
 void monitor_delay(int ms);                   /* playback-to-return delay, 10..400 ms */
 void monitor_reset(void);
 void monitor_snapshot(MonitorStatus *out);
+/* 微重采样纯接缝（monitor.cpp 实现，test_host 无硬件确定性验证）：
+ * monitor_resample_step 根据队列水位给出 ∈ [0.998, 1.002] 的平滑读写步长；
+ * monitor_resample_pull 从 2 的幂环形缓冲按分数游标线性插值读出最多 n 个样本，
+ * 返回实际产出数（队列不足时不越界读，也不硬跳样本）。 */
+double monitor_resample_step(int queued_samples, int target_samples);
+int monitor_resample_pull(const int16_t *ring, int ring_cap, unsigned *head_io,
+                          unsigned tail, double *frac_io, double step,
+                          int16_t *out, int n);
 void monitor_show(HWND owner);
 void monitor_theme_changed(void);
 int monitor_handle_message(MSG *msg);

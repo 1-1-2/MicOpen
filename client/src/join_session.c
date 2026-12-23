@@ -314,7 +314,7 @@ void mic_join_session_config_init(MicJoinSessionConfig *cfg)
     cfg->rate = 48000;
     cfg->buffer_ms = 120;
     cfg->gain_db10 = 0;
-    cfg->feed = DEV_FEED_IOCTL;
+    cfg->feed = DEV_FEED_WRITE;
     cfg->non_broadcast = 1;
 }
 

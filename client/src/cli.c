@@ -41,6 +41,7 @@ void cli_set_defaults(CliArgs *a)
     a->rate_idx = 2;
     a->buffer_ms = 120;
     a->gain = 100;
+    a->feed_write = 1;      /* 默认 WriteFile（可按 got 背压记账），--feed ioctl 可切回 */
 }
 
 /* --------------------------------------------------------------- 帮助文本 */
@@ -71,8 +72,12 @@ const char *cli_help_text(void)
     "  --rate 48000|16000|8000\n"
     "                         向手机请求的采样率，默认 48000。\n"
     "                         无论协商到多少，灌给驱动的一律是 48000（驱动不重采样）\n"
-    "  --buffer 26|60|120     驱动环形缓冲档位（毫秒），默认 120（更抗抖动；26/60 延迟更低）。\n"
-    "                         26 = 低延迟，120 = 更抗抖动；低于 ~11ms 会失效\n"
+    "  --buffer 26|60|120     缓冲档位（毫秒），默认 120（更抗抖动；26/60 延迟略低）。\n"
+    "                         接收端用平滑节奏灌驱动，网络突发先在本机缓冲里吸收，\n"
+    "                         避免半帧截断和欠载破音；26 低延迟档驱动环容量按最小安全值\n"
+    "                         4096B（约 43ms）设置，60 档 5760B、120 档 11520B\n"
+    "  --feed write|ioctl     灌音方式，默认 write（WriteFile 按实际写入字节数背压）；\n"
+    "                         ioctl 为兼容旧行为（驱动恒返回未实现，无法感知截断）\n"
     "  --gain 0..200          本地增益百分比，默认 100\n"
     "  --connect              启动后立刻连接（需要 --host）\n"
     "  --no-gui               配合 --connect：不显示窗口，跑完退出（脚本/CI 用）\n"
@@ -356,7 +361,7 @@ int cli_parse(CliArgs *a, int argc, wchar_t **argv)
             continue;
         }
         if (!_wcsicmp(s, L"feed")) {
-            /* 灌音路径：ioctl（默认，已实测）/ write（返回真实字节数，可背压）。
+            /* 灌音路径：write（默认，返回真实字节数可背压）/ ioctl（兼容，返回码不可信）。
              * 详见 src/devio.c 顶部注释。 */
             if (!need_value(argc, argv, i)) return 0;
             ++i;

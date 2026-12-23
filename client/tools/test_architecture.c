@@ -38,26 +38,58 @@ static void check(int ok, const char *what)
 
 /* ------------------------------------------------- engine.c 的外部依赖桩 */
 /* 这些桩不打开虚拟麦克风、解码器或监听；生命周期测试只启动连接本机回环的引擎。 */
-int devio_open(void) { return 0; }
+static int g_stub_dev_open, g_stub_opus_ok, g_stub_capture_mode;
+static int g_stub_write_calls, g_stub_short_writes, g_stub_rehandshake_calls;
+static unsigned long long g_stub_accepted_bytes;
+static int16_t g_stub_pcm[48000 * 6];
+static int g_stub_pcm_samples;
+
+int devio_open(void) { return g_stub_dev_open; }
 void devio_close(void) {}
-int devio_is_open(void) { return 0; }
+int devio_is_open(void) { return g_stub_dev_open; }
 int devio_probe(int *val) { if (val) *val = 3; return 0; }
-int devio_start(int capacity, DevFeedMode mode) { (void)capacity; (void)mode; return 0; }
+int devio_start(int capacity, DevFeedMode mode) { (void)capacity; (void)mode; return g_stub_dev_open; }
 int devio_stop(void) { return 1; }
-int devio_write(const void *pcm, int bytes) { (void)pcm; (void)bytes; return 0; }
-int devio_rehandshake(void) { return 0; }
+int devio_write(const void *pcm, int bytes)
+{
+    /* 模拟驱动 RingWrite 背压：环满 got=0、部分写 got<bytes 交替出现，只接受前 got 字节 */
+    static const int free_pat[12] = { 0, 48, 112, 640, 1920, 960, 80, 1536, 1920, 1920, 1920, 1920 };
+    int got = 0;
+    if (!g_stub_capture_mode || !pcm || bytes <= 0) return 0;
+    {
+        int freeb = free_pat[g_stub_write_calls % 12];
+        got = bytes < freeb ? bytes : freeb;
+    }
+    g_stub_write_calls++;
+    if (got < bytes) g_stub_short_writes++;
+    if (got > 0 && g_stub_pcm_samples + got / 2 < (int)(sizeof(g_stub_pcm) / sizeof(g_stub_pcm[0]))) {
+        memcpy(g_stub_pcm + g_stub_pcm_samples, pcm, (size_t)got);
+        g_stub_pcm_samples += got / 2;
+    }
+    g_stub_accepted_bytes += (unsigned long long)got;
+    return got;
+}
+int devio_rehandshake(void) { g_stub_rehandshake_calls++; return 0; }
 int devio_handshake_ok(void) { return 0; }
 int devio_capacity(void) { return 0; }
 int devio_written_bytes(void) { return 0; }
 const char *devio_last_error(void) { return "test stub"; }
 
-int opusdec_open(int rate) { (void)rate; return 0; }
+int opusdec_open(int rate) { (void)rate; return g_stub_opus_ok; }
 void opusdec_close(void) {}
-int opusdec_ready(void) { return 0; }
+int opusdec_ready(void) { return g_stub_opus_ok; }
 int opusdec_decode(const unsigned char *pkt, int len, int16_t *out, int cap, int fec)
 {
-    (void)pkt; (void)len; (void)out; (void)cap; (void)fec;
-    return 0;
+    int i, f;
+    (void)len; (void)fec;
+    if (!g_stub_opus_ok || !pkt || !out || cap <= 0) return 0;
+    f = ((int)pkt[0] << 8) | pkt[1];
+    /* 确定性非整周期纯音（1234 Hz）：任何丢样本/重复样本都会产生大幅相位断点 */
+    for (i = 0; i < cap; i++) {
+        double t = (double)((long long)f * cap + i) / 48000.0;
+        out[i] = (int16_t)(8000.0 * sin(6.283185307179586 * 1234.0 * t));
+    }
+    return cap;
 }
 const char *opusdec_source(void) { return "test stub"; }
 
@@ -1077,9 +1109,9 @@ static void test_join_session_lifecycle(void)
     mic_join_session_config_init(&defaults);
     check(defaults.port == 8125 && defaults.media_port == 0 && defaults.rate == 48000
           && defaults.buffer_ms == 120 && defaults.gain_db10 == 0
-          && defaults.feed == DEV_FEED_IOCTL && defaults.non_broadcast == 1
+          && defaults.feed == DEV_FEED_WRITE && defaults.non_broadcast == 1
           && defaults.host[0] == 0,
-          "join-session config defaults are 8125/random/48k/120ms/0dB/ioctl/non-broadcast/no host");
+          "join-session config defaults are 8125/random/48k/120ms/0dB/write(non-truncating)/non-broadcast/no host");
 
     listener = listen_loopback(&listener_port);
     check(listener != INVALID_SOCKET, "open loopback listener for join-session lifecycle");
@@ -1396,6 +1428,217 @@ static void test_usb_probe_parse(void)
           "07 adb probe: device list is bounded by its fixed capacity");
 }
 
+static int recv_n_timeout(SOCKET s, unsigned char *b, int n)
+{
+    int got = 0;
+    while (got < n) {
+        int r = recv(s, (char *)b + got, n - got, 0);
+        if (r <= 0) return 0;
+        got += r;
+    }
+    return 1;
+}
+
+static int server_expect_type(SOCKET s, unsigned char want_type)
+{
+    unsigned char h[5], tmp[256];
+    int l, skip;
+    for (skip = 0; skip < 5; skip++) {
+        if (!recv_n_timeout(s, h, 5)) return 0;
+        l = ((int)h[1] << 24) | ((int)h[2] << 16) | ((int)h[3] << 8) | h[4];
+        if (l < 0 || l > (int)sizeof(tmp)) return 0;
+        if (!(l == 0 || recv_n_timeout(s, tmp, l))) return 0;
+        if (h[0] == want_type) return 1;
+    }
+    return 0;
+}
+
+static int server_reply_msg(SOCKET s, unsigned char type, const unsigned char *pl, int len)
+{
+    unsigned char m[64];
+    m[0] = type;
+    m[1] = (unsigned char)(len >> 24); m[2] = (unsigned char)(len >> 16);
+    m[3] = (unsigned char)(len >> 8);  m[4] = (unsigned char)len;
+    if (len) memcpy(m + 5, pl, (size_t)len);
+    return send(s, (const char *)m, 5 + len, 0) == 5 + len;
+}
+
+static void test_feed_pacer_and_streaming(void)
+{
+    EngFeedProfile p26, p60, p120;
+    int pull = -1, want;
+    double st_hi, st_lo, st_eq;
+
+    printf("\n== architecture: jitter-buffer pacer and WriteFile backpressure ==\n");
+    eng_feed_pacer_config(26, &p26);
+    eng_feed_pacer_config(60, &p60);
+    eng_feed_pacer_config(120, &p120);
+    check(p26.cap_bytes == 0x1000 && p60.cap_bytes == DEV_CAP_60MS && p120.cap_bytes == DEV_CAP_120MS,
+          "pacer uses safe driver ring capacities (26-mode uses 4096B minimum safe ring)");
+    check(p26.ring_prime_ms < p26.user_prebuffer_ms && p60.ring_prime_ms < p60.user_prebuffer_ms
+          && p120.ring_prime_ms < p120.user_prebuffer_ms
+          && p26.ring_prime_ms * 96 < p26.cap_bytes / 2 + 96
+          && p60.ring_prime_ms * 96 < p60.cap_bytes / 2
+          && p120.ring_prime_ms * 96 < p120.cap_bytes / 2,
+          "driver ring preload is below half of ring capacity for all buffer modes");
+
+    check(eng_feed_pacer_plan(0, 4800, 0, 480, 0, &pull) == 0 && pull == 0,
+          "unprimed pacer neither pulls nor writes");
+    pull = -1;
+    want = eng_feed_pacer_plan(1, 4800, 0, 480, 0, &pull);
+    check(want == 480 && pull == 240, "initial preload tick requests bounded 5ms chunk from user queue");
+    /* 模拟首拍只被接受 96 B（got=96），余下 384 B 已在 pending：下一拍只补差额 96 B 输入 */
+    pull = -1;
+    want = eng_feed_pacer_plan(1, 576, 96, 480, 384, &pull);
+    check(want == 480 && pull == 48,
+          "partial write (got=96) retains 384B pending and pulls only 48 samples more");
+    /* got=0 背压：pending 已够本拍写入量时不重复从队列拉新样本，也不丢 pending */
+    pull = -1;
+    want = eng_feed_pacer_plan(1, 480, 0, 480, 480, &pull);
+    check(want == 480 && pull == 0,
+          "got=0 full-ring backpressure retries pending bytes without pulling or dropping");
+
+    st_eq = eng_feed_resample_step(150 * 48, 150 * 48);
+    st_hi = eng_feed_resample_step(150 * 48 + 480 * 20, 150 * 48);
+    st_lo = eng_feed_resample_step(150 * 48 - 480 * 20, 150 * 48);
+    check(st_eq == 1.0 && st_hi > 1.0 && st_hi <= 1.0015 && st_lo < 1.0 && st_lo >= 0.9985,
+          "micro-resample step corrects backlog outside deadband within inaudible +/-0.15% bound");
+
+    /* 线程级端到端：真实 eng_start + 回环 TCP 握手 + UDP 突发到达 + 模拟短写背压 */
+    {
+        WSADATA wsa;
+        SOCKET listener = INVALID_SOCKET, accepted = INVALID_SOCKET, us = INVALID_SOCKET;
+        int listen_port = 0, media_port = 0, ok_hs = 0, b, j;
+        char error[256] = {0}, peer[16] = {0};
+        EngLaunch launch;
+        EngineStats st;
+        DWORD rcv_timeout_ms = 4000;   /* Winsock SO_RCVTIMEO 参数是 DWORD 毫秒，不是 struct timeval */
+        int zero_max = 0, zrun = 0, i, max_step = 0;
+        DWORD t0;
+
+        g_stub_dev_open = 0; g_stub_opus_ok = 0; g_stub_capture_mode = 0;
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+            check(0, "WSAStartup for feeder streaming test");
+            return;
+        }
+        listener = listen_loopback(&listen_port);
+        /* media_port 传 0 由系统在引擎内原子绑定，避免探测后端口被抢占的时间窗 */
+        media_port = 0;
+        check(listener != INVALID_SOCKET, "loopback listener ready for feeder streaming test");
+        if (listener != INVALID_SOCKET) {
+            g_stub_dev_open = 1;
+            g_stub_opus_ok = 1;
+            g_stub_capture_mode = 1;
+            g_stub_write_calls = 0;
+            g_stub_short_writes = 0;
+            g_stub_rehandshake_calls = 0;
+            g_stub_accepted_bytes = 0;
+            g_stub_pcm_samples = 0;
+            if (eng_launch_init(&launch, TRANSPORT_MODE_WIFI, "127.0.0.1", listen_port, 0,
+                                48000, 120, 0, DEV_FEED_WRITE, error, sizeof(error)) &&
+                eng_start(&launch, error, sizeof(error))) {
+                accepted = accept_with_timeout(listener, 3000, peer, sizeof(peer));
+                if (accepted != INVALID_SOCKET) {
+                    setsockopt(accepted, SOL_SOCKET, SO_RCVTIMEO, (const char *)&rcv_timeout_ms, sizeof(rcv_timeout_ms));
+                    if (server_expect_type(accepted, 101) &&
+                        server_reply_msg(accepted, 101, (const unsigned char *)"\x00\x04", 2) &&
+                        server_expect_type(accepted, 102) &&
+                        server_reply_msg(accepted, 102, (const unsigned char *)"\x00", 1) &&
+                        server_expect_type(accepted, 103) &&
+                        server_reply_msg(accepted, 103, (const unsigned char *)"\x00", 1)) {
+                        ok_hs = 1;
+                    }
+                }
+                {
+                    int reached = wait_for_engine_state(ST_STREAMING, 3000);
+                    if (!reached || !ok_hs) {
+                        eng_snapshot(&st);
+                        printf("INFO handshake diag: ok_hs=%d accepted=%d state=%d err=%s last_seq=%u\n",
+                               ok_hs, accepted != INVALID_SOCKET, (int)st.state, st.last_error, st.last_seq);
+                    }
+                    check(ok_hs && reached, "engine reaches ST_STREAMING over loopback handshake");
+                }
+                if (ok_hs) {
+                    eng_snapshot(&st);
+                    media_port = st.media_port;
+                    us = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+                    t0 = GetTickCount();
+                    /* 15 组 x 10 帧突发到达（每 190ms 到一批 200ms 音频），模拟强突发与轻微快钟 */
+                    for (b = 0; b < 15; b++) {
+                        for (j = 0; j < 10; j++) {
+                            int idx = b * 10 + j;
+                            int plen = 23;
+                            unsigned char pkt[27];
+                            SOCKADDR_IN dst;
+                            memset(pkt, 0, sizeof(pkt));
+                            pkt[0] = 0x04; pkt[1] = 0x00;
+                            pkt[2] = (unsigned char)(plen >> 8); pkt[3] = (unsigned char)(plen & 0xFF);
+                            pkt[4] = (unsigned char)(idx >> 8);  pkt[5] = (unsigned char)(idx & 0xFF);
+                            pkt[8] = 0; pkt[9] = 0;
+                            pkt[10] = 5;   /* vol = 原样 */
+                            pkt[11] = (unsigned char)(idx >> 8);
+                            pkt[12] = (unsigned char)(idx & 0xFF);
+                            memset(&dst, 0, sizeof(dst));
+                            dst.sin_family = AF_INET;
+                            dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                            dst.sin_port = htons((u_short)media_port);
+                            if (us != INVALID_SOCKET)
+                                sendto(us, (const char *)pkt, sizeof(pkt), 0, (SOCKADDR *)&dst, sizeof(dst));
+                        }
+                        while ((int)(GetTickCount() - t0) < (b + 1) * 190)
+                            Sleep(1);
+                    }
+                    Sleep(120);   /* 在活动流期间收尾（队列仍有预缓冲余量，不属于断流） */
+                }
+                eng_stop();
+                eng_snapshot(&st);
+                printf("INFO feeder stream: accepted=%llu pcm_samples=%d max_zero=%d max_step=%d writes=%d shorts=%d injected=%llu state=%d\n",
+                       (unsigned long long)g_stub_accepted_bytes, g_stub_pcm_samples, zero_max,
+                       max_step, g_stub_write_calls, g_stub_short_writes,
+                       (unsigned long long)st.injected, (int)st.state);
+                printf("INFO feeder detail: frames=%llu bytes=%llu lost=%u rate=%d err=%s pcm0..7=%d,%d,%d,%d,%d,%d,%d,%d\n",
+                       (unsigned long long)st.frames, (unsigned long long)st.bytes,
+                       st.lost, st.rate, st.last_error,
+                       g_stub_pcm[0], g_stub_pcm[1], g_stub_pcm[2], g_stub_pcm[3],
+                       g_stub_pcm[4], g_stub_pcm[5], g_stub_pcm[6], g_stub_pcm[7]);
+                check(g_stub_write_calls > 50 && g_stub_short_writes > 0,
+                      "feeder really hit simulated zero-byte and partial WriteFile backpressure");
+                check(g_stub_rehandshake_calls == 0,
+                      "short-write backpressure never triggers driver re-handshake");
+                check(st.state == ST_IDLE && (unsigned long long)st.injected == g_stub_accepted_bytes
+                      && g_stub_accepted_bytes > 96000ULL,
+                      "engine injected bytes equal actual accepted bytes after backpressure and stop");
+                for (i = 0; i < g_stub_pcm_samples; i++) {
+                    if (g_stub_pcm[i] == 0) { zrun++; if (zrun > zero_max) zero_max = zrun; }
+                    else zrun = 0;
+                    if (i > 0) {
+                        int d = (int)g_stub_pcm[i] - (int)g_stub_pcm[i - 1];
+                        if (d < 0) d = -d;
+                        if (d > max_step) max_step = d;
+                    }
+                }
+                check(g_stub_pcm_samples > 24000 && zero_max < 32,
+                      "accepted driver PCM stream has no zero-gap insertions from partial-write handling");
+                check(max_step < 1350,
+                      "accepted driver PCM stream keeps exact phase continuity through partial/zero WriteFile backpressure");
+            } else {
+                eng_stop();
+                check(0, "eng_start for feeder streaming test");
+            }
+        }
+        if (us != INVALID_SOCKET) closesocket(us);
+        if (accepted != INVALID_SOCKET) closesocket(accepted);
+        if (listener != INVALID_SOCKET) closesocket(listener);
+        g_stub_dev_open = 0;
+        g_stub_opus_ok = 0;
+        g_stub_capture_mode = 0;
+        /* eng_stop() 会把 transport 的全局取消标志置 1（正常由下一次 eng_start 的
+         * transport_prepare 清除）；这里复原为 0，避免影响后续独立测试。 */
+        transport_prepare();
+        WSACleanup();
+    }
+}
+
 int main(void)
 {
     printf("== architecture: transport capability handoff ==\n");
@@ -1405,6 +1648,7 @@ int main(void)
     test_launch_sheet();
     test_engine_thread_lifecycle();
     test_frame_meter_contract();
+    test_feed_pacer_and_streaming();
     test_direct_join_local_binding();
     test_join_session_lifecycle();
     test_join_session_failure_and_cancel();

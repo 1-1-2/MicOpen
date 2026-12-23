@@ -14,14 +14,12 @@
 #include <propsys.h>
 
 namespace {
-constexpr int B = 480, Q = 9600, H = 48000;
-/* Start playback only after this many samples (120 ms) have queued. The old
- * worker drained the 960-sample network frame straight into WASAPI as soon
- * as it arrived, leaving the endpoint buffer with no cushion; the driver path
- * needs a 120 ms ring under the same real link jitter. Rebuild the same
- * cushion on every device/reopen/reset. */
+constexpr int B = 480, Q = 65536, H = 48000;   /* Q 为 2 的幂（约 1.36s 纯 BSS） */
+/* Start playback only after PREBUFFER samples (120 ms) have queued; hold the
+ * user queue near TARGET_QUEUED via inaudible fractional micro-resampling
+ * instead of dropping 10 ms blocks (which cause phase-jump clicks). */
 constexpr int PREBUFFER = 5760;
-constexpr int MAX_QUEUED = 9600;
+constexpr int TARGET_QUEUED = 5760;
 const PROPERTYKEY friendlyName = {
     {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14};
 INIT_ONCE once = INIT_ONCE_STATIC_INIT;
@@ -30,9 +28,11 @@ HANDLE wake, thread;
 std::atomic<bool> quit{false}, want{false};
 std::atomic<bool> initFailed{false};
 std::atomic<int> vol{70}, fx{0}, choice{0}, delayMs{100}, generation{0}, clearEpoch{0};
+/* 单生产者（monitor_feed）单消费者（worker）无锁环：qTail 只由生产者写，
+ * qHead 只由 worker 写；不再用 TryEnterCriticalSection 失败就丢整帧。 */
+std::atomic<unsigned> qHead{0}, qTail{0}, overflowDrops{0};
 std::atomic<unsigned> resetSeq[2]{};
 int16_t queue[Q];
-int readAt = 0, used = 0;
 wchar_t requested[MON_DEVICE_ID] = {};
 wchar_t requestedName[MON_DEVICE_NAME] = {};
 MonitorStatus state = {};
@@ -192,6 +192,8 @@ DWORD WINAPI worker(void *) {
     Output *output = nullptr;
     int seen = -1, epoch = -1, fadeIn = 0;
     bool primed = false;
+    double frac = 0.0, step = 1.0;
+    int16_t lastIn = 0;
     unsigned seenReset[2] = {resetSeq[0].load(), resetSeq[1].load()};
     DWORD poll = 0, retry = 0;
     int16_t history[H] = {}, in[B], reference[B], processed[2][B];
@@ -254,8 +256,8 @@ DWORD WINAPI worker(void *) {
             if (output)
                 output->close();
             output = nullptr;
+            qHead.store(qTail.load(), std::memory_order_release);
             EnterCriticalSection(&cs);
-            used = readAt = 0;
             state.active = 0;
             state.issue = MON_ISSUE_NONE;
             state.device[0] = 0;
@@ -263,6 +265,8 @@ DWORD WINAPI worker(void *) {
             LeaveCriticalSection(&cs);
             seen = -1;
             primed = false;
+            frac = 0.0;
+            step = 1.0;
             continue;
         }
         if (replace || (!output && now - retry >= 1000)) {
@@ -278,8 +282,10 @@ DWORD WINAPI worker(void *) {
                 fadeIn = 0;
                 reset();
                 primed = false;
+                frac = 0.0;
+                step = 1.0;
+                qHead.store(qTail.load(), std::memory_order_release);
                 EnterCriticalSection(&cs);
-                used = readAt = 0;
                 lstrcpynW(state.device, output->name, MON_DEVICE_NAME);
                 state.issue = MON_ISSUE_NONE;
                 LeaveCriticalSection(&cs);
@@ -303,6 +309,9 @@ DWORD WINAPI worker(void *) {
             epoch = ep;
             reset();
             primed = false;
+            frac = 0.0;
+            step = 1.0;
+            qHead.store(qTail.load(), std::memory_order_release);
             if (output) {
                 output->client->Stop();
                 output->client->Reset();
@@ -312,6 +321,7 @@ DWORD WINAPI worker(void *) {
         }
         EnterCriticalSection(&cs);
         state.active = output != nullptr;
+        state.dropped_frames += overflowDrops.exchange(0, std::memory_order_relaxed);
         LeaveCriticalSection(&cs);
         if (!output)
             continue;
@@ -327,23 +337,46 @@ DWORD WINAPI worker(void *) {
         }
         if (padding + B > output->size)
             continue;
-        EnterCriticalSection(&cs);
+        unsigned head = qHead.load(std::memory_order_relaxed);
+        unsigned tail = qTail.load(std::memory_order_acquire);
+        int used = (int)(tail - head);
         if (!primed) {
             if (used < PREBUFFER) {
-                LeaveCriticalSection(&cs);
                 continue;
             }
             primed = true;
+            frac = 0.0;
+            step = 1.0;
+            fadeIn = 0;
         }
         if (used < B) {
-            LeaveCriticalSection(&cs);
-            continue;
+            /* 队列被更长断流抽干：5ms 淡出到静音并重新预缓冲，避免 WASAPI
+             * 空转或硬跳到 0 产生咔哒；本块仍写给 WASAPI 保持设备连续运行。 */
+            for (int i = 0; i < B; i++) {
+                float t = (float)(i + 1) / 240.0f;
+                if (t > 1.0f) t = 1.0f;
+                in[i] = (int16_t)((float)lastIn * (1.0f - t));
+            }
+            qHead.store(tail, std::memory_order_release);
+            primed = false;
+            frac = 0.0;
+            step = 1.0;
+        } else {
+            double targetStep = monitor_resample_step(used, TARGET_QUEUED);
+            step += (targetStep - step) * 0.1;   /* 每 10ms 块平滑靠拢，不突变音高 */
+            int got = monitor_resample_pull(queue, Q, &head, tail, &frac, step, in, B);
+            qHead.store(head, std::memory_order_release);
+            if (got < B) {
+                int16_t base = got > 0 ? in[got - 1] : lastIn;
+                for (int i = got; i < B; i++) {
+                    float t = (float)(i - got + 1) / 240.0f;
+                    if (t > 1.0f) t = 1.0f;
+                    in[i] = (int16_t)((float)base * (1.0f - t));
+                }
+                primed = false;
+                fadeIn = 0;
+            }
         }
-        for (int i = 0; i < B; i++)
-            in[i] = queue[(readAt + i) % Q];
-        readAt = (readAt + B) % Q;
-        used -= B;
-        LeaveCriticalSection(&cs);
         int lag = std::max(B, delayMs.load() * 48);
         for (int i = 0; i < B; i++)
             reference[i] = history[(histAt + H - lag + i) % H];
@@ -392,6 +425,7 @@ DWORD WINAPI worker(void *) {
         state.filters = available[0] ? plugins[0].api->status(plugins[0].ctx) : 0;
         state.switching = weights[target] < .999f;
         LeaveCriticalSection(&cs);
+        lastIn = in[B - 1];
     }
     if (output)
         output->close();
@@ -402,6 +436,50 @@ DWORD WINAPI worker(void *) {
 }
 } // namespace
 extern "C" {
+double monitor_resample_step(int queued_samples, int target_samples) {
+    double err_ms, adj;
+    if (target_samples <= 0)
+        return 1.0;
+    err_ms = (double)(queued_samples - target_samples) / 48.0;
+    if (err_ms > -15.0 && err_ms < 15.0)
+        return 1.0;                     /* 死区内严格 1:1，稳态无音高偏移 */
+    adj = (err_ms > 0 ? (err_ms - 15.0) : (err_ms + 15.0)) / 100.0 * 0.001;
+    if (adj > 0.002) adj = 0.002;
+    if (adj < -0.002) adj = -0.002;
+    return 1.0 + adj;
+}
+int monitor_resample_pull(const int16_t *ring, int ring_cap, unsigned *head_io,
+                          unsigned tail, double *frac_io, double step,
+                          int16_t *out, int n) {
+    if (!ring || !head_io || !frac_io || !out || n <= 0 || ring_cap <= 0 ||
+        (ring_cap & (ring_cap - 1)) != 0 || step <= 0.0)
+        return 0;
+    unsigned head = *head_io;
+    double frac = *frac_io;
+    if (frac < 0.0 || frac >= 1.0)
+        frac = 0.0;
+    int done = 0;
+    for (int i = 0; i < n; i++) {
+        unsigned avail = tail - head;
+        if (avail < 1)
+            break;
+        int16_t s0 = ring[head & (unsigned)(ring_cap - 1)];
+        int16_t s1 = avail >= 2 ? ring[(head + 1u) & (unsigned)(ring_cap - 1)] : s0;
+        float y = (float)s0 + ((float)s1 - (float)s0) * (float)frac;
+        int iv = (int)(y >= 0 ? y + 0.5f : y - 0.5f);
+        if (iv > 32767) iv = 32767;
+        if (iv < -32768) iv = -32768;
+        out[i] = (int16_t)iv;
+        frac += step;
+        int adv = (int)frac;          /* frac ∈ [0,1)，step ≈ 1 → adv 为 0/1/2 */
+        frac -= (double)adv;
+        head += (unsigned)adv;
+        done++;
+    }
+    *head_io = head;
+    *frac_io = frac;
+    return done;
+}
 int monitor_init(void) {
     if (!InitOnceExecuteOnce(&once, initialize, nullptr, nullptr)) {
         initFailed = true;
@@ -439,38 +517,27 @@ int monitor_enable(int on) {
 void monitor_feed(const int16_t *pcm, int n) {
     if (!ready || !thread || !want.load() || !pcm || n <= 0)
         return;
-    if (!TryEnterCriticalSection(&cs))
-        return;
     if (n > Q) {
         pcm += n - Q;
         n = Q;
     }
-    // Keep at most 200 ms. If the arrival burst exceeds that, drop the oldest
-    // whole 10 ms blocks and keep the output device/queue running. Resetting
-    // the device here used to turn a full queue into a 90-140 ms silence.
-    if (used + n > MAX_QUEUED) {
-        int drop = used + n - MAX_QUEUED;
-        drop = ((drop + B - 1) / B) * B;
-        if (drop > used) drop = used;
-        state.dropped_frames += (unsigned)(drop / B);
-        readAt = (readAt + drop) % Q;
-        used -= drop;
-        ++resetSeq[0];
-        ++resetSeq[1];
+    unsigned tail = qTail.load(std::memory_order_relaxed);
+    unsigned head = qHead.load(std::memory_order_acquire);
+    if (tail - head + (unsigned)n > (unsigned)(Q - 2048)) {
+        /* 约 1.36s 缓冲都已满（输出端已卡死秒级）：不覆盖未读数据、不抢锁丢块，
+         * 只计一次溢出供状态栏显示，正常链路（上游已平滑）永远到不了这里。 */
+        overflowDrops.fetch_add(1, std::memory_order_relaxed);
+        return;
     }
     for (int i = 0; i < n; i++)
-        queue[(readAt + used + i) % Q] = pcm[i];
-    used += n;
-    LeaveCriticalSection(&cs);
+        queue[(tail + (unsigned)i) & (Q - 1)] = pcm[i];
+    qTail.store(tail + (unsigned)n, std::memory_order_release);
     SetEvent(wake);
 }
 void monitor_flush(void) {
     if (!ready)
         return;
-    EnterCriticalSection(&cs);
-    used = readAt = 0;
-    LeaveCriticalSection(&cs);
-    ++clearEpoch;
+    ++clearEpoch;   /* 由 worker 执行 qHead 归位与设备 Reset，保持 qHead 单写者 */
     if (wake)
         SetEvent(wake);
 }

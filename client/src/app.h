@@ -315,6 +315,21 @@ typedef struct {
 void  eng_frame_process(int16_t *pcm, int samples, int vol, int gain_db10,
                         int mute, EngFrameMeter *out);
 
+/* 灌音节奏与水位控制的纯函数接缝（engine.c 实现，test_architecture 离线验证）：
+ * 网络突发入用户态队列，独立线程按 QPC 匀速把 PCM 写给驱动并用 WriteFile 实际
+ * 返回字节数记账，未写完的部分留在待写缓冲里下一拍重发。 */
+typedef struct {
+    int cap_bytes;          /* 0x222014 驱动环容量（字节） */
+    int ring_prime_ms;      /* 启动时预置进驱动环的水位（毫秒，须小于容量） */
+    int user_prebuffer_ms;  /* 用户态队列攒够多少毫秒才开始输出（毫秒） */
+    int max_chunk_ms;       /* 单次写给驱动的最大毫秒数 */
+    int target_q_ms;        /* 稳态用户态队列目标水位（毫秒） */
+} EngFeedProfile;
+void  eng_feed_pacer_config(int buffer_ms, EngFeedProfile *out);
+int   eng_feed_pacer_plan(int primed, int64_t target_bytes, int64_t fed_bytes,
+                          int max_chunk_bytes, int pending_bytes, int *out_pull_samples);
+double eng_feed_resample_step(int used_samples, int target_samples);
+
 /* 单实例回调：第二个实例的命令行被转发过来 */
 typedef void (*SingleInstCb)(const wchar_t *cmdline);
 typedef void (*SingleInstActivate)(void);
@@ -345,7 +360,7 @@ typedef struct {
     int         dark;         /* --dark */
     int         light;        /* --light */
     int         theme_set;
-    int         feed_write;   /* --feed write：灌音走 WriteFile 而不是 IOCTL */
+    int         feed_write;   /* 默认 1（WriteFile）；--feed ioctl 置 0 切回旧 IOCTL */
     int         console;      /* 输出是否需要走 stdout（已挂上控制台） */
     int         gain_table;   /* --gain-table：打印增益映射表后退出（CI/回归用） */
     int         gain_ext;     /* --gain-ext：配合 --gain-table 打印扩展量程表（R-47） */

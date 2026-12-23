@@ -4,7 +4,8 @@
  *   TCP 8125 控制面：101 hello → 102 音频参数 → 103 开始 → 105 心跳(1s) → 104 停止
  *   UDP 媒体面：手机单向下发，头格式 C（variant=4）
  *       [04 00][len:u16BE][seq:u16BE][ts:u32BE][vol:u8][payload]
- *   收到 Opus 包 → 解码 → 重采样到 48 kHz/16bit/mono → 由 devio 灌入驱动。
+ *   收到 Opus 包 → 解码 → 重采样到 48 kHz/16bit/mono → 入用户态抖动队列 →
+ *   独立灌音线程按 QPC 匀速（微重采样吸收晶振差）写给监听与 WO Mic 驱动。
  *
  * 与上一版的三处关键差异（都是 P0）：
  *   1. 灌音改成 devio 的完整握手序列（0x222000 在 2022 驱动上 51/51 失败）；
@@ -88,7 +89,7 @@ static double        g_lat_ema;
 
 static int16_t       g_decbuf[DEV_SAMPLES_20MS];
 static int16_t       g_feedbuf[DEV_SAMPLES_20MS];
-static int           g_short_writes;
+static int16_t       g_meterbuf[DEV_SAMPLES_20MS];
 
 /* ------------------------------------------------------------ 日志 */
 static void elog_lvl(int kind, const char *fmt, ...)
@@ -239,6 +240,282 @@ void eng_frame_process(int16_t *pcm, int samples, int vol, int gain_db10,
         out->phone_rms = phone;
         out->signal_rms = signal;
     }
+}
+
+/* ------------------------------------------------ 灌音抖动队列与节奏写线程
+ * 为什么不能“收到一包就立刻写一包”：
+ *   1) 网络到达是突发的（实测同 tick 连到多包、间隔可达 140ms），驱动环容量上限只有
+ *      120ms，小于最坏网络空窗；
+ *   2) 驱动 RingWrite 在环满时只写 min(len, free) 字节并悄悄丢弃余量，IOCTL 0x222001
+ *      恒返回未实现把截断完全藏起来，造成一帧中间缺一段的相位破音（不是静音）；
+ *   3) 驱动 RingRead 欠载时会重复上一段（不推进读指针）或补零，同样产生破音。
+ * 这里把收包与输出解耦：收包线程只把解码 PCM 推入用户态环形队列；灌音线程用 QPC
+ * 绝对时钟匀速产出，预置驱动环安全水位，WriteFile 返回多少字节就只消费多少字节，
+ * 未写完的余量留在 pend 下一拍继续写，绝不半帧丢弃。时钟差由用户态队列上的
+ * 分数游标线性插值微重采样（±0.1% 以内）吸收，不丢整块。 */
+
+#define FEED_Q_BITS 17
+#define FEED_Q_CAP  (1u << FEED_Q_BITS)   /* 131072 样本 ≈ 2.73 s（纯 BSS，不占 exe 体积） */
+#define FEED_Q_MASK (FEED_Q_CAP - 1u)
+
+static int16_t       g_feed_q[FEED_Q_CAP];
+static unsigned int  g_fq_head, g_fq_tail;    /* 单调计数，差值即未读样本数 */
+static CRITICAL_SECTION g_feed_cs;
+static int           g_feed_cs_inited;
+static HANDLE        g_feed_wake, g_feed_thread;
+static volatile LONG g_feed_run;
+
+void eng_feed_pacer_config(int buffer_ms, EngFeedProfile *out)
+{
+    if (!out) return;
+    /* 档位预置/块长参数经无声白噪声本地驱动回环逐档实测：18s 真实突发与
+     * 200/400ms 大突发下 lag 恒定、0 短写。用户态队列另存 200ms 预缓冲。 */
+    out->target_q_ms = 180;
+    if (buffer_ms <= 26) {
+        /* 26 低延迟档：驱动原生 0x0A00(26.7ms) 环容不下 RingRead 单批拉取随定时器抖动
+         * 到 16ms+ 的余量（真机与多轮白噪声均实测会欠载重复），改用 4096B（约 42.7ms）
+         * 最小安全容量 + 20ms 预置；端到端延迟主要由用户态抖动队列决定，差异仅数毫秒。 */
+        out->cap_bytes = 0x1000;
+        out->ring_prime_ms = 20;
+        out->max_chunk_ms = 6;
+    } else if (buffer_ms <= 60) {
+        out->cap_bytes = DEV_CAP_60MS;
+        out->ring_prime_ms = 25;
+        out->max_chunk_ms = 3;
+    } else {
+        out->cap_bytes = DEV_CAP_120MS;
+        out->ring_prime_ms = 50;
+        out->max_chunk_ms = 5;
+    }
+    /* 预置驱动环的 ring_prime_ms 来自用户态预缓冲：预缓冲 = 目标净储备 + 驱动预置量，
+     * 预置结束后用户态队列正好落在目标水位上（净储备 180ms > 实测最坏间隔 141ms）。 */
+    out->user_prebuffer_ms = out->target_q_ms + out->ring_prime_ms;
+}
+
+int eng_feed_pacer_plan(int primed, int64_t target_bytes, int64_t fed_bytes,
+                        int max_chunk_bytes, int pending_bytes, int *out_pull_samples)
+{
+    int64_t want, pull;
+    if (out_pull_samples) *out_pull_samples = 0;
+    if (!primed || max_chunk_bytes <= 0) return 0;
+    if (max_chunk_bytes > 960) max_chunk_bytes = 960;   /* 单次最多写 10ms，预置分批进环 */
+    want = target_bytes - fed_bytes;
+    if (want <= 0) return 0;
+    if (want > (int64_t)max_chunk_bytes) want = max_chunk_bytes;
+    want = (want / 96) * 96;                            /* 目标写量按 1ms 对齐 */
+    if (want < 2) return 0;
+    if (pending_bytes < 0) pending_bytes = 0;
+    pull = want - (int64_t)(pending_bytes & ~1);        /* pending 按整样本（2 B）计 */
+    if (pull < 0) pull = 0;
+    pull = (pull / 2) * 2;                              /* 拉取只需整样本对齐，不卡零头 */
+    if (out_pull_samples) *out_pull_samples = (int)(pull / 2);
+    return (int)want;
+}
+
+double eng_feed_resample_step(int used_samples, int target_samples)
+{
+    double err_ms, adj;
+    if (target_samples <= 0) return 1.0;
+    err_ms = (double)(used_samples - target_samples) / 48.0;
+    /* 目标附近 ±15ms 死区严格按 1:1 原速读取：稳态零音高偏移、样本级精确连续 */
+    if (err_ms > -15.0 && err_ms < 15.0) return 1.0;
+    adj = (err_ms > 0 ? (err_ms - 15.0) : (err_ms + 15.0)) / 50.0 * 0.001;
+    if (adj > 0.0015) adj = 0.0015;
+    if (adj < -0.0015) adj = -0.0015;   /* 最大 ±0.15%（约 0.026 半音）不可闻，替代硬丢块 */
+    return 1.0 + adj;
+}
+
+static void ensure_feed_sync(void)
+{
+    if (!g_feed_cs_inited) {
+        InitializeCriticalSection(&g_feed_cs);
+        g_feed_cs_inited = 1;
+    }
+    if (!g_feed_wake)
+        g_feed_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+}
+
+static void feed_enqueue(const int16_t *pcm, int n)
+{
+    unsigned int tail, used;
+    int i;
+    if (!pcm || n <= 0 || !g_feed_cs_inited) return;
+    EnterCriticalSection(&g_feed_cs);
+    tail = g_fq_tail;
+    used = tail - g_fq_head;
+    /* 队列容量 2.73s，仅在极端病态长积压下才丢最旧样本腾位（正常路径到不了这里） */
+    if (used + (unsigned int)n > FEED_Q_CAP)
+        g_fq_head += (used + (unsigned int)n - FEED_Q_CAP);
+    for (i = 0; i < n; i++)
+        g_feed_q[(tail + (unsigned int)i) & FEED_Q_MASK] = pcm[i];
+    g_fq_tail = tail + (unsigned int)n;
+    LeaveCriticalSection(&g_feed_cs);
+    if (g_feed_wake) SetEvent(g_feed_wake);
+}
+
+static unsigned __stdcall feed_worker(void *arg)
+{
+    EngFeedProfile prof;
+    LARGE_INTEGER freq, t_prime;
+    int64_t fed_bytes = 0;
+    double rd_frac = 0.0;
+    int primed = 0, need_reprime = 0, fade_in_pos = 0, write_err_streak = 0, broken = 0;
+    static int16_t pend[16384];
+    int pend_off = 0, pend_len = 0;
+    int16_t chunk[512];
+    float last_out = 0.0f;
+    (void)arg;
+
+    eng_feed_pacer_config(g_launch.buffer_ms, &prof);
+    QueryPerformanceFrequency(&freq);
+    timeBeginPeriod(1);
+
+    while (InterlockedCompareExchange(&g_feed_run, 0, 0) != 0) {
+        LARGE_INTEGER now;
+        unsigned int q_used;
+        int pull_samples = 0, want = 0, req_bytes, w, i;
+        QueryPerformanceCounter(&now);
+        EnterCriticalSection(&g_feed_cs);
+        q_used = g_fq_tail - g_fq_head;
+        LeaveCriticalSection(&g_feed_cs);
+
+        if (!primed) {
+            if (q_used >= (unsigned int)(prof.user_prebuffer_ms * 48)) {
+                primed = 1;
+                need_reprime = 0;
+                t_prime = now;
+                fed_bytes = 0;
+                rd_frac = 0.0;
+                fade_in_pos = 0;
+                pend_off = pend_len = 0;
+            }
+        }
+
+        if (primed) {
+            int64_t target_bytes = (int64_t)(prof.ring_prime_ms * 96) +
+                (int64_t)((double)(now.QuadPart - t_prime.QuadPart) * 96000.0 /
+                          (double)freq.QuadPart);
+            want = eng_feed_pacer_plan(1, target_bytes, fed_bytes,
+                                       prof.max_chunk_ms * 96, pend_len * 2,
+                                       &pull_samples);
+            if (need_reprime) pull_samples = 0;
+        }
+
+        if (pull_samples > 0) {
+            int got_n = 0, j, use_pull;
+            double step = eng_feed_resample_step((int)q_used, prof.target_q_ms * 48);
+            int gain_now = (int)g_gain_db10;
+            int mute_now = g_mute ? 1 : 0;
+            if (pull_samples > (int)(sizeof(chunk) / sizeof(chunk[0])))
+                pull_samples = (int)(sizeof(chunk) / sizeof(chunk[0]));
+            if (pend_off > 0) {
+                memmove(pend, pend + pend_off, (size_t)pend_len * sizeof(int16_t));
+                pend_off = 0;
+            }
+            EnterCriticalSection(&g_feed_cs);
+            while (got_n < pull_samples) {
+                unsigned int avail = g_fq_tail - g_fq_head;
+                int16_t s0, s1, v;
+                int adv;
+                if (avail < 2) break;
+                s0 = g_feed_q[g_fq_head & FEED_Q_MASK];
+                s1 = g_feed_q[(g_fq_head + 1u) & FEED_Q_MASK];
+                v = (int16_t)((float)s0 + ((float)s1 - (float)s0) * (float)rd_frac);
+                chunk[got_n++] = v;
+                rd_frac += step;
+                adv = (int)rd_frac;         /* rd_frac ∈ [0,1)，adv 只会是 0/1/2 */
+                rd_frac -= (double)adv;
+                g_fq_head += (unsigned int)adv;
+            }
+            LeaveCriticalSection(&g_feed_cs);
+
+            if (got_n < pull_samples) {
+                /* 真实断流超过用户态缓冲：5ms 淡出到静音并稍后重新预缓冲，
+                 * 不把相位突变或驱动“重复上一段”暴露给听众。 */
+                for (j = got_n; j < pull_samples; j++) {
+                    float t = (float)(j - got_n + 1) / 240.0f;
+                    if (t > 1.0f) t = 1.0f;
+                    chunk[j] = (int16_t)(last_out * (1.0f - t));
+                }
+                need_reprime = 1;
+            }
+            use_pull = pull_samples;
+            eng_frame_process(chunk, use_pull, 5, gain_now, mute_now, NULL);
+            if (fade_in_pos < 960) {
+                for (i = 0; i < use_pull && fade_in_pos < 960; i++, fade_in_pos++) {
+                    float fg = (float)fade_in_pos / 960.0f;
+                    chunk[i] = (int16_t)((float)chunk[i] * fg);
+                }
+            }
+            last_out = chunk[use_pull - 1];
+            monitor_feed(chunk, use_pull);
+            if (pend_len + use_pull <= (int)(sizeof(pend) / sizeof(pend[0]))) {
+                memcpy(pend + pend_len, chunk, (size_t)use_pull * sizeof(int16_t));
+                pend_len += use_pull;
+            }
+        }
+
+        req_bytes = want;
+        if (req_bytes > pend_len * 2) req_bytes = pend_len * 2;
+        req_bytes = req_bytes & ~1;   /* 整样本对齐即可，绝不能把不足 1ms 的尾部余量取整成 0 */
+        if (req_bytes > 0) {
+            int write_ok_path = devio_is_open() && !broken;
+            w = write_ok_path ? devio_write(pend + pend_off, req_bytes) : req_bytes;
+            if (w > 0) {
+                int w_samp = w / 2;
+                write_err_streak = 0;
+                if (w_samp > pend_len) w_samp = pend_len;
+                pend_off += w_samp;
+                pend_len -= w_samp;
+                fed_bytes += (int64_t)w_samp * 2;
+                if (write_ok_path && w_samp > 0) {
+                    EnterCriticalSection(&g_cs);
+                    g_st.injected += (uint64_t)w_samp * 2;
+                    g_st.last_inject_ms = GetTickCount64();
+                    LeaveCriticalSection(&g_cs);
+                }
+            } else if (w < 0) {
+                /* WriteFile 真失败（不是背压 got=0）：未写数据保留重试；连续硬失败
+                 * 约 1s 后降级为只喂监听，避免对失效设备死循环发 IRP。 */
+                write_err_streak++;
+                if (write_err_streak == 1 || write_err_streak == 500) {
+                    elog_warn("虚拟麦克风写入异常：%s（未写数据保留重试）", devio_last_error());
+                }
+                if (write_err_streak >= 500) broken = 1;
+            }
+        }
+        if (need_reprime && pend_len == 0) {
+            primed = 0;
+            need_reprime = 0;
+        }
+        if (g_feed_wake) WaitForSingleObject(g_feed_wake, 2);
+        else Sleep(2);
+    }
+    timeEndPeriod(1);
+    return 0;
+}
+
+static int feed_start(int buffer_ms)
+{
+    (void)buffer_ms;
+    ensure_feed_sync();
+    EnterCriticalSection(&g_feed_cs);
+    g_fq_head = g_fq_tail = 0;
+    LeaveCriticalSection(&g_feed_cs);
+    InterlockedExchange(&g_feed_run, 1);
+    g_feed_thread = (HANDLE)_beginthreadex(NULL, 0, feed_worker, NULL, 0, NULL);
+    if (!g_feed_thread) InterlockedExchange(&g_feed_run, 0);
+    return g_feed_thread != NULL;
+}
+
+static void feed_stop_join(void)
+{
+    if (!g_feed_thread) return;
+    InterlockedExchange(&g_feed_run, 0);
+    if (g_feed_wake) SetEvent(g_feed_wake);
+    WaitForSingleObject(g_feed_thread, 3000);
+    CloseHandle(g_feed_thread);
+    g_feed_thread = NULL;
 }
 
 /* vol 的档位说明（给事件日志用的可读文案） */
@@ -525,13 +802,14 @@ static void on_udp_frame(const unsigned char *buf, int n)
         EngFrameMeter meter;
         int gain_now = (int)g_gain_db10;
         int mute_now = g_mute ? 1 : 0;
-        eng_frame_process(g_feedbuf, samples, vol, gain_now, mute_now, &meter);
+        /* 电平表口径保持原样（协议 vol + 当前本地增益、本地静音前测 signal_rms）；
+         * 队列里只放协议 vol 之后的 PCM，本地增益与静音在灌音出队时施加，
+         * 这样点“静音”不用等整个网络缓冲队列播完才生效，监听与虚拟麦仍同源。 */
+        memcpy(g_meterbuf, g_feedbuf, (size_t)samples * sizeof(int16_t));
+        eng_frame_process(g_meterbuf, samples, vol, gain_now, mute_now, &meter);
+        apply_vol(g_feedbuf, samples, vol);
         rms = meter.signal_rms;
         db = (rms > 1e-6f) ? 20.0f * (float)log10((double)rms) : -96.0f;
-
-        /* R-39：监听与灌驱动用**同一份**样本（静音时这里已经被零填充，
-         * 所以监听也跟着静音，符合"静音时监听也静音"） */
-        monitor_feed(g_feedbuf, samples);
 
         EnterCriticalSection(&g_cs);
         g_st.level_phone += (meter.phone_rms - g_st.level_phone) * 0.35f;
@@ -545,26 +823,9 @@ static void on_udp_frame(const unsigned char *buf, int n)
         LeaveCriticalSection(&g_cs);
     }
 
-    if (devio_is_open()) {
-        int w = devio_write(g_feedbuf, samples * 2);
-        if (w > 0) {
-            EnterCriticalSection(&g_cs);
-            g_st.injected += (uint64_t)w;
-            g_st.last_inject_ms = GetTickCount64();
-            LeaveCriticalSection(&g_cs);
-            /* 背压看门狗：只有 WriteFile 路径能看到「被截断」，IOCTL 路径看不到，
-             * 因此这个恢复手段只在 WriteFile 模式下启用。连续被截断说明环形缓冲
-             * 将满，且门控可能已被别的进程清零 —— 重新走一遍握手（不重试失败）。 */
-            if (g_launch.feed == DEV_FEED_WRITE && w < samples * 2) {
-                if (++g_short_writes > 20) {
-                    g_short_writes = 0;
-                    if (devio_rehandshake()) elog("检测到写入被持续截断，已重新握手");
-                }
-            } else {
-                g_short_writes = 0;
-            }
-        }
-    }
+    /* 不在网络收包线程直接写驱动/喂监听：突发先由用户态抖动队列吸收，
+     * 统一交给灌音线程按平稳节拍输出。 */
+    feed_enqueue(g_feedbuf, samples);
 }
 
 /* --------------------------------------------------------- 工作线程 */
@@ -873,6 +1134,7 @@ static unsigned __stdcall worker(void *arg)
     }
 
 out:
+    feed_stop_join();
     monitor_flush();
     if (g_tcp != INVALID_SOCKET) {
         msg_send(104, NULL, 0);                   /* 主动停止推流 */
@@ -927,9 +1189,9 @@ int eng_device_available(void) { return devio_is_open() && devio_handshake_ok();
 
 static int cap_from_ms(int ms)
 {
-    if (ms <= 26) return DEV_CAP_26MS;
-    if (ms <= 60) return DEV_CAP_60MS;
-    return DEV_CAP_120MS;
+    EngFeedProfile p;
+    eng_feed_pacer_config(ms, &p);
+    return p.cap_bytes;
 }
 
 static int launch_error(char *error, int cap, const char *fmt, ...)
@@ -1072,6 +1334,7 @@ int eng_start(const EngLaunch *launch, char *error, int cap)
     g_vol = 5;
     g_vol_seen = 0;
     g_vol_warn = 0;
+    ensure_feed_sync();
 
     EnterCriticalSection(&g_cs);
     ResetEvent(g_done);
@@ -1097,15 +1360,15 @@ int eng_start(const EngLaunch *launch, char *error, int cap)
     }
     snprintf(g_st.opus_src, sizeof(g_st.opus_src), "%s", opusdec_source());
 
-    /* 设备：复用全局唯一句柄。打开失败不阻塞连接（协议与统计照跑）。 */
+    /* 设备：复用全局唯一句柄。打开失败不阻塞连接（协议与统计照跑，监听仍走平滑队列）。 */
     if (devio_open()) {
         int cap_bytes = cap_from_ms(launch->buffer_ms);
         if (devio_start(cap_bytes, launch->feed)) {
             g_st.device_ok = 1;
             g_st.dev_handshake_ok = 1;
             elog("虚拟麦克风已就绪：容量 %d B（%d ms），灌音路径 %s",
-                 cap_bytes, launch->buffer_ms,
-                 launch->feed == DEV_FEED_WRITE ? "WriteFile" : "IOCTL 0x222001");
+                 cap_bytes, (cap_bytes + 48) / 96,
+                 launch->feed == DEV_FEED_WRITE ? "WriteFile（平滑节奏）" : "IOCTL 0x222001（平滑节奏）");
         } else {
             elog("驱动握手失败：%s", devio_last_error());
             elog("提示：2022 驱动握手失败计数没有复位点，需重启电脑或重载驱动后重试");
@@ -1115,10 +1378,20 @@ int eng_start(const EngLaunch *launch, char *error, int cap)
     }
 
     transport_prepare();
+    if (!feed_start(launch->buffer_ms)) {
+        devio_stop();
+        opusdec_close();
+        EnterCriticalSection(&g_cs);
+        snprintf(g_st.last_error, sizeof(g_st.last_error), "无法创建灌音线程");
+        g_st.state = ST_ERROR;
+        LeaveCriticalSection(&g_cs);
+        return launch_error(error, cap, "无法创建灌音线程");
+    }
     InterlockedExchange(&g_run, 1);
     thread = (HANDLE)_beginthreadex(NULL, 0, worker, NULL, 0, NULL);
     if (!thread) {
         InterlockedExchange(&g_run, 0);
+        feed_stop_join();
         devio_stop();
         opusdec_close();
         EnterCriticalSection(&g_cs);

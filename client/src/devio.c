@@ -4,16 +4,14 @@
  *   CreateFile → 0x222004(读 key) → 0x222008(key^0x3B, in=1 且 out=1)
  *              → 0x222014(容量, 2B 大端) → 0x222010(1 启动) → 灌 PCM → 0x222010(0)
  *
- * 灌音路径的取舍（这是本项目少数几个「两说」的点，记录在案）：
- *   · IOCTL 0x222001  —— diagnosis.md §9.2 实测 PASS（rms=8485 / 主峰 1000Hz /
- *                        snr=735），但永远返回 NOT_IMPLEMENTED，拿不到真实写入字节。
- *   · WriteFile       —— whitepaper §4.3 推荐：返回 STATUS_SUCCESS + 真实写入
- *                        字节数，可做背压；但 §7.2 指出 MdlAddress 无 NULL 检查，
- *                        且 diagnosis.md §9.1 曾记录「无 FILE_FLAG_NO_BUFFERING 会
- *                        挂死」（whitepaper 静态复核未发现挂死路径，该现象未证实）。
- *   结论：**默认走 IOCTL**（已实测、无挂死风险），WriteFile 作为显式可选项
- *   （--feed write / GUI 高级区），一旦实测确认再翻转默认值。两条路径共用同一个
- *   环形缓冲，可混用，切换成本为零。
+ * 灌音路径的取舍：
+ *   · WriteFile（默认）—— 与 IOCTL 走同一个驱动环形缓冲（RingWrite），但返回
+ *     STATUS_SUCCESS 与**实际写入字节数** got。驱动环满时 RingWrite 只写 min(len, free)
+ *     字节并截断余量；got < bytes（含 got == 0）是正常背压，不是设备故障，调用方必须
+ *     保留未写入字节稍后重发。本机无声白噪声回环已实测验证该记账可消除半帧截断。
+ *   · IOCTL 0x222001（--feed ioctl 兼容项）—— 恒定返回 NOT_IMPLEMENTED（Win32 FALSE，
+ *     gle=1），拿不到 consumed，截断不可见，因此不作为默认路径。
+ *   两条路径都只在 bytes > 0 时写入，且共用本模块的同一个长句柄（不重复 CreateFile）。
  */
 #include "devio.h"
 #include <stdio.h>
@@ -26,7 +24,7 @@ static int         g_handshake_ok;
 static int         g_handshake_failed;/* 一次失败即永久锁死，不再试 */
 static int         g_started;
 static int         g_cap = DEV_CAP_60MS;
-static DevFeedMode g_mode = DEV_FEED_IOCTL;
+static DevFeedMode g_mode = DEV_FEED_WRITE;
 static uint64_t    g_written;
 static char        g_err[256];
 
@@ -188,7 +186,9 @@ int devio_write(const void *pcm, int bytes)
     if (g_mode == DEV_FEED_WRITE) {
         DWORD got = 0;
         BOOL ok = WriteFile(g_dev, pcm, (DWORD)bytes, &got, NULL);
-        if (!ok || got == 0) {
+        /* got == 0 且 ok 为真 = 驱动环已满的正常背压，返回 0 让上层保留重发，
+         * 绝不能当成错误让上层丢掉整帧。 */
+        if (!ok) {
             set_err("WriteFile 灌音失败 (gle=%lu got=%lu)", GetLastError(), (unsigned long)got);
             return -1;
         }
