@@ -14,7 +14,14 @@
 #include <propsys.h>
 
 namespace {
-constexpr int B = 480, Q = 4800, H = 48000;
+constexpr int B = 480, Q = 9600, H = 48000;
+/* Start playback only after this many samples (120 ms) have queued. The old
+ * worker drained the 960-sample network frame straight into WASAPI as soon
+ * as it arrived, leaving the endpoint buffer with no cushion; the driver path
+ * needs a 120 ms ring under the same real link jitter. Rebuild the same
+ * cushion on every device/reopen/reset. */
+constexpr int PREBUFFER = 5760;
+constexpr int MAX_QUEUED = 9600;
 const PROPERTYKEY friendlyName = {
     {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14};
 INIT_ONCE once = INIT_ONCE_STATIC_INIT;
@@ -184,6 +191,7 @@ DWORD WINAPI worker(void *) {
     Output slots[2];
     Output *output = nullptr;
     int seen = -1, epoch = -1, fadeIn = 0;
+    bool primed = false;
     unsigned seenReset[2] = {resetSeq[0].load(), resetSeq[1].load()};
     DWORD poll = 0, retry = 0;
     int16_t history[H] = {}, in[B], reference[B], processed[2][B];
@@ -254,6 +262,7 @@ DWORD WINAPI worker(void *) {
             state.message[0] = 0;
             LeaveCriticalSection(&cs);
             seen = -1;
+            primed = false;
             continue;
         }
         if (replace || (!output && now - retry >= 1000)) {
@@ -268,6 +277,7 @@ DWORD WINAPI worker(void *) {
                 output = next;
                 fadeIn = 0;
                 reset();
+                primed = false;
                 EnterCriticalSection(&cs);
                 used = readAt = 0;
                 lstrcpynW(state.device, output->name, MON_DEVICE_NAME);
@@ -282,6 +292,7 @@ DWORD WINAPI worker(void *) {
                 if (output)
                     output->close();
                 output = nullptr;
+                primed = false;
                 wchar_t msg[256];
                 swprintf(msg, 256, L"输出不可用 (0x%08lX)，监听暂停并重试；不会回退到其他扬声器",
                          (unsigned long)hr);
@@ -291,6 +302,7 @@ DWORD WINAPI worker(void *) {
         if (ep != epoch) {
             epoch = ep;
             reset();
+            primed = false;
             if (output) {
                 output->client->Stop();
                 output->client->Reset();
@@ -309,12 +321,20 @@ DWORD WINAPI worker(void *) {
             if (output)
                 output->close();
             output = nullptr;
+            primed = false;
             outage(MON_ISSUE_DEVICE_LOST, L"播放设备已断开，监听暂停并重试");
             continue;
         }
-        if (padding + B > output->size || padding > 1440)
+        if (padding + B > output->size)
             continue;
         EnterCriticalSection(&cs);
+        if (!primed) {
+            if (used < PREBUFFER) {
+                LeaveCriticalSection(&cs);
+                continue;
+            }
+            primed = true;
+        }
         if (used < B) {
             LeaveCriticalSection(&cs);
             continue;
@@ -340,6 +360,7 @@ DWORD WINAPI worker(void *) {
             if (output)
                 output->close();
             output = nullptr;
+            primed = false;
             outage(MON_ISSUE_DEVICE_LOST, L"播放缓冲不可用，监听暂停并重试");
             continue;
         }
@@ -364,6 +385,7 @@ DWORD WINAPI worker(void *) {
             if (output)
                 output->close();
             output = nullptr;
+            primed = false;
             outage(MON_ISSUE_DEVICE_LOST, L"提交播放数据失败，监听暂停并重试");
         }
         EnterCriticalSection(&cs);
@@ -423,11 +445,18 @@ void monitor_feed(const int16_t *pcm, int n) {
         pcm += n - Q;
         n = Q;
     }
-    // Keep at most 80 ms. Stale monitor audio is less useful than a fresh frame.
-    if (used + n > 3840) {
-        state.dropped_frames += (used + 479) / 480;
-        used = readAt = 0;
-        ++clearEpoch;
+    // Keep at most 200 ms. If the arrival burst exceeds that, drop the oldest
+    // whole 10 ms blocks and keep the output device/queue running. Resetting
+    // the device here used to turn a full queue into a 90-140 ms silence.
+    if (used + n > MAX_QUEUED) {
+        int drop = used + n - MAX_QUEUED;
+        drop = ((drop + B - 1) / B) * B;
+        if (drop > used) drop = used;
+        state.dropped_frames += (unsigned)(drop / B);
+        readAt = (readAt + drop) % Q;
+        used -= drop;
+        ++resetSeq[0];
+        ++resetSeq[1];
     }
     for (int i = 0; i < n; i++)
         queue[(readAt + used + i) % Q] = pcm[i];

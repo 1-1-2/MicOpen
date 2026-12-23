@@ -1507,7 +1507,7 @@ static void clear_remembered_preferences(void)
     prefs_clear_remembered(&g_ui.prefs);
     g_ui.transport = TRANSPORT_MODE_WIFI;
     g_ui.seg_rate = 0;
-    g_ui.buf_idx = 1;
+    g_ui.buf_idx = 2;
     g_ui.gain_db10 = 0;
     g_ui.gain_ext = 0;
     g_ui.advanced_open = 0;
@@ -2019,7 +2019,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CREATE:
         g_ui.hwnd = hwnd;
         g_ui.seg_rate = 0;
-        g_ui.buf_idx = 1;
+        g_ui.buf_idx = 2;
         if (g_ui.prefs.gain_db10 < GAIN_DB10_MIN) g_ui.prefs.gain_db10 = GAIN_DB10_MIN;
         if (g_ui.prefs.gain_ext && g_ui.prefs.gain_db10 > GAIN_DB10_MAX_EXT)
             g_ui.prefs.gain_db10 = GAIN_DB10_MAX_EXT;
@@ -2361,13 +2361,27 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
             }
         }
-        if (g_ui.running || was || ui_meter_state() != 0 || ar_is_active(&g_ui.rc) ||
-            g_ui.drag_slider ||
-            g_ui.drag_scroll_h || g_ui.drag_scroll_v || g_ui.drag_monvol) {
-            InvalidateRect(hwnd, NULL, FALSE);
-        } else if (g_dirty) {
-            g_dirty = 0;
-            InvalidateRect(hwnd, NULL, FALSE);
+        /* 推流期间每 16ms 全窗口重绘会吃满一个 CPU 核（1600×1050 的
+         * ui_draw_all + 新建位图 + BitBlt；实测单次 50-70ms）。音频/状态
+         * 仍每 16ms 更新，但静态窗口的画面限制到 5fps；拖动、事件和状态
+         * 切换不受节流，最小化时不重绘。 */
+        {
+            static DWORD last_ui_paint;
+            DWORD now_paint = GetTickCount();
+            int interactive = g_ui.drag_slider || g_ui.drag_scroll_h ||
+                              g_ui.drag_scroll_v || g_ui.drag_monvol;
+            int live_ui = g_ui.running || was || ui_meter_state() != 0 ||
+                          ar_is_active(&g_ui.rc);
+            if (IsIconic(hwnd)) {
+                /* g_dirty kept; restore/message loop will request the frame. */
+            } else if (g_dirty || interactive || was != g_ui.running) {
+                g_dirty = 0;
+                last_ui_paint = now_paint;
+                InvalidateRect(hwnd, NULL, FALSE);
+            } else if (live_ui && (DWORD)(now_paint - last_ui_paint) >= 200) {
+                last_ui_paint = now_paint;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
         }
         return 0;
     }

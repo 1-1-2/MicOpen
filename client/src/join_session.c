@@ -312,7 +312,7 @@ void mic_join_session_config_init(MicJoinSessionConfig *cfg)
     cfg->port = 8125;
     cfg->media_port = 0;
     cfg->rate = 48000;
-    cfg->buffer_ms = 60;
+    cfg->buffer_ms = 120;
     cfg->gain_db10 = 0;
     cfg->feed = DEV_FEED_IOCTL;
     cfg->non_broadcast = 1;

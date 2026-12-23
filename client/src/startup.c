@@ -33,7 +33,7 @@ StartupPlan startup_plan(const Prefs *prefs, int bt_paired_match)
         wcsncpy(f.host, prefs->wifi_host, 255);
         wcsncpy(f.port, prefs->wifi_port[0] ? prefs->wifi_port : L"8125", 31);
         f.rate = 48000;
-        f.buffer_ms = 60;
+        f.buffer_ms = 120;
         ui_wifi_validate(&f, &v);
         if (!v.ok) {
             p.kind = STARTUP_PLAN_INVALID_WIFI;

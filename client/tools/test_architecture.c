@@ -1076,10 +1076,10 @@ static void test_join_session_lifecycle(void)
     if (!wsa_ready) return;
     mic_join_session_config_init(&defaults);
     check(defaults.port == 8125 && defaults.media_port == 0 && defaults.rate == 48000
-          && defaults.buffer_ms == 60 && defaults.gain_db10 == 0
+          && defaults.buffer_ms == 120 && defaults.gain_db10 == 0
           && defaults.feed == DEV_FEED_IOCTL && defaults.non_broadcast == 1
           && defaults.host[0] == 0,
-          "join-session config defaults are 8125/random/48k/60ms/0dB/ioctl/non-broadcast/no host");
+          "join-session config defaults are 8125/random/48k/120ms/0dB/ioctl/non-broadcast/no host");
 
     listener = listen_loopback(&listener_port);
     check(listener != INVALID_SOCKET, "open loopback listener for join-session lifecycle");
