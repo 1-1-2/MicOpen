@@ -1,42 +1,40 @@
 # 构建说明
 
-本页集中说明工具链和构建选项。首次从源码运行请先按[逐步上手指南](STEP-BY-STEP.md)操作。
+本页说明工具链版本、构建命令、驱动内嵌参数与签名变量。首次从源码跑通请先按 [从源码跑通](STEP-BY-STEP.md) 操作。
 
 ## Android
 
 | 组件 | 当前配置 |
 |---|---|
-| JDK | 完整 JDK 17，需同时有 `java` 和 `javac` |
-| Gradle / AGP | 9.3.1 / 9.1.0 |
-| Kotlin | 2.2.21 |
+| JDK | 完整 JDK 17（需同时提供 `java` 和 `javac`） |
+| Gradle / AGP | 9.3.1 / 见 `android/gradle/libs.versions.toml` |
+| Kotlin | 见 `android/gradle/libs.versions.toml`（含 Compose 编译器插件） |
 | Android API | compileSdk 37.0（显式 minor=0），minSdk 26，targetSdk 37 |
-| NDK | CI 使用 28.2.13676358 |
+| NDK | 28.2.13676358 |
 | CMake | 3.22.1 |
-| Opus | 构建前获取源码，仓库不内置 |
+| Opus | 构建前获取源码到 `android/app/src/main/cpp/opus/`，仓库不内置 |
 
-版本以 `android/gradle/libs.versions.toml`、Gradle wrapper 和模块构建文件为准。通过 `ANDROID_HOME` 或 `ANDROID_SDK_ROOT` 指定本机 SDK，不提交 `local.properties`。新的 SDK 按 `android-37.0` 标识平台，模块已显式指定次版本 0，不依赖某台机器预装的 `android-37` 旧别名。
+通过环境变量 `ANDROID_HOME` 或 `ANDROID_SDK_ROOT` 指定本机 SDK（不提交 `local.properties` 也能用环境变量构建）。平台组件按 `platforms;android-37.0` 安装：
 
 ```bash
-# 从仓库根目录执行
+sdkmanager "platforms;android-37.0" "build-tools;36.0.0" "cmake;3.22.1" "ndk;28.2.13676358"
+```
+
+构建与测试（Linux/macOS 用 `./gradlew`，Windows 用 `gradlew.bat`）：
+
+```bash
 bash .github/scripts/fetch-opus.sh
 cd android
 ./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
 ```
 
-Windows 可在 Git Bash 中执行 Opus 源码准备脚本，然后在 `android` 中使用 `gradlew.bat`（CMD）或 `.\gradlew.bat`（PowerShell）执行同样的 Gradle 任务。
+ABI 默认包含 `arm64-v8a`、`armeabi-v7a`、`x86_64` 三种。模拟器验证可用 `-PwomicAbis=x86_64` 收窄 ABI 加快构建。
 
-安装 Android SDK Command-line Tools 后，在其 `bin` 已加入 PATH 的终端执行（与 CI 固定组件一致）：
+**签名**：release 默认开启 R8 与资源裁剪且 `debuggable=false`。未设置签名环境变量时 `assembleRelease` 生成未签名包。本机通过 `MICLINK_ANDROID_KEYSTORE`、`MICLINK_ANDROID_STORE_PASSWORD`、`MICLINK_ANDROID_KEY_ALIAS`、`MICLINK_ANDROID_KEY_PASSWORD` 注入分发签名；CI 测试构建用 `-PmiclinkTestSigning=true`（测试签名，不持有正式分发私钥）。
 
-```bash
-sdkmanager --licenses
-sdkmanager "platforms;android-37.0" "build-tools;36.0.0" "cmake;3.22.1" "ndk;28.2.13676358"
-```
+## Windows x64
 
-调试 APK 位于 `android/app/build/outputs/apk/debug/`。JNI 构建要求 `android/app/src/main/cpp/opus/` 中存在完整源码；缺失时 CMake 会报错。
-
-## Windows
-
-当前完整客户端采用 **Linux → Windows x64 交叉编译**，与 CI 的构建路线一致。Ubuntu 24.04 可按以下步骤准备；Windows 开发者可在 WSL2 Ubuntu 内复用这些命令，再到 Windows 运行产物。CI 的验证环境是 Ubuntu runner 与 Windows runner，未单独覆盖每种 WSL 配置。Linux 不是客户端运行目标。
+### 标准交叉构建（Linux / WSL2 MinGW-w64 POSIX）
 
 ```bash
 sudo apt-get update
@@ -46,96 +44,76 @@ sudo apt-get install -y gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix bi
 export CC=x86_64-w64-mingw32-gcc-posix
 export CXX=x86_64-w64-mingw32-g++-posix
 bash client/tools/build_opus.sh
-(cd client && python3 tools/pack_driver.py --empty)
 bash client/build.sh
 bash client/monitor/build.sh
 ```
 
-`pack_driver.py --empty` 与公开 CI 一致，明确生成不含第三方驱动的安装器资源。最后一步是可选监听模块；不运行它仍可使用基础监听，但 Ring Out / SpeexDSP 处理不可用。应用和安装器位于 `client/build/`；监听步骤另产出 `miclink-ringout.dll`、`miclink-speex.dll`、许可和对应源码归档。分发包含 Ring Out 的组合时，按[组合许可](../client/monitor/TEST-LICENSE.md)保留相关材料。
+`client/build.sh` 会先调用 `tools/pack_driver.py` 尝试打包自备驱动；找不到驱动目录时自动生成 16 字节合法空包（`count=0`）继续构建。输出位于 `client/build/`：
 
-`bash client/build.sh app` 只构建应用，`drvinst` 只构建驱动管理工具。`test` 生成驱动包自检程序，需要 Windows 或 Wine 执行；空驱动包会报告跳过，不计作通过。构建脚本检查文件体积、PE 导入表和资源包结构。
+- `womic.exe`：主程序（静态链接 Opus；构建脚本检查应用体积预算、导入表与 PE 子系统）；
+- `womic-drvinst.exe`：驱动安装器（声明 `requireAdministrator`）；
+- `miclink-ringout.dll`、`miclink-speex.dll`：监听处理模块（附许可与 `speexdsp-1.2.1.tar.gz` 等对应源码材料）。
 
-### Windows 原生入口的当前限制
+包含 Ring Out 的组合分发须遵守 [组合许可](../client/monitor/TEST-LICENSE.md)，保留 GPL 许可文本、SpeexDSP 原始源码和对应源码归档。`client/build.bat` 未同步完整监听模块编译依赖，不作为当前完整客户端的可靠入口。
 
-仓库保留 `client/build.bat`，但它尚未加入 `monitor.cpp`、`monitor_ui.c` 和 `ui_switch.c` 等当前依赖，也未提供完整的 C++ 编译／链接步骤。因此它不能作为当前完整客户端的可靠构建方法。本轮仅修正文档，不修改构建或应用代码；Windows 上请使用上面的 WSL2 路径、下方便携 zig 命令，或下载 CI 的交叉构建产物。
+### Wi-Fi Direct 适配器（`miclink-direct.dll`）
 
-### Windows 便携工具链（无 WSL、无 Visual Studio）
-
-不安装 WSL2 和 Visual Studio 时，可在 Windows 原生环境使用便携 zig 交叉编译主程序。以下命令为本机实际使用的路径：工具链在仓库目录外、位于工作区（含 `source/` 的目录，本机 `<workspace>`）的**上一级** `<tool-root>\.toolcache\`，不随源码提交。文中用 `<工具根>` 指代该目录。
-
-```powershell
-$zig = '<工具根>\zig\ziglang\zig.exe'
-Set-Location '<工作区>\source\client'
-$s = @('src/main.c','src/transport.c','src/engine.c','src/monitor_ui.c','src/devio.c',
-       'src/opusdec.c','src/drvpkg.c','src/drvinst.c','src/singleinst.c','src/cli.c',
-       'src/theme.c','src/ui_draw.c','src/ui_switch.c','src/ui_layout.c',
-       'src/ui_voicemeter.c','src/ui_help.c','src/drvbridge.c')
-& $zig cc -Os -s -mwindows -std=c99 -Wall -Wno-unused-function `
-  '-DMICLINK_HAVE_OPUS=1' '-Ideps/opus/include' '-Wl,--gc-sections' `
-  -o 'build\womic.exe' $s 'build\monitor.o' 'build\app_res.o' `
-  '-Ldeps/opus/lib' -lopus -lgdi32 -luser32 -lws2_32 -lbthprops -luxtheme `
-  -ldwmapi -lshell32 -lole32 -lwinmm -lsetupapi -lcrypt32 -lnewdev `
-  -ladvapi32 -lcomctl32 -luuid
-```
-
-前置条件：`deps/opus/` 已有可用的 Opus 静态库，`build/monitor.o` 与 `build/app_res.o` 已生成（监听模块与资源包，步骤同上面的交叉编译）。zig 0.17.1 便携版位于 `<工具根>\zig\ziglang\`；本命令只构建 `womic.exe`，不产出 `miclink-direct.dll`（后者仍需 Visual Studio C++/WinRT，见下节）。
-
-### Android 本地工具链（便携 JDK/SDK）
-
-仓库目录外的 `<工具根>\android\` 存放便携 JDK 17.0.9 与 Android SDK（含 `platforms;android-37.0`、`build-tools;36.0.0`、`cmake;3.22.1`、`ndk;28.2.13676358`、`platform-tools`）。不修改 `local.properties`，通过环境变量指定：
+无线直连与 WPS 免口令配对需要该模块。在 Windows 安装 Visual Studio C++ 桌面开发工具和 Windows 10/11 SDK 后执行：
 
 ```powershell
-$env:JAVA_HOME = '<工具根>\android\jdk-17.0.9'
-$env:ANDROID_HOME = '<工具根>\android\sdk'
-$env:ANDROID_SDK_ROOT = $env:ANDROID_HOME
-Set-Location '<工作区>\source\android'
-.\gradlew.bat :app:testDebugUnitTest --console=plain
-```
-
-Gradle wrapper 使用 9.3.1（首次需联网下载或复用 `~/.gradle` 缓存）；`<工具根>\android\gradle-8.9` 与旧 `gradle_home` 缓存仅供旧参考工程使用，本项目不依赖。
-
-### Opus
-
-从 `client/` 执行 `bash tools/build_opus.sh` 可以交叉编译 Opus 静态库，输出到 `deps/opus/`。已有静态库时应用使用静态解码；否则回退到运行时加载 `opus.dll`。编译器通过 `HOST` 指定，临时目录根可通过 `WORK`、`RUNNER_TEMP` 或 `TMPDIR` 设置。
-
-### 自备驱动目录
-
-日常使用以电脑已安装的官方驱动为前提。公开源码不附带驱动二进制；找不到外部目录时，构建脚本生成合法空包，安装操作会明确报告包为空。
-
-`tools/pack_driver.py` 按显式 `--driver-dir`、`WOMIC_DRIVER_DIR` 和仓库候选目录查找驱动。需要构建带外置驱动的测试产物时，从仓库根目录设置：
-
-```bash
-export WOMIC_DRIVER_DIR="<本机官方驱动目录>"
-(cd client && python3 tools/pack_driver.py --driver-dir "$WOMIC_DRIVER_DIR" && bash build.sh)
-```
-
-驱动目录应包含 2022 基线的 `womic.inf`、`womic_1.inf`、`womic_2.inf` 及配套 SYS/CAT。版本、架构和哈希核对由打包工具负责；不要混用不同版本文件。相关第三方说明见[NOTICE](../NOTICE.md)。
-
-## 验证入口
-
-| 入口 | 验证范围 |
-|---|---|
-| `bash .github/scripts/tests/run-tests.sh` | CI 脚本离线回归 |
-| `python3 android/verify/integration/pc_client.py --self-test` | 媒体包解析及协议自测 |
-| `python3 android/verify/integration/test_pc_client.py` | 联调工具的监听、重连与二进制通道 |
-| `cd android && ./gradlew :core:test :app:testDebugUnitTest` | JVM 协议、Android 设置与传输适配单测 |
-| `ci.yml`（Android） | APK、模拟器闭环与界面 |
-| `ci.yml`（Windows） | Windows 安装、录音和 GUI |
-| `lab.yml`（dual） | 两台 runner 之间的真实音频链路 |
-
-已执行的运行链接和限制见[验证报告](verification/windows-e2e-report.md)。工具链、缓存和系统依赖没有变化时，纯文档修改无需重跑整套远端构建。
-
-具体入口和选项见[工作流使用说明](../.github/workflows/README.md)。
-
-Android debug 与 release 分别输出到 `app/build/outputs/apk/debug/`、`app/build/outputs/apk/release/`（从 Android 模块定位）。release 开启 R8 与资源裁剪，且 `debuggable=false`。未提供签名配置时 release 默认不签名；本机可通过 `MICLINK_ANDROID_KEYSTORE`、`MICLINK_ANDROID_STORE_PASSWORD`、`MICLINK_ANDROID_KEY_ALIAS`、`MICLINK_ANDROID_KEY_PASSWORD` 配置发布签名。CI 显式使用 `-PmiclinkTestSigning=true`，不持有分发私钥；其 release 用于功能验证，分发前在本机签名。调试构建与测试签名均不能代替正式分发身份。
-
-## Wi-Fi Direct 原生适配模块
-
-音频客户端和监听模块仍可在 Linux / WSL2 下交叉编译。新增的 `miclink-direct.dll` 使用系统 C++/WinRT 投影，需在 Windows 安装 Visual Studio 2022（或更新版本）的 C++ 桌面开发工具和 Windows 10/11 SDK，在 PowerShell 执行：
-
-```powershell
-./client/direct/build.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File client/direct/build.ps1
 python client/direct/test_adapter.py client/build/miclink-direct.dll
 ```
 
-把 DLL 放在 `womic.exe` 同目录。缺少该 DLL 只影响无线直连；Wi-Fi、USB 和蓝牙沿用原路径。不能把 Linux 交叉编译主程序成功等同于已构建完整 Direct 功能。CI 先在 Windows 构建适配器，再与 Linux 构建的客户端合并成同一来源清单；Lab 共用此流程。物理无线连接不由云端托管 runner 验收。
+产物位于 `client/build/miclink-direct.dll`，部署时与 `womic.exe` 放在同一目录。
+
+### Windows 便携 Zig 构建与离线验证
+
+没有 WSL 或 Visual Studio 时，可在 Windows 原生环境用便携 Zig 编译并验证主程序。仓库自带脚本 `client/tools/verify_architecture.ps1` 封装了当前完整源清单、静态 Opus 链接、PE 契约检查与离线回归测试：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File client/tools/verify_architecture.ps1 `
+  -Zig "<工具根>\zig\ziglang\zig.exe" -Python "<本机 python.exe 路径>"
+```
+
+不传 `-Zig` 时脚本会在工作区或上一级目录的 `.toolcache/` 中查找便携 Zig；`-Python` 不传时自动从 PATH 与常见安装位置查找。前置条件是 `client/deps/opus/lib/libopus.a` 已就绪（先运行 `bash client/tools/build_opus.sh` 或放入预编译静态库）；脚本会按完整源清单（含 `ui_model.c`、`monitor.cpp` 等全部模块）编译并链接 `womic.exe`，且不会触碰网络配置。
+
+监听模块 `monitor.cpp` 若刚修改过，可先单独用 Zig 编译一次 `monitor.o` 再运行验证脚本：
+
+```powershell
+& "<工具根>\zig\ziglang\zig.exe" c++ -std=c++17 -Os -fno-exceptions -fno-rtti `
+  -D_WIN32_WINNT=0x0A00 -Wall -Wno-macro-redefined `
+  -c client/src/monitor.cpp -o client/build/monitor.o
+```
+
+驱动管理工具 `womic-drvinst.exe` 也可以用 Zig 编译：先用 `pack_driver.py` 生成 `res/drvpkg.bin`，用 `zig rc` 将 `client/res/drvinst.rc` 编为资源对象，再编译 `src/drvinst_main.c`、`src/drvinst.c`、`src/drvpkg.c`、`src/devio.c` 并链接 `setupapi/newdev/crypt32/advapi32/ole32/shell32` 等系统库。
+
+### 自备驱动目录
+
+公开仓库不包含第三方驱动文件，**构建与安装工具支持借用用户自备的官方驱动目录**。`tools/pack_driver.py` 查找顺序为：
+
+1. `--driver-dir <目录>` 参数；
+2. 环境变量 `WOMIC_DRIVER_DIR`；
+3. 仓库候选目录 `client/driver/` 与上一级 `driver/`。
+
+驱动目录应包含 2022 基线（`2.1.0.0`）的三套三件套：`womic.{inf,sys,cat}`（x86）、`womic_1.{inf,sys,cat}`（x64）、`womic_2.{inf,sys,cat}`（ARM64），同版本同架构配套。
+
+```bash
+# 内嵌自备驱动构建安装器
+export WOMIC_DRIVER_DIR="<你的官方驱动目录>"
+(cd client && python3 tools/pack_driver.py --driver-dir "$WOMIC_DRIVER_DIR" && bash build.sh drvinst)
+```
+
+运行期不内嵌也能用：`womic-drvinst.exe /driver-pack "<驱动目录>" /install` 或 `womic.exe --driver-pack "<驱动目录>" --install-driver`。不要混用 2017 版驱动文件；驱动版权与再分发边界见 [NOTICE](../NOTICE.md)。
+
+## 离线验证入口
+
+| 入口 | 验证范围 |
+|---|---|
+| `powershell -ExecutionPolicy Bypass -File client/tools/verify_architecture.ps1` | Windows 架构、界面模型、字体探针、流协议回放、媒体端口与 PE 契约 |
+| `client/build/test_monitor_host.exe`（设 `MICLINK_MONITOR_SKIP_LIVE_RENDER=1`） | 监听队列与微重采样接缝、宿主逻辑（不开物理扬声器） |
+| `bash .github/scripts/tests/run-tests.sh` | CI 脚本离线回归 |
+| `python3 android/verify/integration/pc_client.py --self-test` | 媒体包解析与协议自测 |
+| `cd android && ./gradlew :core:test :app:testDebugUnitTest` | Android 协议、设置与传输单测 |
+
+CI 工作流入口见 [工作流说明](../.github/workflows/README.md)。

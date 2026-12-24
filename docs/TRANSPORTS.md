@@ -1,57 +1,54 @@
-# Connection adapters
+# 连接方式与使用指南
 
-Source, issues, CI and releases: [1-1-2/MicOpen](https://github.com/1-1-2/MicOpen).
+[← 文档地图](README.md) · [无线直连详细说明](WIFI-DIRECT.md) · [故障排查](TROUBLESHOOTING.md)
 
-## Design and references
+## 四种连接方式对比
 
-- **Wi-Fi (LAN or phone hotspot):** the phone listens for control connections; media uses the existing UDP format. Windows either joins the same router or the phone's SoftAP and enters the actual phone address. Old Android `HOTSPOT` preferences and the Windows `--transport hotspot` alias map to Wi-Fi.
-- **Wi-Fi Direct (development, physical acceptance pending):** Windows advertises an autonomous P2P group and listens for requests. Android discovers peers and connects to the selected PC. Windows confirms the requesting phone and gets the endpoint addresses from `GetConnectionEndpointPairs`. Legacy advertisement is disabled; no ordinary phone/Windows hotspot is started. See [Direct design, build and acceptance](WIFI-DIRECT.md).
-- **USB:** ADB forwards a private local TCP port to the installed app. No server binary is pushed. Selection and forwarding cleanup follow the lifecycle documented by [scrcpy](https://github.com/Genymobile/scrcpy/blob/master/doc/develop.md).
-- **Bluetooth:** secure paired RFCOMM, following the [Android API](https://developer.android.com/develop/connectivity/bluetooth/connect-bluetooth-devices) and [Microsoft Winsock example](https://github.com/microsoft/Windows-classic-samples/blob/main/Samples/Win7Samples/netds/winsock/bluetooth/bthcxn.cpp). Pairing stays in system settings; Windows enumerates paired devices without a new radio inquiry.
+| 方式 | 网络/通道模型 | 适合场景与前提 | Windows CLI |
+|---|---|---|---|
+| Wi-Fi（含手机热点） | 手机监听 TCP 控制端口（默认 `8125`），音频走 UDP；电脑填手机地址 | 同一路由器局域网，或电脑加入手机热点；局域网需允许互访 | `womic.exe --transport wifi --host <手机IP> --connect` |
+| 无线直连（手机建组、电脑加入） | Wi-Fi Direct 独立直连组；手机是组主（GO），电脑是客户端 | 不依赖路由器或热点；电脑需支持 Wi-Fi Direct 的无线网卡（优先 2.4GHz） | GUI 推荐用「WPS 配对（免口令）」；也可口令加入（见 [WIFI-DIRECT.md](WIFI-DIRECT.md)） |
+| 蓝牙 | 系统配对后的安全 RFCOMM 串流 | 手机与电脑已系统配对；数据量有限，仅传语音流 | `womic.exe --transport bluetooth --host <蓝牙地址>`（GUI 直接选已配对设备更省事） |
+| USB | 通过本机 `127.0.0.1` 的 ADB 端口转发传流 | 数据线稳定、抗无线干扰；需 USB 调试授权与外置 ADB | `womic.exe --transport usb --connect`（可多设备时用 `--host <序列号>` 指定） |
 
-`client/src/transport.c` owns connection establishment, device selection, ADB process ownership and forwarding rules. It does not access codecs, DSP or the virtual driver. `engine.c` owns one audio pipeline for every method.
+`client/src/transport.c` 负责连接建立、设备选择、ADB 进程归属与端口转发规则，不接触编解码和驱动；`engine.c` 对所有方式复用同一套接收、解码、缓冲与灌音管线。
 
-On Android, `MediaSender` accepts complete existing media packets. `UdpSender` serves Wi-Fi and Wi-Fi Direct; `StreamMediaSender` serves USB/RFCOMM with a three-packet queue, drops queued packets older than 200 ms, and aborts a connection whose write blocks for 500 ms. Control and media share a serialized writer. Bluetooth relays bytes to the local session server; its loopback source port is bound and registered before connect, preventing ownership races.
+### 通用连接顺序
 
-## Stream extension v1
+**手机先选方式并启动等待 → 电脑再选相同方式连接**。更换方式前，先在手机停止服务。USB 与蓝牙只监听在本机 IPv4 回环地址，必须走 MicLink 流式扩展握手；音频流和 USB 协议不保证与 WO Mic 官方私有协议互通，请两端配套使用本项目。
 
-The control frame remains `[type:u8][length:u32be][payload]`.
+## 流式扩展 v1（USB / 蓝牙）
 
-1. A stream peer sets the sixth byte of the six-byte HELLO payload to `0x53`.
-2. The phone retains legacy status/format (`0,4`) and sets capability bit `0x02` in the third reply byte. It is required before streaming.
-3. Media type `200` carries one unchanged WO Mic format-C packet, at most 2048 bytes. CONFIG / START / STOP / heartbeat retain their meanings.
-4. Stream mode sends neither UDP media nor UDP reconciliation. CONFIG's media port remains for legacy validation, not as the stream destination.
-5. An old peer lacking capability bit 2 is rejected with an upgrade message. Ordinary legacy peers retain UDP and capability bit 1.
+控制帧格式保持 `[type:u8][length:u32be][payload]`：
 
-This is a MicLink extension, not a claim of compatibility with WO Mic's proprietary USB/Bluetooth protocols. Use both MicLink clients together. The `tcp` CLI diagnostic mode exercises the same framing without USB/radio hardware.
+1. 流式客户端在 6 字节 `HELLO` 负载的第 6 字节写入 `0x53`。
+2. 手机保留状态/格式回复（`0, 4`），并在第 3 字节置能力位 `0x02`；不支持流扩展的对端会被明确提示升级。
+3. 媒体消息类型 `200` 携带一条未改动的 WO Mic 格式 C 包（最长 2048 字节）；配置、开始、停止与心跳含义不变。
+4. 流模式不发送 UDP 音频，也不发送 UDP 对账包。
 
-## Operation
+Android 发送端在流模式下使用有限队列：队列积压超过约 200 ms 的旧包会被丢弃以防延迟无限增长，底层写阻塞超过 500 ms 会主动断开异常连接。
 
-Choose a method on Android **before** tapping Start. Leave the phone waiting, then choose the same method and Connect on Windows. Stop Android before changing methods. USB/Bluetooth listen only on IPv4 loopback and require stream negotiation; Bluetooth additionally requires ownership by its relay.
+## 无线直连（手机建组、电脑加入）
 
-| Method | Windows CLI / preparation |
-|---|---|
-| Wi-Fi | `womic.exe --transport wifi --host <phone-ip> --connect` |
-| Wi-Fi Direct | Run `womic.exe --transport direct --connect` to wait. Start Direct on Android, select the PC there, then approve the phone on Windows; no `--host` needed. |
-| USB | `womic.exe --transport usb --connect`; optionally `--host <usb-serial>`. Empty / auto selects exactly one USB device. Enable USB debugging and authorize this PC. |
-| Bluetooth | Pair in system settings, enable Bluetooth and nearby-device permission on Android, then select the paired phone in Windows. CLI accepts a 12-digit hexadecimal address without separators. |
+当前无线直连的主路径是**手机建组、电脑加入**：
 
-Obtain Windows [Platform-Tools](https://developer.android.com/tools/releases/platform-tools) for USB. Keep its complete directory on PATH, or put `adb.exe` and companion DLLs (including `AdbWinApi.dll` and `AdbWinUsbApi.dll`) beside `womic.exe`. The client does not download ADB or search arbitrary subdirectories. Use a data-capable cable. Bluetooth service UUID: `ad5c9d21-8a64-487b-9c74-6f3aa069472e`.
+1. 手机选「无线直连」并启动，创建直连组（优先请求 2.4GHz），页面显示实际组名、口令与频段。
+2. 电脑选「无线直连」，点 **「WPS 配对（免口令）」**，在选机窗口点选手机，手机确认「连接」完成 WPS 配对与加入。
+3. 也可用 **「使用组名与口令加入（备用）」**，手动填组名、口令并选择电脑加入网卡。
 
-## ADB process ownership and exit
+WPS 免口令依赖 Windows WinRT `miclink-direct.dll`（与 `womic.exe` 同目录）。频段、配对细节和系统边界见 [无线直连说明](WIFI-DIRECT.md)。
 
-If a local ADB service is already listening on the default port 5037, MicLink reuses it. Otherwise it starts a foreground ADB server on an OS-selected private loopback port using the official [`-L` / `server nodaemon` options](https://android.googlesource.com/platform/packages/modules/adb/+/refs/heads/main/docs/user/adb.1.md). Device readiness is awaited before forwarding.
+## USB：ADB 准备与进程归属
 
-All ADB processes launched by the adapter enter a [Windows Job Object](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects), with kill-on-close enabled before their suspended threads resume. Disconnect, setup failure and cancellation remove only the app's forwarding rule, then close the job. Parent process termination also closes its job handle, so owned children cannot remain behind. A pre-existing shared server is outside that job and remains running. The app never runs a global `adb kill-server` or removes unrelated forwarding rules.
+- 从 [Google Platform-Tools](https://developer.android.com/tools/releases/platform-tools) 获取 Windows 版 ADB。保持其完整目录在 `PATH` 中，或把 `adb.exe` 及配套 DLL（含 `AdbWinApi.dll`、`AdbWinUsbApi.dll`）放在 `womic.exe` 同目录。客户端不会自动下载 ADB，也不会搜索任意深层子目录。
+- 使用支持数据传输的数据线，并在手机弹窗中允许 USB 调试。
 
-An old version may already have left a shared server behind. If no other tool needs it, stop that old service once before testing the upgrade. A service that existed before MicLink started is deliberately preserved; its continued presence is not an owned-process leak.
+ADB 进程管理规则：
 
-## Verification
+- 若本机 `5037` 已有运行中的 ADB 服务，直接复用；否则由客户端启动一个绑定独立本地回环端口的前台 ADB 服务，并等待设备就绪后再做转发。
+- 本客户端启动的所有 ADB 进程都放入启用了“关闭句柄即终止”的 Windows Job Object：断开连接、启动失败或取消时只撤销本程序的转发规则并关闭 Job；主程序退出也会关闭 Job 句柄，不会留下自己拉起的孤儿 ADB 进程。
+- 启动前就存在的共享 ADB 服务不在本 Job 内，会被有意保留。程序从不执行全局 `adb kill-server`，也不删除其他工具的转发规则。
 
-[MicOpen CI 40735612451](https://github.com/1-1-2/MicOpen/actions/runs/40735612451) passes both Android variants, emulator legacy/ADB-stream sessions, Windows protocol/driver checks and the six native ADB lifecycle cases. Details and limits are in the [current validation report](verification/windows-e2e-report.md).
+## 蓝牙使用要点
 
-Users have reported working physical Wi-Fi, phone hotspot, Bluetooth and wired ADB / USB links. This does not establish all-device compatibility, real-room AEC quality, repeated unplug/replug coverage or hours-long stability. A simulated stream or process fixture is not reported as a new physical-device test. Official-client interoperability remains a separate manual check.
-
-Screenshots show Windows CI and an Android emulator with test addresses/device names. They illustrate controls, not physical USB/radio proof. Historical runs are retained only as historical records; current acceptance links point to this repository.
-
-Native HarmonyOS remains a future platform adapter. Kotlin/Compose binaries are not directly compatible; the protocol and fixtures can be reused for a future implementation.
+蓝牙配对在系统设置中完成，本程序只枚举已配对设备（服务 UUID `ad5c9d21-8a64-487b-9c74-6f3aa069472e`），不主动做无线射频搜索。若运行中关闭手机或电脑蓝牙，状态可能停留在等待/连接状态；恢复蓝牙后停止并重新启动一次会话即可。

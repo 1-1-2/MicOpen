@@ -1,6 +1,6 @@
 # 从源码跑通 MicLink Open
 
-本指南按“检出 → 构建 → 安装 → 连接 → 验证”顺序走一遍项目主链路。所有命令都以仓库根目录为起点，示例中的路径均为仓库相对路径。
+本指南按「检出源码 → 构建两端 → 准备驱动 → 连接验证」走一遍项目主链路。文中路径均相对于仓库根目录。
 
 ## 1. 检出源码
 
@@ -9,104 +9,76 @@ git clone https://github.com/1-1-2/MicOpen.git miclink-open
 cd miclink-open
 ```
 
-项目分为 Android 采集端（`android/`）和 Windows PC 客户端（`client/`）。可以只构建其中一端；连接验证需要两端都可用。
+项目分为 Android 采集端（`android/`）和 Windows 接收端（`client/`）。可以只构建其中一端；端到端连接验证需要两端都可用。
 
 ## 2. 构建 Android APK
 
-准备完整 JDK 17、Android SDK（API 37）、NDK 和 CMake 3.22.1。先获取仓库未内置的 Opus 源码，再运行协议单测和 APK 构建：
+准备完整 JDK 17、Android SDK `37.0`、NDK `28.2.13676358` 和 CMake `3.22.1`。先获取仓库未内置的 Opus 源码，再运行单测和 APK 构建：
 
 ```bash
 bash .github/scripts/fetch-opus.sh
 cd android
-./gradlew :core:test
-./gradlew :app:assembleDebug
+./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug
 ```
 
-APK 默认生成在 `android/app/build/outputs/apk/debug/app-debug.apk`。安装到已开启 USB 调试的手机：
+开发调试用 APK 默认输出到 `android/app/build/outputs/apk/debug/app-debug.apk`，安装到已开启 USB 调试的手机：
 
 ```bash
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-打开 MicLink Open，授予麦克风和通知权限，进入“连接”页并启动服务。调试阶段可以在设置中打开“调试音”，让 app 发送 440 Hz 音调；完成后返回仓库根目录：
-
-```bash
-cd ..
-```
+正式发布用 R8 release 需配置自己的固定签名环境变量（见 [构建说明](BUILD.md)）；未配置时 `assembleRelease` 生成未签名 APK。`cd ..` 返回仓库根目录后继续。
 
 ## 3. 构建 Windows 客户端
 
-### Linux 交叉编译
+### Linux / WSL2 交叉编译（标准路线）
 
-安装 MinGW-w64 GCC / G++ POSIX 工具链与依赖，然后构建（Ubuntu 24.04）：
+安装 MinGW-w64 GCC/G++ POSIX 工具链与依赖（Ubuntu 24.04），然后从仓库根目录执行：
 
 ```bash
+sudo apt-get update
 sudo apt-get install -y gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 python3 p7zip-full curl make
 export CC=x86_64-w64-mingw32-gcc-posix
 export CXX=x86_64-w64-mingw32-g++-posix
-cd client
-bash tools/build_opus.sh
-python3 tools/pack_driver.py --empty
-bash build.sh
-bash monitor/build.sh
-cd ..
+bash client/tools/build_opus.sh
+bash client/build.sh
+bash client/monitor/build.sh
 ```
 
-产物在 `client/build/`：`womic.exe` 是客户端，`womic-drvinst.exe` 是驱动安装器。上述步骤已构建并静态链接 Opus，另生成两个可选监听 DLL。若跳过 Opus 构建，客户端会回退到运行时加载 `opus.dll`。保留监听 DLL 及相应许可、源码材料，详见 [`BUILD.md`](BUILD.md)。
+产物在 `client/build/`：`womic.exe`（主程序，静态链接 Opus）、`womic-drvinst.exe`（驱动管理工具）以及 `miclink-ringout.dll`、`miclink-speex.dll`（监听处理模块）和许可材料。
 
-### 在 Windows 上构建
+### Windows 原生构建补充
 
-在 WSL2 Ubuntu 内执行上面的 Linux 交叉编译流程，完成后到 Windows 运行 `client/build/` 中的 EXE。`client/build.bat` 尚未同步当前监听模块及开关控件依赖，不能作为当前完整客户端的可靠入口；原因与环境边界见[构建说明](BUILD.md#windows)。这条路线生成 Windows 程序，不是 Linux 桌面客户端。
+- **主程序与回归验证（便携 Zig）**：Windows 下可使用便携 Zig 运行 `powershell -ExecutionPolicy Bypass -File client/tools/verify_architecture.ps1`。脚本会按完整源清单重编 `womic.exe`、检查 PE 子系统与导入契约，并运行离线架构与界面模型测试。`client/build.bat` 未同步当前监听模块依赖，不作为完整构建入口。
+- **无线直连模块（必需用于 WPS / 无线直连）**：在 Windows 安装 Visual Studio C++ 桌面开发工具和 Windows 10/11 SDK，执行 `powershell -ExecutionPolicy Bypass -File client/direct/build.ps1` 生成 `miclink-direct.dll` 到 `client/build/`。
 
-## 4. 准备并安装官方驱动
+## 4. 准备虚拟声卡驱动
 
-公开源码不含 WO Mic 官方驱动二进制。已安装官方驱动的电脑可以跳过本节；否则从官方安装包中准备兼容的驱动目录，目录内应包含 2022 版 `womic.inf`、`womic_1.inf`、`womic_2.inf` 及对应 `.sys`、`.cat` 文件。
+公开源码不含 WO Mic 驱动二进制。任选一种方式准备（完整说明见 [驱动获取方式](BUILD.md#自备驱动目录)）：
 
-以管理员身份打开 PowerShell，在仓库根目录运行：
+1. **官方安装程序**：运行 WO Mic 官方安装程序安装 2022 基线驱动。
+2. **自备驱动目录**：将同版本、同架构配套的 `womic.inf/.sys/.cat`、`womic_1.*`、`womic_2.*` 放在驱动目录中，执行：
 
-```powershell
-$env:WOMIC_DRIVER_DIR = Read-Host '输入官方驱动目录'
-cd client
-.\build\womic-drvinst.exe /driver-pack "$env:WOMIC_DRIVER_DIR" /install
-cd ..
-```
+   ```text
+   womic-drvinst.exe /driver-pack "<驱动目录>" /install
+   ```
 
-仅从可信的官方来源获取驱动；不要把驱动文件提交到本仓库或随应用重新分发。更多驱动版本和授权边界见 [`NOTICE.md`](../NOTICE.md) 与 [`client/README.md`](../client/README.md)。
+## 5. 连接并验证链路
 
-## 5. 连接手机与电脑
+1. **Wi-Fi 快速测试**：手机与电脑接同一局域网，手机选「Wi-Fi」点「开始采集」，电脑选「Wi-Fi」填手机 IP 点「连接」。
+2. **无线直连测试**：手机选「无线直连」启动等待，电脑选「无线直连」点「WPS 配对（免口令）」选手机，手机点「连接」确认。
+3. 电脑状态显示「正在接收」，在会议/录音软件中选择 `WO Mic` 能听到声音即成功。若怀疑手机麦克风收音问题，可在手机上打开「调试音」发送 440 Hz 纯音检查链路（测试后关闭即可）。
 
-1. 手机与电脑连到可互相访问的网络。
-2. 确认手机 app 已启动服务，状态卡显示“等待 PC 连接”及手机 IP 地址。
-3. 在 `client/build/` 启动 `womic.exe`，输入手机 IP 和控制端口（默认 `8125`）后连接。
-4. 连接成功后开始推流；Windows 的录音设备列表中应出现 `WOMic`，可在录音机或会议软件中选择。
+## 6. 离线自动化验证
 
-如果连接失败，检查手机地址、TCP 控制端口 `8125`、Windows 防火墙，以及 app 是否仍在运行。媒体 UDP 端口由客户端在协议协商中提供；双机 CI 的联调配置使用 `8126`。
-
-## 6. 分层验证
-
-先跑不需要设备的离线验证：
+不需要真实手机或麦克风的回归测试：
 
 ```bash
 bash .github/scripts/tests/run-tests.sh
 python3 android/verify/integration/pc_client.py --self-test
-(cd android/verify/integration && python3 test_pc_client.py)
-(cd android && ./gradlew :core:test)
+python3 android/verify/integration/test_pc_client.py
 ```
 
-`pc_client.py` 与已启动的 app 做真实协议闭环时，在仓库根目录运行：
+在 `android/` 下运行 `./gradlew :core:test :app:testDebugUnitTest` 可执行 Android 协议与状态单测；Windows 端 `client/tools/verify_architecture.ps1` 执行架构、UI 模型、字体、流协议回放与端口检查。监听宿主无声测试可设环境变量 `MICLINK_MONITOR_SKIP_LIVE_RENDER=1` 后运行 `client/build/test_monitor_host.exe`（跳过打开默认物理播放端点）。
 
-```bash
-python3 android/verify/integration/pc_client.py --hold-seconds 12
-```
-
-它会验证 TCP 握手、UDP/Opus 包、心跳、停止和重连。完整的模拟器闭环由 `ci.yml` 的 Android 任务执行；Windows 驱动安装与录音取证由 `ci.yml` 的 Windows 任务执行；跨 runner 的真实双机链路由手动触发的 `lab.yml`（scenario=dual） 执行。双机工作流需要仓库配置 `TS_OAUTH_CLIENT_ID` 和 `TS_OAUTH_SECRET` secrets，并要求 Tailscale OAuth 客户端允许 `tag:ci`。
-
-## 7. 输出与清理
-
-脚本默认把截图、诊断和模拟器日志写到仓库根目录 `probe-results/`；Android Gradle 输出在 `android/app/build/`，Windows 产物在 `client/build/`。这些都是本地构建产物，不应提交。脚本临时下载和解析文件使用运行器临时目录或系统提供的临时目录。
-
-构建参数、依赖版本和驱动包的完整说明见 [`BUILD.md`](BUILD.md)；人工互操作限制见 [`android-interop-checklist.md`](verification/android-interop-checklist.md)。
-
-需要选择构建或交互场景时，按[CI／Lab 使用说明](../.github/workflows/README.md)操作。
-
-上述 debug 安装流程供源码开发调试。CI 同时构建和验证 debug/release；整理版只收录启用 R8 的 release。分发签名、资源裁剪和输出路径见[构建说明](BUILD.md)。界面的“调试音”功能与 APK 构建类型无关。
+构建产物与临时测试输出（`client/build/`、`android/app/build/`、`probe-results/` 等）都在 `.gitignore` 中，不应提交。工具链参数与签名细节见 [构建说明](BUILD.md)。

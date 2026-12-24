@@ -61,7 +61,7 @@ const char *cli_help_text(void)
     "选项:\n"
     "  --transport wifi|direct|bluetooth|usb\n"
     "      wifi: 同一路由器或手机热点；hotspot 是 wifi 的兼容别名\n"
-    "      direct: 无线直连（旧方向）等待手机发起连接，无需 --host\n"
+    "      direct: 无线直连（手机建组、电脑加入），无需 --host\n"
     "  --host <IP>            手机在局域网里的地址；--connect 时必填\n"
     "  --port <n>             TCP 控制端口，默认 8125\n"
     "  --media-port <n>       UDP 媒体端口，默认由本机随机分配。\n"
