@@ -448,7 +448,6 @@ static unsigned __stdcall feed_worker(void *arg)
                 }
             }
             last_out = chunk[use_pull - 1];
-            monitor_feed(chunk, use_pull);
             if (pend_len + use_pull <= (int)(sizeof(pend) / sizeof(pend[0]))) {
                 memcpy(pend + pend_len, chunk, (size_t)use_pull * sizeof(int16_t));
                 pend_len += use_pull;
@@ -823,8 +822,12 @@ static void on_udp_frame(const unsigned char *buf, int n)
         LeaveCriticalSection(&g_cs);
     }
 
-    /* 不在网络收包线程直接写驱动/喂监听：突发先由用户态抖动队列吸收，
-     * 统一交给灌音线程按平稳节拍输出。 */
+    /* 虚拟麦驱动灌音由 feed_worker 经用户态抖动队列匀速背压写入，不在收包线程直接写驱动。
+     * 监听走独立支路（monitor.cpp 自带无锁平滑队列与微变速）：g_meterbuf 已是协议 vol、
+     * 本地 gain 与本地 mute 处理后的同口径 PCM，在此直接喂入。
+     * 不能把 monitor_feed 放在 feed_worker 的 pull_samples>0 分支里：当没有软件读取虚拟麦、
+     * 驱动环满返回 got=0 时，pend 余量攒够后 pull_samples 会恒为 0，导致监听永远拿不到新样本而静音。 */
+    monitor_feed(g_meterbuf, samples);
     feed_enqueue(g_feedbuf, samples);
 }
 

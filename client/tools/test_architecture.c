@@ -43,6 +43,9 @@ static int g_stub_write_calls, g_stub_short_writes, g_stub_rehandshake_calls;
 static unsigned long long g_stub_accepted_bytes;
 static int16_t g_stub_pcm[48000 * 6];
 static int g_stub_pcm_samples;
+static int g_stub_backpressure_full;
+static long long g_stub_monitor_samples;
+static long long g_stub_monitor_nonzero;
 
 int devio_open(void) { return g_stub_dev_open; }
 void devio_close(void) {}
@@ -56,6 +59,11 @@ int devio_write(const void *pcm, int bytes)
     static const int free_pat[12] = { 0, 48, 112, 640, 1920, 960, 80, 1536, 1920, 1920, 1920, 1920 };
     int got = 0;
     if (!g_stub_capture_mode || !pcm || bytes <= 0) return 0;
+    if (g_stub_backpressure_full) {
+        /* 模拟没有任何客户端从虚拟麦拉流：驱动环恒满，恒返回 got=0 */
+        g_stub_write_calls++;
+        return 0;
+    }
     {
         int freeb = free_pat[g_stub_write_calls % 12];
         got = bytes < freeb ? bytes : freeb;
@@ -94,7 +102,15 @@ int opusdec_decode(const unsigned char *pkt, int len, int16_t *out, int cap, int
 const char *opusdec_source(void) { return "test stub"; }
 
 int monitor_enable(int on) { (void)on; return 0; }
-void monitor_feed(const int16_t *pcm, int samples) { (void)pcm; (void)samples; }
+void monitor_feed(const int16_t *pcm, int samples)
+{
+    int i;
+    if (!pcm || samples <= 0) return;
+    g_stub_monitor_samples += samples;
+    for (i = 0; i < samples; i++) {
+        if (pcm[i] != 0) g_stub_monitor_nonzero++;
+    }
+}
 void monitor_flush(void) {}
 
 /* ------------------------------------------------ 模式 → 会话能力 映射测试 */
@@ -1639,6 +1655,111 @@ static void test_feed_pacer_and_streaming(void)
     }
 }
 
+/* 虚拟麦完全没人拉流（got=0 恒背压）时，监听也必须持续收到解码样本。
+ * 修复前 monitor_feed 在 feed_worker 的 pull_samples>0 分支里，pend 满后 pull_samples=0
+ * 会让监听彻底断粮；本测试用真 eng_start + 强突发 UDP 在该场景下验证一包不漏。 */
+static void test_monitor_feed_independent_of_driver_backpressure(void)
+{
+    WSADATA wsa;
+    SOCKET listener = INVALID_SOCKET, accepted = INVALID_SOCKET, us = INVALID_SOCKET;
+    int listen_port = 0, ok_hs = 0, b, j;
+    DWORD rcv_timeout_ms = 4000;
+    char error[256] = {0}, peer[16] = {0};
+    EngLaunch launch;
+    EngineStats st;
+    unsigned long long expected_samples;
+
+    printf("\n== architecture: monitor feed independent of driver backpressure ==\n");
+    g_stub_dev_open = 0; g_stub_opus_ok = 0; g_stub_capture_mode = 0;
+    g_stub_backpressure_full = 0; g_stub_monitor_samples = 0; g_stub_monitor_nonzero = 0;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        check(0, "WSAStartup for monitor backpressure independence test");
+        return;
+    }
+    listener = listen_loopback(&listen_port);
+    check(listener != INVALID_SOCKET, "loopback listener ready for monitor backpressure test");
+    if (listener != INVALID_SOCKET) {
+        g_stub_dev_open = 1;
+        g_stub_opus_ok = 1;
+        g_stub_capture_mode = 1;
+        g_stub_backpressure_full = 1;
+        g_stub_accepted_bytes = 0;
+        g_stub_write_calls = 0;
+        if (eng_launch_init(&launch, TRANSPORT_MODE_WIFI, "127.0.0.1", listen_port, 0,
+                            48000, 120, 0, DEV_FEED_WRITE, error, sizeof(error)) &&
+            eng_start(&launch, error, sizeof(error))) {
+            accepted = accept_with_timeout(listener, 3000, peer, sizeof(peer));
+            if (accepted != INVALID_SOCKET) {
+                setsockopt(accepted, SOL_SOCKET, SO_RCVTIMEO, (const char *)&rcv_timeout_ms, sizeof(rcv_timeout_ms));
+                if (server_expect_type(accepted, 101) &&
+                    server_reply_msg(accepted, 101, (const unsigned char *)"\x00\x04", 2) &&
+                    server_expect_type(accepted, 102) &&
+                    server_reply_msg(accepted, 102, (const unsigned char *)"\x00", 1) &&
+                    server_expect_type(accepted, 103) &&
+                    server_reply_msg(accepted, 103, (const unsigned char *)"\x00", 1)) {
+                    ok_hs = 1;
+                }
+            }
+            check(ok_hs && wait_for_engine_state(ST_STREAMING, 3000),
+                  "engine reaches ST_STREAMING with driver ring fully stalled (got=0)");
+            if (ok_hs) {
+                DWORD t0;
+                eng_snapshot(&st);
+                us = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+                t0 = GetTickCount();
+                for (b = 0; b < 20; b++) {
+                    for (j = 0; j < 10; j++) {
+                        int idx = b * 10 + j;
+                        int plen = 23;
+                        unsigned char pkt[27];
+                        SOCKADDR_IN dst;
+                        memset(pkt, 0, sizeof(pkt));
+                        pkt[0] = 0x04; pkt[1] = 0x00;
+                        pkt[2] = (unsigned char)(plen >> 8); pkt[3] = (unsigned char)(plen & 0xFF);
+                        pkt[4] = (unsigned char)(idx >> 8); pkt[5] = (unsigned char)(idx & 0xFF);
+                        pkt[10] = 5;
+                        pkt[11] = (unsigned char)(idx >> 8);
+                        pkt[12] = (unsigned char)(idx & 0xFF);
+                        memset(&dst, 0, sizeof(dst));
+                        dst.sin_family = AF_INET;
+                        dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                        dst.sin_port = htons((u_short)st.media_port);
+                        if (us != INVALID_SOCKET)
+                            sendto(us, (const char *)pkt, sizeof(pkt), 0, (SOCKADDR *)&dst, sizeof(dst));
+                    }
+                    while ((int)(GetTickCount() - t0) < (b + 1) * 190)
+                        Sleep(1);
+                }
+                Sleep(100);
+            }
+            eng_stop();
+            eng_snapshot(&st);
+            expected_samples = (unsigned long long)st.frames * 960ULL;
+            printf("INFO monitor-starve test: frames=%llu expected_mon_samples=%llu mon_samples=%lld mon_nonzero=%lld accepted_drv_bytes=%llu\n",
+                   (unsigned long long)st.frames, expected_samples, g_stub_monitor_samples,
+                   g_stub_monitor_nonzero, g_stub_accepted_bytes);
+            check(g_stub_accepted_bytes == 0ULL && st.injected == 0,
+                  "virtual mic accepts zero bytes under simulated got=0 backpressure");
+            check(g_stub_monitor_samples > 48000LL * 3LL && g_stub_monitor_nonzero > g_stub_monitor_samples / 2,
+                  "monitor receives continuous non-silent PCM while virtual mic is fully backpressured");
+            check(g_stub_monitor_samples == (long long)expected_samples,
+                  "monitor feed accounts every decoded frame with zero dropped samples");
+        } else {
+            eng_stop();
+            check(0, "eng_start for monitor backpressure test");
+        }
+    }
+    if (us != INVALID_SOCKET) closesocket(us);
+    if (accepted != INVALID_SOCKET) closesocket(accepted);
+    if (listener != INVALID_SOCKET) closesocket(listener);
+    g_stub_dev_open = 0;
+    g_stub_opus_ok = 0;
+    g_stub_capture_mode = 0;
+    g_stub_backpressure_full = 0;
+    transport_prepare();
+    WSACleanup();
+}
+
 int main(void)
 {
     printf("== architecture: transport capability handoff ==\n");
@@ -1649,6 +1770,7 @@ int main(void)
     test_engine_thread_lifecycle();
     test_frame_meter_contract();
     test_feed_pacer_and_streaming();
+    test_monitor_feed_independent_of_driver_backpressure();
     test_direct_join_local_binding();
     test_join_session_lifecycle();
     test_join_session_failure_and_cancel();
