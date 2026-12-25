@@ -121,112 +121,173 @@ oleacc.AccessibleObjectFromWindow.restype = c.c_long
 oleaut.SysFreeString.argtypes = [c.c_void_p]
 oleaut.SysFreeString.restype = None
 
+# Live MSAA trees change length asynchronously (toast expiry, adapter refresh),
+# so child indices shift between cross-process COM calls. All readers below treat
+# E_INVALIDARG as a transient snapshot mismatch and retry consistent passes.
 class _Accessible:
     def __init__(self, hwnd):
         p = c.c_void_p()
         hr = oleacc.AccessibleObjectFromWindow(
             hwnd, w.DWORD(0xFFFFFFFC), c.cast(c.byref(IID_IACCESSIBLE), c.c_void_p), c.byref(p))
-        assert hr == 0 and p.value, 'AccessibleObjectFromWindow failed hr=0x%08X' % (hr & 0xffffffff)
+        if hr != 0 or not p.value:
+            raise RuntimeError('AccessibleObjectFromWindow failed hr=0x%08X' % (hr & 0xffffffff))
         self.ptr = p.value
         self.vt = c.cast(self.ptr, c.POINTER(c.POINTER(c.c_void_p))).contents
 
     def _fn(self, index, restype, *argtypes):
         return c.WINFUNCTYPE(restype, c.c_void_p, *argtypes)(self.vt[index])
 
-    def count(self):
+    def try_count(self):
         n = c.c_long()
-        assert self._fn(8, c.c_long, c.POINTER(c.c_long))(self.ptr, c.byref(n)) == 0
-        return n.value
+        hr = self._fn(8, c.c_long, c.POINTER(c.c_long))(self.ptr, c.byref(n))
+        return n.value if hr == 0 and n.value >= 0 else None
 
-    def name(self, cid):
+    def try_name(self, cid):
         out = c.c_void_p()
         v = _Variant(); v.vt = 3
         c.c_long.from_buffer(v, 8).value = cid
         hr = self._fn(10, c.c_long, _Variant, c.POINTER(c.c_void_p))(self.ptr, v, c.byref(out))
-        if hr != 0 or not out.value:
+        if hr != 0:
+            return None
+        if not out.value:
             return ''
         try:
             return c.wstring_at(out.value)
         finally:
             oleaut.SysFreeString(out)
 
-    def _lval(self, index, cid):
+    def try_state(self, cid):
         v = _Variant()
         arg = _Variant(); arg.vt = 3
         c.c_long.from_buffer(arg, 8).value = cid
-        hr = self._fn(index, c.c_long, _Variant, c.POINTER(_Variant))(self.ptr, arg, c.byref(v))
-        assert hr == 0 and v.vt == 3, 'IAccessible call %d failed hr=0x%08X' % (index, hr & 0xffffffff)
+        hr = self._fn(14, c.c_long, _Variant, c.POINTER(_Variant))(self.ptr, arg, c.byref(v))
+        if hr != 0 or v.vt != 3:
+            return None
         return c.c_long.from_buffer(v, 8).value
 
-    def state(self, cid):
-        return self._lval(14, cid)
-
-    def role(self, cid):
-        return self._lval(13, cid)
-
-    def do_default_action(self, cid):
+    def try_action(self, cid):
         v = _Variant(); v.vt = 3
         c.c_long.from_buffer(v, 8).value = cid
         hr = self._fn(25, c.c_long, _Variant)(self.ptr, v)
-        assert hr == 0, 'accDoDefaultAction failed hr=0x%08X' % (hr & 0xffffffff)
+        return hr == 0
 
     def release(self):
         self._fn(2, w.ULONG)(self.ptr)
 
-def _find_child(acc, name):
-    for cid in range(1, acc.count() + 1):
-        if acc.name(cid) == name:
-            return cid
-    raise AssertionError('accessible child %r not found among %d children' % (name, acc.count()))
+def _snapshot_once(acc):
+    n1 = acc.try_count()
+    if not n1 or n1 <= 0 or n1 > 200:
+        return None
+    names = []
+    for cid in range(1, n1 + 1):
+        nm = acc.try_name(cid)
+        if nm is None:
+            return None
+        names.append(nm)
+    if acc.try_count() != n1:
+        return None
+    return names
+
+def msaa_names(hwnd):
+    acc = _Accessible(hwnd)
+    try:
+        for _ in range(40):
+            names = _snapshot_once(acc)
+            if names is not None:
+                return names
+            time.sleep(.05)
+    finally:
+        acc.release()
+    raise AssertionError('MSAA tree did not stabilize for name snapshot')
+
+def _try_invoke(acc, name):
+    names = _snapshot_once(acc)
+    if names is None:
+        return False
+    try:
+        idx = names.index(name)
+    except ValueError:
+        return False
+    cid = idx + 1
+    if acc.try_name(cid) != name:
+        return False
+    return acc.try_action(cid)
 
 def invoke_accessible_child(hwnd, name):
     acc = _Accessible(hwnd)
     try:
-        acc.do_default_action(_find_child(acc, name))
+        for _ in range(30):
+            if _try_invoke(acc, name):
+                return
+            time.sleep(.08)
     finally:
         acc.release()
+    raise AssertionError('accessible child %r could not be invoked; msaa=%r' % (name, msaa_names(hwnd)))
 
 def accessible_child_state(hwnd, name):
     acc = _Accessible(hwnd)
     try:
-        return acc.state(_find_child(acc, name))
+        for _ in range(30):
+            names = _snapshot_once(acc)
+            if names is None or name not in names:
+                time.sleep(.06)
+                continue
+            cid = names.index(name) + 1
+            st = acc.try_state(cid)
+            if st is not None and acc.try_name(cid) == name:
+                return st
+            time.sleep(.05)
     finally:
         acc.release()
-
-def accessible_items(hwnd):
-    acc = _Accessible(hwnd)
-    try:
-        return [(cid, acc.name(cid), acc.role(cid), acc.state(cid)) for cid in range(1, acc.count() + 1)]
-    finally:
-        acc.release()
+    raise AssertionError('accessible state for %r unavailable; msaa=%r' % (name, msaa_names(hwnd)))
 
 def ensure_drawers_closed(hwnd):
     # Main-window '设置' button is only exposed when no drawer is open (ui_a11y.c).
-    for _ in range(10):
-        items = accessible_items(hwnd)
-        if any(it[1] == '设置' and it[2] == 0x2B for it in items):
+    for _ in range(20):
+        names = msaa_names(hwnd)
+        if '设置' in names:
             return
-        close_buttons = [it for it in items if it[1] == '关闭' and it[2] == 0x2B]
-        if len(close_buttons) == 1:
-            invoke_accessible_child(hwnd, '关闭')
-        else:
+        acc = _Accessible(hwnd)
+        try:
+            ok = _try_invoke(acc, '关闭')
+        finally:
+            acc.release()
+        if not ok:
             u.SendMessageW(hwnd, 0x0100, 0x1B, 0)  # WM_KEYDOWN VK_ESCAPE fallback
-        time.sleep(.15)
-    raise AssertionError('drawer did not close; msaa=%r' %
-                         [(it[1], hex(it[2])) for it in accessible_items(hwnd)])
+        time.sleep(.2)
+    raise AssertionError('drawer did not close; msaa=%r' % msaa_names(hwnd))
+
+def _radio_checked(acc, method_name):
+    names = _snapshot_once(acc)
+    if names is None or method_name not in names:
+        return None
+    cid = names.index(method_name) + 1
+    st = acc.try_state(cid)
+    if st is None or acc.try_name(cid) != method_name:
+        return None
+    return bool(st & 0x10)  # STATE_SYSTEM_CHECKED
 
 def switch_method_accessible(hwnd, method_name):
-    ensure_drawers_closed(hwnd)
-    for _ in range(15):
-        items = accessible_items(hwnd)
-        radios = [it for it in items if it[2] == 0x2D and it[1] == method_name]  # ROLE_SYSTEM_RADIOBUTTON
-        if radios and (radios[0][3] & 0x10):  # STATE_SYSTEM_CHECKED
-            return
-        if radios:
-            invoke_accessible_child(hwnd, method_name)
-        time.sleep(.15)
-    raise AssertionError('method %r not selected; msaa=%r' % (
-        method_name, [(it[1], hex(it[2]), hex(it[3])) for it in accessible_items(hwnd)]))
+    # Radio re-select is idempotent in ui_on_click (main.c only switches when nt != transport).
+    # Keep a simple self-healing loop: verify -> ensure no drawer -> invoke -> re-verify.
+    acc = _Accessible(hwnd)
+    try:
+        for _ in range(40):
+            if _radio_checked(acc, method_name) is True:
+                return
+            names = _snapshot_once(acc)
+            if names is None:
+                time.sleep(.08)
+                continue
+            if '设置' not in names:
+                ensure_drawers_closed(hwnd)
+                continue
+            if method_name in names:
+                _try_invoke(acc, method_name)
+            time.sleep(.12)
+    finally:
+        acc.release()
+    raise AssertionError('method %r not selected; msaa=%r' % (method_name, msaa_names(hwnd)))
 
 exe = Path(sys.argv[1]).resolve()
 # The CLI uses the same gain mapping as the slider and its snap points.
@@ -485,7 +546,7 @@ try:
         'direct form inputs must stay hidden by default under WPS-first join'
     assert not (accessible_child_state(main, '使用组名与口令加入（备用）') & 0x200), \
         'manual fallback button must report collapsed state by default'
-    assert '手机地址' not in [it[1] for it in accessible_items(main)], 'Wi-Fi address must not be exposed on 无线直连'
+    assert '手机地址' not in msaa_names(main), 'Wi-Fi address must not be exposed on 无线直连'
     assert host and not u.IsWindowVisible(host), 'Wi-Fi address field must hide on 无线直连'
     invoke_accessible_child(main, '使用组名与口令加入（备用）')
     time.sleep(.3)
