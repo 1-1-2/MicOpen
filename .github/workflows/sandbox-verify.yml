@@ -86,7 +86,6 @@ jobs:
         retention-days: 7
         if-no-files-found: error
   android-verify:
-    name: Android emulator (${{ matrix.variant }})
     needs:
     - build-android
     if: ${{ success() && inputs.suite == 'android-emulator' }}

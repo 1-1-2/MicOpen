@@ -150,13 +150,19 @@ class _Accessible:
         finally:
             oleaut.SysFreeString(out)
 
-    def state(self, cid):
+    def _lval(self, index, cid):
         v = _Variant()
         arg = _Variant(); arg.vt = 3
         c.c_long.from_buffer(arg, 8).value = cid
-        hr = self._fn(14, c.c_long, _Variant, c.POINTER(_Variant))(self.ptr, arg, c.byref(v))
-        assert hr == 0 and v.vt == 3, 'get_accState failed hr=0x%08X' % (hr & 0xffffffff)
+        hr = self._fn(index, c.c_long, _Variant, c.POINTER(_Variant))(self.ptr, arg, c.byref(v))
+        assert hr == 0 and v.vt == 3, 'IAccessible call %d failed hr=0x%08X' % (index, hr & 0xffffffff)
         return c.c_long.from_buffer(v, 8).value
+
+    def state(self, cid):
+        return self._lval(14, cid)
+
+    def role(self, cid):
+        return self._lval(13, cid)
 
     def do_default_action(self, cid):
         v = _Variant(); v.vt = 3
@@ -186,6 +192,41 @@ def accessible_child_state(hwnd, name):
         return acc.state(_find_child(acc, name))
     finally:
         acc.release()
+
+def accessible_items(hwnd):
+    acc = _Accessible(hwnd)
+    try:
+        return [(cid, acc.name(cid), acc.role(cid), acc.state(cid)) for cid in range(1, acc.count() + 1)]
+    finally:
+        acc.release()
+
+def ensure_drawers_closed(hwnd):
+    # Main-window '设置' button is only exposed when no drawer is open (ui_a11y.c).
+    for _ in range(10):
+        items = accessible_items(hwnd)
+        if any(it[1] == '设置' and it[2] == 0x2B for it in items):
+            return
+        close_buttons = [it for it in items if it[1] == '关闭' and it[2] == 0x2B]
+        if len(close_buttons) == 1:
+            invoke_accessible_child(hwnd, '关闭')
+        else:
+            u.SendMessageW(hwnd, 0x0100, 0x1B, 0)  # WM_KEYDOWN VK_ESCAPE fallback
+        time.sleep(.15)
+    raise AssertionError('drawer did not close; msaa=%r' %
+                         [(it[1], hex(it[2])) for it in accessible_items(hwnd)])
+
+def switch_method_accessible(hwnd, method_name):
+    ensure_drawers_closed(hwnd)
+    for _ in range(15):
+        items = accessible_items(hwnd)
+        radios = [it for it in items if it[2] == 0x2D and it[1] == method_name]  # ROLE_SYSTEM_RADIOBUTTON
+        if radios and (radios[0][3] & 0x10):  # STATE_SYSTEM_CHECKED
+            return
+        if radios:
+            invoke_accessible_child(hwnd, method_name)
+        time.sleep(.15)
+    raise AssertionError('method %r not selected; msaa=%r' % (
+        method_name, [(it[1], hex(it[2]), hex(it[3])) for it in accessible_items(hwnd)]))
 
 exe = Path(sys.argv[1]).resolve()
 # The CLI uses the same gain mapping as the slider and its snap points.
@@ -435,8 +476,8 @@ try:
     assert p.poll() is None
     print('PASS log independent wheel scrolling, pause across ring wrap, copy snapshot, clear and continued recording')
     # 无线直连: WPS 免口令首选；组名/口令表单默认折叠在「使用组名与口令加入（备用）」之后。
-    click(147, 216)  # 无线直连
-    time.sleep(.3)
+    # 切换方式走无障碍单选按钮并正向验证选中态，避免抽屉未关闭时“不可见”断言假性通过。
+    switch_method_accessible(main, '无线直连')
     ssid = u.GetDlgItem(main, 103)
     passwd = u.GetDlgItem(main, 104)
     host = u.GetDlgItem(main, 100)
@@ -444,6 +485,7 @@ try:
         'direct form inputs must stay hidden by default under WPS-first join'
     assert not (accessible_child_state(main, '使用组名与口令加入（备用）') & 0x200), \
         'manual fallback button must report collapsed state by default'
+    assert '手机地址' not in [it[1] for it in accessible_items(main)], 'Wi-Fi address must not be exposed on 无线直连'
     assert host and not u.IsWindowVisible(host), 'Wi-Fi address field must hide on 无线直连'
     invoke_accessible_child(main, '使用组名与口令加入（备用）')
     time.sleep(.3)
@@ -454,13 +496,9 @@ try:
     assert u.SetWindowTextW(ssid, 'DIRECT-4X-bbbb')
     assert u.SetWindowTextW(passwd, 'testpass123')
     assert u.SendMessageW(passwd, 0x00D2, 0, 0) != 0, 'direct passphrase must start masked'
-    main_rect = w.RECT(); pass_rect = w.RECT()
-    assert u.GetWindowRect(main, c.byref(main_rect)) and u.GetWindowRect(passwd, c.byref(pass_rect))
-    toggle_x = pass_rect.right - main_rect.left + 6 + 27  # 6 px gap + half of the 54 px toggle
-    toggle_y = (pass_rect.top + pass_rect.bottom) // 2 - main_rect.top
-    click(toggle_x, toggle_y)  # 显示
+    invoke_accessible_child(main, '显示')  # 显示
     assert u.SendMessageW(passwd, 0x00D2, 0, 0) == 0, 'display toggle did not reveal the passphrase'
-    click(toggle_x, toggle_y)  # 隐藏
+    invoke_accessible_child(main, '隐藏')  # 隐藏
     assert u.SendMessageW(passwd, 0x00D2, 0, 0) != 0, 'display toggle did not hide the passphrase again'
     value = c.create_unicode_buffer(64)
     u.GetWindowTextW(passwd, value, len(value))
@@ -472,7 +510,7 @@ try:
     time.sleep(.2)
     assert p.poll() is None, 'invalid direct form attempt crashed the GUI'
     capture_window(main, 'gui-direct-invalid.png')
-    click(74, 216)  # back to Wi-Fi
+    switch_method_accessible(main, 'Wi-Fi')  # back to Wi-Fi
     time.sleep(.2)
     assert u.IsWindowVisible(host), 'Wi-Fi address field did not return after leaving 无线直连'
     # 复制诊断 must not carry the passphrase typed into the direct-join form.
@@ -488,18 +526,18 @@ try:
     # This test never pairs, connects or authorizes a real device.
     bt_edit = u.GetDlgItem(main, 105)
     assert bt_edit and not u.IsWindowVisible(bt_edit), 'manual Bluetooth field must start hidden'
-    click(220, 216)  # 蓝牙
+    switch_method_accessible(main, '蓝牙')
     time.sleep(.4)
     assert not u.IsWindowVisible(host), 'Wi-Fi address field stayed visible on Bluetooth'
     assert not u.IsWindowVisible(bt_edit), 'manual Bluetooth field must stay under 更多连接设置'
     capture_window(main, 'gui-bt-access.png')
-    click(293, 216)  # USB
+    switch_method_accessible(main, 'USB')
     time.sleep(.5)
     assert not u.IsWindowVisible(host), 'Wi-Fi address field stayed visible on USB'
     capture_window(main, 'gui-usb-access.png')
     time.sleep(.5)
     assert p.poll() is None, 'GUI exited after probing USB conditions'
-    click(74, 216)  # back to Wi-Fi
+    switch_method_accessible(main, 'Wi-Fi')  # back to Wi-Fi
     time.sleep(.2)
     assert u.IsWindowVisible(host), 'Wi-Fi address field did not return after leaving USB'
     print('PASS Bluetooth/USB access shows only current-method fields and returns to Wi-Fi')
