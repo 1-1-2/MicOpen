@@ -137,17 +137,18 @@ class _Accessible:
     def _fn(self, index, restype, *argtypes):
         return c.WINFUNCTYPE(restype, c.c_void_p, *argtypes)(self.vt[index])
 
+    # Win32 SUCCEEDED(hr) means hr >= 0: S_FALSE (1) is success (empty BSTR), not failure.
     def try_count(self):
         n = c.c_long()
         hr = self._fn(8, c.c_long, c.POINTER(c.c_long))(self.ptr, c.byref(n))
-        return n.value if hr == 0 and n.value >= 0 else None
+        return n.value if hr >= 0 and n.value >= 0 else None
 
     def try_name(self, cid):
         out = c.c_void_p()
         v = _Variant(); v.vt = 3
         c.c_long.from_buffer(v, 8).value = cid
         hr = self._fn(10, c.c_long, _Variant, c.POINTER(c.c_void_p))(self.ptr, v, c.byref(out))
-        if hr != 0:
+        if hr < 0:
             return None
         if not out.value:
             return ''
@@ -161,7 +162,7 @@ class _Accessible:
         arg = _Variant(); arg.vt = 3
         c.c_long.from_buffer(arg, 8).value = cid
         hr = self._fn(14, c.c_long, _Variant, c.POINTER(_Variant))(self.ptr, arg, c.byref(v))
-        if hr != 0 or v.vt != 3:
+        if hr < 0 or v.vt != 3:
             return None
         return c.c_long.from_buffer(v, 8).value
 
@@ -169,7 +170,7 @@ class _Accessible:
         v = _Variant(); v.vt = 3
         c.c_long.from_buffer(v, 8).value = cid
         hr = self._fn(25, c.c_long, _Variant)(self.ptr, v)
-        return hr == 0
+        return hr >= 0
 
     def release(self):
         self._fn(2, w.ULONG)(self.ptr)
@@ -200,6 +201,12 @@ def msaa_names(hwnd):
         acc.release()
     raise AssertionError('MSAA tree did not stabilize for name snapshot')
 
+def msaa_names_safe(hwnd):
+    try:
+        return msaa_names(hwnd)
+    except Exception:
+        return ['<msaa snapshot unavailable>']
+
 def _try_invoke(acc, name):
     names = _snapshot_once(acc)
     if names is None:
@@ -222,7 +229,7 @@ def invoke_accessible_child(hwnd, name):
             time.sleep(.08)
     finally:
         acc.release()
-    raise AssertionError('accessible child %r could not be invoked; msaa=%r' % (name, msaa_names(hwnd)))
+    raise AssertionError('accessible child %r could not be invoked; msaa=%r' % (name, msaa_names_safe(hwnd)))
 
 def accessible_child_state(hwnd, name):
     acc = _Accessible(hwnd)
@@ -239,7 +246,7 @@ def accessible_child_state(hwnd, name):
             time.sleep(.05)
     finally:
         acc.release()
-    raise AssertionError('accessible state for %r unavailable; msaa=%r' % (name, msaa_names(hwnd)))
+    raise AssertionError('accessible state for %r unavailable; msaa=%r' % (name, msaa_names_safe(hwnd)))
 
 def ensure_drawers_closed(hwnd):
     # Main-window '设置' button is only exposed when no drawer is open (ui_a11y.c).
@@ -255,7 +262,7 @@ def ensure_drawers_closed(hwnd):
         if not ok:
             u.SendMessageW(hwnd, 0x0100, 0x1B, 0)  # WM_KEYDOWN VK_ESCAPE fallback
         time.sleep(.2)
-    raise AssertionError('drawer did not close; msaa=%r' % msaa_names(hwnd))
+    raise AssertionError('drawer did not close; msaa=%r' % msaa_names_safe(hwnd))
 
 def _radio_checked(acc, method_name):
     names = _snapshot_once(acc)
@@ -287,7 +294,7 @@ def switch_method_accessible(hwnd, method_name):
             time.sleep(.12)
     finally:
         acc.release()
-    raise AssertionError('method %r not selected; msaa=%r' % (method_name, msaa_names(hwnd)))
+    raise AssertionError('method %r not selected; msaa=%r' % (method_name, msaa_names_safe(hwnd)))
 
 exe = Path(sys.argv[1]).resolve()
 # The CLI uses the same gain mapping as the slider and its snap points.
