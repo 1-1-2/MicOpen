@@ -103,6 +103,10 @@ def capture_window(hwnd, name):
 
 # Minimal MSAA client so custom-drawn buttons can be activated through their
 # published control contract (ui_a11y.c) instead of guessed pixel positions.
+# AccessibleObjectFromWindow 需要先初始化 COM（STA），否则带 VARIANT 参数的 IAccessible 方法封送失败。
+c.windll.ole32.CoInitializeEx.argtypes = [c.c_void_p, w.DWORD]
+c.windll.ole32.CoInitializeEx.restype = c.c_long
+c.windll.ole32.CoInitializeEx(None, 2)  # COINIT_APARTMENTTHREADED
 oleacc = c.windll.oleacc
 oleaut = c.windll.oleaut32
 
