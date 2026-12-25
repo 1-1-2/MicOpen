@@ -356,11 +356,16 @@ def main():
         items = snapshot(acc)
         assert acc.count() >= 25, 'expected a rich accessibility tree, got %d' % acc.count()
         names = {it['name'] for it in items}
+        # 驱动按钮与卸载/重检链接随驱动状态变化（ui_model.c g_driver_copy），按当前实际状态断言。
+        present_driver_actions = [x for x in ['安装驱动', '打开声音设置', '重新检查', '重新安装驱动']
+                                  if x in names]
+        assert len(present_driver_actions) == 1, (present_driver_actions, sorted(names))
+        driver_action = present_driver_actions[0]
         for expected in ['设置', '外观 · 日间', 'Wi-Fi', '无线直连', '蓝牙', 'USB',
                          '手机地址', '更多连接设置', '连接手机', '本地增益', '扩展增益',
-                         '本地静音', '打开声音设置', '重新检查', '命令行说明书', '卸载驱动',
+                         '本地静音', '命令行说明书',
                          '本机监听', '监听音量', '输出设备', '打开监听实验室',
-                         '排查', '复制诊断']:
+                         '排查', '复制诊断', driver_action]:
             assert expected in names, 'missing accessible control %r (have %r)' % (
                 expected, sorted(names))
         print('PASS MSAA exposes names for the main controls')
@@ -430,11 +435,16 @@ def main():
             visited.append(cur)
         else:
             raise AssertionError('Tab cycle did not wrap: %r' % visited)
-        for expected in ['设置', '外观 · 日间', '最小化', '最大化', '关闭',
-                         'Wi-Fi', '无线直连', '蓝牙', 'USB', '手机地址', '更多连接设置',
-                         '连接手机', '本地增益', '扩展增益', '打开声音设置', '重新检查',
-                         '命令行说明书', '卸载驱动', '本机监听', '监听音量', '输出设备',
-                         '打开监听实验室', '排查', '复制诊断']:
+        tab_expected = ['设置', '外观 · 日间', '最小化', '最大化', '关闭',
+                        'Wi-Fi', '无线直连', '蓝牙', 'USB', '手机地址', '更多连接设置',
+                        '连接手机', '本地增益', '扩展增益', driver_action, '命令行说明书',
+                        '本机监听', '监听音量', '输出设备',
+                        '打开监听实验室', '排查', '复制诊断']
+        if '重新检查' in names and driver_action != '重新检查':
+            tab_expected.append('重新检查')
+        if '卸载驱动' in names:
+            tab_expected.append('卸载驱动')
+        for expected in tab_expected:
             assert expected in visited, ('not reachable by Tab', expected, visited)
         assert '本地静音' not in visited, 'disabled mute must not be a Tab stop'
         print('PASS Tab reaches every enabled control and skips disabled ones (%d stops)' % len(visited))
@@ -524,14 +534,24 @@ def main():
         it = find(snapshot(acc), '扩展增益', ROLE_SYSTEM_CHECKBUTTON)
         assert not (it['state'] & STATE_SYSTEM_CHECKED), ('MSAA default action off', it)
 
-        # 方式单选 + 直连口令的隐藏/显示
+        # 方式单选 + 直连 WPS 首选折叠与口令的隐藏/显示
         focus_named('无线直连')
         key(hwnd, 0x20)
         s = snapshot(acc)
         names = [x['name'] for x in s]
-        assert '组名' in names and '口令' in names and '显示' in names, names
-        assert '手机地址' not in names, names
+        assert 'WPS 配对（免口令）' in names, names
+        assert '使用组名与口令加入（备用）' in names, names
         assert '加入手机无线直连组' in names, names
+        assert '手机地址' not in names, names
+        assert '组名' not in names and '口令' not in names and '显示' not in names, names
+        manual = find(s, '使用组名与口令加入（备用）', ROLE_SYSTEM_PUSHBUTTON)
+        assert manual['state'] & STATE_SYSTEM_COLLAPSED, manual
+        acc.do_default_action(manual['id'])
+        time.sleep(.3)
+        s = snapshot(acc)
+        names = [x['name'] for x in s]
+        assert '收起口令加入' in names, names
+        assert '组名' in names and '口令' in names and '显示' in names, names
         ssid = find(s, '组名', ROLE_SYSTEM_TEXT)
         pwd = find(s, '口令', ROLE_SYSTEM_TEXT)
         assert pwd['state'] & STATE_SYSTEM_PROTECTED, pwd

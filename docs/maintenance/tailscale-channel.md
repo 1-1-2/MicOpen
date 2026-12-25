@@ -1,6 +1,8 @@
 # 双机 CI 网络通道
 
-`lab.yml` 的 `dual` 场景 用于在隔离的 CI runner 上验证 Android app 与 Windows 客户端之间的真实协议链路。该 workflow 面向自动化验证，不是产品运行时依赖。
+> 状态说明：`lab.yml` 当前为**纯手动冷备工作流**，不参与日常 push CI；启用前须先核对仓库中 Tailscale OAuth Secrets 与 SSH 公钥 Variable 是否仍有效。日常提交检查与沙盒验证见[工作流说明](../../.github/workflows/README.md)。
+
+`lab.yml` 的 `dual` 场景用于在隔离的 CI runner 上验证 Android app 与 Windows 客户端之间的协议链路。该 workflow 面向自动化验证，不是产品运行时依赖。
 
 ## 运行模型
 

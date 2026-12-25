@@ -101,6 +101,92 @@ def capture_window(hwnd, name):
     finally:
         g.DeleteObject(bmp); g.DeleteDC(dc); u.ReleaseDC(None, screen)
 
+# Minimal MSAA client so custom-drawn buttons can be activated through their
+# published control contract (ui_a11y.c) instead of guessed pixel positions.
+oleacc = c.windll.oleacc
+oleaut = c.windll.oleaut32
+
+class _Guid(c.Structure):
+    _fields_ = [('Data1', w.DWORD), ('Data2', w.WORD), ('Data3', w.WORD),
+                ('Data4', c.c_ubyte * 8)]
+
+class _Variant(c.Structure):
+    _fields_ = [('vt', w.WORD), ('wReserved1', w.WORD), ('wReserved2', w.WORD),
+                ('wReserved3', w.WORD), ('data', c.c_byte * 16)]
+
+IID_IACCESSIBLE = _Guid(0x618736e0, 0x3c3d, 0x11cf,
+                        (c.c_ubyte * 8)(0x81, 0x0c, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71))
+oleacc.AccessibleObjectFromWindow.argtypes = [w.HWND, w.DWORD, c.c_void_p, c.POINTER(c.c_void_p)]
+oleacc.AccessibleObjectFromWindow.restype = c.c_long
+oleaut.SysFreeString.argtypes = [c.c_void_p]
+oleaut.SysFreeString.restype = None
+
+class _Accessible:
+    def __init__(self, hwnd):
+        p = c.c_void_p()
+        hr = oleacc.AccessibleObjectFromWindow(
+            hwnd, w.DWORD(0xFFFFFFFC), c.cast(c.byref(IID_IACCESSIBLE), c.c_void_p), c.byref(p))
+        assert hr == 0 and p.value, 'AccessibleObjectFromWindow failed hr=0x%08X' % (hr & 0xffffffff)
+        self.ptr = p.value
+        self.vt = c.cast(self.ptr, c.POINTER(c.POINTER(c.c_void_p))).contents
+
+    def _fn(self, index, restype, *argtypes):
+        return c.WINFUNCTYPE(restype, c.c_void_p, *argtypes)(self.vt[index])
+
+    def count(self):
+        n = c.c_long()
+        assert self._fn(8, c.c_long, c.POINTER(c.c_long))(self.ptr, c.byref(n)) == 0
+        return n.value
+
+    def name(self, cid):
+        out = c.c_void_p()
+        v = _Variant(); v.vt = 3
+        c.c_long.from_buffer(v, 8).value = cid
+        hr = self._fn(10, c.c_long, _Variant, c.POINTER(c.c_void_p))(self.ptr, v, c.byref(out))
+        if hr != 0 or not out.value:
+            return ''
+        try:
+            return c.wstring_at(out.value)
+        finally:
+            oleaut.SysFreeString(out)
+
+    def state(self, cid):
+        v = _Variant()
+        arg = _Variant(); arg.vt = 3
+        c.c_long.from_buffer(arg, 8).value = cid
+        hr = self._fn(14, c.c_long, _Variant, c.POINTER(_Variant))(self.ptr, arg, c.byref(v))
+        assert hr == 0 and v.vt == 3, 'get_accState failed hr=0x%08X' % (hr & 0xffffffff)
+        return c.c_long.from_buffer(v, 8).value
+
+    def do_default_action(self, cid):
+        v = _Variant(); v.vt = 3
+        c.c_long.from_buffer(v, 8).value = cid
+        hr = self._fn(25, c.c_long, _Variant)(self.ptr, v)
+        assert hr == 0, 'accDoDefaultAction failed hr=0x%08X' % (hr & 0xffffffff)
+
+    def release(self):
+        self._fn(2, w.ULONG)(self.ptr)
+
+def _find_child(acc, name):
+    for cid in range(1, acc.count() + 1):
+        if acc.name(cid) == name:
+            return cid
+    raise AssertionError('accessible child %r not found among %d children' % (name, acc.count()))
+
+def invoke_accessible_child(hwnd, name):
+    acc = _Accessible(hwnd)
+    try:
+        acc.do_default_action(_find_child(acc, name))
+    finally:
+        acc.release()
+
+def accessible_child_state(hwnd, name):
+    acc = _Accessible(hwnd)
+    try:
+        return acc.state(_find_child(acc, name))
+    finally:
+        acc.release()
+
 exe = Path(sys.argv[1]).resolve()
 # The CLI uses the same gain mapping as the slider and its snap points.
 for args, upper in [(['--gain-table'], '6.0'), (['--gain-table', '--gain-ext'], '14.0')]:
@@ -348,14 +434,23 @@ try:
     click(74, 216)
     assert p.poll() is None
     print('PASS log independent wheel scrolling, pause across ring wrap, copy snapshot, clear and continued recording')
-    # 无线直连: only the phone-GO join form (group, passphrase, local NIC); no old PC-GO fields.
+    # 无线直连: WPS 免口令首选；组名/口令表单默认折叠在「使用组名与口令加入（备用）」之后。
     click(147, 216)  # 无线直连
-    time.sleep(.2)
+    time.sleep(.3)
     ssid = u.GetDlgItem(main, 103)
     passwd = u.GetDlgItem(main, 104)
     host = u.GetDlgItem(main, 100)
-    assert ssid and passwd and u.IsWindowVisible(ssid) and u.IsWindowVisible(passwd), 'direct form inputs missing'
+    assert ssid and passwd and not u.IsWindowVisible(ssid) and not u.IsWindowVisible(passwd), \
+        'direct form inputs must stay hidden by default under WPS-first join'
+    assert not (accessible_child_state(main, '使用组名与口令加入（备用）') & 0x200), \
+        'manual fallback button must report collapsed state by default'
     assert host and not u.IsWindowVisible(host), 'Wi-Fi address field must hide on 无线直连'
+    invoke_accessible_child(main, '使用组名与口令加入（备用）')
+    time.sleep(.3)
+    assert u.IsWindowVisible(ssid) and u.IsWindowVisible(passwd), \
+        'direct form inputs missing after expanding manual fallback'
+    assert accessible_child_state(main, '收起口令加入') & 0x200, \
+        'manual fallback button must report expanded state after invoking'
     assert u.SetWindowTextW(ssid, 'DIRECT-4X-bbbb')
     assert u.SetWindowTextW(passwd, 'testpass123')
     assert u.SendMessageW(passwd, 0x00D2, 0, 0) != 0, 'direct passphrase must start masked'

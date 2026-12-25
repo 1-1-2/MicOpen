@@ -1,6 +1,6 @@
-# 当前版本自动验证记录
+# 自动验证记录
 
-本页以 **MicOpen 本仓库可访问的新运行**为依据。迁移前运行和私人历史资料不作为当前版本的验收入口，也不把已失效的运行链接改写成另一个仓库的链接。
+本页记录 MicOpen 本仓库内可公开访问的历史运行证据，不据此声称最新提交已通过相同验证；最新运行状态以 GitHub Actions 记录为准。
 
 ## 2026-10-29 · 本仓库完整 CI
 
@@ -21,7 +21,7 @@
 
 安装器首次原始回执为 4，随后通过独立系统状态和设备就绪检查；不把原始非零值自动当作权限失败，也不把“INF 已安装”当作音频已可用。
 
-[针对 ADB 修复的先行 Windows 验证 40734552650](https://github.com/1-1-2/MicOpen/actions/runs/40734552650) 同样通过。当前完整 CI 为发布依据；无需依赖迁移前仓库仍然存在。
+[针对 ADB 修复的先行 Windows 验证 40734552650](https://github.com/1-1-2/MicOpen/actions/runs/40734552650) 同样通过。以上结果是 2026-10-29 当次运行的历史证据；按仓库维护约定，CI 结果不代替当前代码的实机验收。
 
 ## 实机反馈与自动化的边界
 
@@ -31,7 +31,12 @@
 
 ## 复现与报告
 
-从 Actions 选择 `CI`，使用 `task=verify,target=both` 可复核两端；只验证 Windows 可选 `target=windows`。CI 附件包含来源、哈希、选定日志与自动截图，保留期见[工作流说明](../../.github/workflows/README.md)。私人交接包另保留本轮报告和 ADB 测试日志，避免附件过期后失去本地证据。
+当前工作流口径：
+
+- **CI**（自动触发于 `main` 的 push/PR，也可手动运行同一套）：执行脚本离线检查、Android 单测、双端干净构建以及 Windows 无驱动进程级测试（DSP、WASAPI worker、流式协议、ADB 生命周期），不含 GUI 点击、装驱动或模拟器验证。
+- **Sandbox Verify**（仅手动 `workflow_dispatch`）：`windows-drivers` 在一次性云端沙盒重装官方驱动夹具并跑解压、安装、SYSTEM 灌音与权限矩阵；`windows-full` 另加 `test_ui.py` 界面交互与截图；`android-emulator` 重跑所选变体的模拟器验证。
+
+CI 附件包含来源、哈希与选定报告，构建产物保留 3 天、验证报告保留 7 天，详见[工作流说明](../../.github/workflows/README.md)。
 
 ADB 生命周期可在 Windows 使用已编译的测试工具运行：
 

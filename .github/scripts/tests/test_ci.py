@@ -84,6 +84,19 @@ class ArtifactTests(unittest.TestCase):
         with patch.dict(os.environ,{'NEEDS_JSON':json.dumps(needs)}):self.assertTrue(ci.summary())
         needs['windows-client']['result']='success'
         with patch.dict(os.environ,{'NEEDS_JSON':json.dumps(needs)}):self.assertFalse(ci.summary())
+    def test_ci_profile_requires_fixed_suite_without_plan_job(self):
+        ok={name:{'result':'success'} for name in ci.CI_REQUIRED_JOBS}
+        with patch.dict(os.environ,{'NEEDS_JSON':json.dumps(ok)}):
+            self.assertFalse(ci.summary('ci'))
+        skipped=dict(ok,**{'test-windows':{'result':'skipped'}})
+        with patch.dict(os.environ,{'NEEDS_JSON':json.dumps(skipped)}):
+            self.assertTrue(ci.summary('ci'))
+        missing={k:v for k,v in ok.items() if k!='build-android'}
+        with patch.dict(os.environ,{'NEEDS_JSON':json.dumps(missing)}):
+            self.assertTrue(ci.summary('ci'))
+        failed=dict(ok,**{'build-windows':{'result':'failure'}})
+        with patch.dict(os.environ,{'NEEDS_JSON':json.dumps(failed)}):
+            self.assertTrue(ci.summary('ci'))
     def test_deadline_kills_process(self):
         self.assertEqual(ci.run(.05,[sys.executable,'-c','import time;time.sleep(10)']),124)
     def test_invalid_lab_combinations_fail_before_runner_allocation(self):

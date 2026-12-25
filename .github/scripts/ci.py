@@ -91,7 +91,7 @@ def stage(kind):
             r=Redactor();text='\n'.join(r.line(x) for x in p.read_text(encoding='utf-8',errors='replace').splitlines())+'\n'
             text=text.replace(str(ROOT),'<workspace>').replace(str(ROOT).replace('\\','/'),'<workspace>')
             if 'PRIVATE KEY-----' in text or re.search(r'github_pat_[A-Za-z0-9_]{20,}|tskey-[A-Za-z0-9_-]{15,}',text):raise ValueError('secret gate: '+str(rel))
-            dest.write_text(text,encoding='utf-8')
+            dest.write_text(text,encoding='utf-8',newline='\n')
         else:shutil.copyfile(p,dest)
         entries.append({'path':str(rel).replace('\\','/'),'bytes':dest.stat().st_size,'sha256':sha(dest)})
     subprocess_sha=subprocess.check_output(['git','-C',str(ROOT),'rev-parse','HEAD'],text=True).strip()
@@ -138,19 +138,27 @@ def plan(task,target):
     print(json.dumps(flags))
 
 
-def summary():
+CI_REQUIRED_JOBS=['checks','protocol-tests','build-android','build-direct','build-windows','test-windows']
+
+
+def summary(profile=None):
     jobs=json.loads(os.environ.get('NEEDS_JSON','{}'));failed=[]
     # 汇总必须区分“未选中”和“依赖失败后被跳过”，不能让 skipped 洗绿。
-    plan_outputs=jobs.get('plan',{}).get('outputs',{})
-    required={'plan'}
-    if 'checks' in jobs:required.add('checks')
-    if 'scene' in jobs:
-        required.update(['linux-app','windows-client'] if plan_outputs.get('dual')=='true' else ['scene'])
-    if plan_outputs.get('android')=='true':required.add('build-android')
-    if plan_outputs.get('windows')=='true':required.add('build-windows')
-    if plan_outputs.get('verify')=='true':
-        if 'build-android' in required:required.update(['protocol-tests','verify-android'])
-        if 'build-windows' in required:required.add('verify-windows')
+    if profile=='ci':
+        # 日常 CI 只有一套固定作业口径，全部必须执行成功，不允许跳过。
+        required=set(CI_REQUIRED_JOBS)
+    else:
+        # Lab 冷备沿用按 plan 输出汇总的原规则。
+        plan_outputs=jobs.get('plan',{}).get('outputs',{})
+        required={'plan'}
+        if 'checks' in jobs:required.add('checks')
+        if 'scene' in jobs:
+            required.update(['linux-app','windows-client'] if plan_outputs.get('dual')=='true' else ['scene'])
+        if plan_outputs.get('android')=='true':required.add('build-android')
+        if plan_outputs.get('windows')=='true':required.add('build-windows')
+        if plan_outputs.get('verify')=='true':
+            if 'build-android' in required:required.update(['protocol-tests','verify-android'])
+            if 'build-windows' in required:required.add('verify-windows')
     failed.extend(sorted(required-set(jobs)))
     for name,j in jobs.items():
         print(name,j.get('result'))
@@ -164,12 +172,13 @@ def main():
     a=sub.add_parser('stage');a.add_argument('--kind',choices=['windows','android','report','lab-report'],required=True)
     a=sub.add_parser('verify');a.add_argument('path');a.add_argument('--sha')
     a=sub.add_parser('plan');a.add_argument('--task',default='verify');a.add_argument('--target',default='auto')
-    sub.add_parser('summary');a=p.parse_args()
+    a=sub.add_parser('summary');a.add_argument('--profile',choices=['ci'],default=None)
+    a=p.parse_args()
     if a.cmd=='run':return run(a.seconds,a.argv)
     if a.cmd=='stage':stage(a.kind)
     if a.cmd=='verify':verify(a.path,a.sha)
     if a.cmd=='plan':plan(a.task,a.target)
-    if a.cmd=='summary':return summary()
+    if a.cmd=='summary':return summary(a.profile)
     return 0
 if __name__=='__main__':
     try:sys.exit(main())

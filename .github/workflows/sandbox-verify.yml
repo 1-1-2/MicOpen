@@ -1,0 +1,158 @@
+name: Sandbox Verify
+run-name: Sandbox Verify · ${{ inputs.suite }} · ${{ github.ref_name }}
+'on':
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: 验证套件；windows-drivers 不跑 GUI 点击与截图
+        type: choice
+        options:
+        - windows-drivers
+        - windows-full
+        - android-emulator
+        default: windows-drivers
+      android_variant:
+        description: 安卓模拟器验证变体（仅 suite=android-emulator 时使用）
+        type: choice
+        options:
+        - release
+        - debug
+        - both
+        default: release
+permissions:
+  contents: read
+concurrency:
+  group: sandbox-verify-${{ github.ref }}-${{ github.run_id }}
+  cancel-in-progress: false
+env:
+  PYTHONUTF8: '1'
+jobs:
+  build-android:
+    if: ${{ inputs.suite == 'android-emulator' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+    - &checkout
+      uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - uses: ./.github/actions/build-android
+  build-direct:
+    if: ${{ inputs.suite != 'android-emulator' }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+    - *checkout
+    - uses: ./.github/actions/build-direct
+  build-windows:
+    needs:
+    - build-direct
+    if: ${{ success() && inputs.suite != 'android-emulator' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+    - *checkout
+    - uses: ./.github/actions/build-windows
+  windows-verify:
+    name: Windows sandbox (${{ inputs.suite }})
+    needs:
+    - build-windows
+    if: ${{ success() && inputs.suite != 'android-emulator' }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+    - *checkout
+    - name: Download windows artifact
+      uses: actions/download-artifact@v8
+      with:
+        name: build-windows-${{ github.run_id }}-${{ github.run_attempt }}
+        path: dist
+    - name: Verify windows artifact provenance
+      shell: bash
+      run: python .github/scripts/ci.py verify dist --sha "$GITHUB_SHA"
+    - uses: ./.github/actions/windows-runtime
+      with:
+        mode: verify
+        gui_tests: ${{ inputs.suite == 'windows-full' && 'true' || 'false' }}
+    - name: Stage public report
+      if: ${{ always() }}
+      shell: bash
+      run: python .github/scripts/ci.py stage --kind report
+    - uses: actions/upload-artifact@v7
+      if: ${{ always() }}
+      with:
+        name: report-sandbox-windows-${{ inputs.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: _public/report/
+        retention-days: 7
+        if-no-files-found: error
+  android-verify:
+    name: Android emulator (${{ matrix.variant }})
+    needs:
+    - build-android
+    if: ${{ success() && inputs.suite == 'android-emulator' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: ${{ fromJSON(inputs.android_variant == 'both' && '["release","debug"]' || format('["{0}"]', inputs.android_variant)) }}
+    steps:
+    - *checkout
+    - name: Download android artifact
+      uses: actions/download-artifact@v8
+      with:
+        name: build-android-${{ github.run_id }}-${{ github.run_attempt }}
+        path: apk
+    - name: Verify android artifact provenance
+      shell: bash
+      run: python .github/scripts/ci.py verify apk --sha "$GITHUB_SHA"
+    - uses: ./.github/actions/android-runtime
+      with:
+        mode: verify
+        variant: ${{ matrix.variant }}
+    - name: Stage public report
+      if: ${{ always() }}
+      shell: bash
+      run: python .github/scripts/ci.py stage --kind report
+    - uses: actions/upload-artifact@v7
+      if: ${{ always() }}
+      with:
+        name: report-sandbox-android-${{ matrix.variant }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: _public/report/
+        retention-days: 7
+        if-no-files-found: error
+  result:
+    name: Sandbox result
+    if: ${{ always() }}
+    needs:
+    - build-android
+    - build-direct
+    - build-windows
+    - windows-verify
+    - android-verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+    - name: Check required sandbox jobs
+      env:
+        NEEDS_JSON: ${{ toJSON(needs) }}
+        SUITE: ${{ inputs.suite }}
+      run: |
+        python3 - <<'PY'
+        import json, os, sys
+        jobs = json.loads(os.environ['NEEDS_JSON'])
+        required = {
+            'windows-drivers': ['build-direct', 'build-windows', 'windows-verify'],
+            'windows-full': ['build-direct', 'build-windows', 'windows-verify'],
+            'android-emulator': ['build-android', 'android-verify'],
+        }[os.environ['SUITE']]
+        bad = []
+        for name, info in jobs.items():
+            print(name, info.get('result'))
+            if info.get('result') in ('failure', 'cancelled'):
+                bad.append(name)
+        for name in required:
+            if jobs.get(name, {}).get('result') != 'success':
+                bad.append(name + '(not success)')
+        sys.exit(1 if bad else 0)
+        PY

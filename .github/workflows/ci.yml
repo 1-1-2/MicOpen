@@ -1,5 +1,5 @@
 name: CI
-run-name: CI · ${{ inputs.task || 'verify' }} · ${{ github.ref_name }}
+run-name: CI · ${{ github.ref_name }}
 'on':
   push:
     branches:
@@ -8,74 +8,19 @@ run-name: CI · ${{ inputs.task || 'verify' }} · ${{ github.ref_name }}
     branches:
     - main
   workflow_dispatch:
-    inputs:
-      task:
-        description: 任务
-        type: choice
-        options:
-        - verify
-        - build
-        default: verify
-      target:
-        description: 目标；auto 按改动选择
-        type: choice
-        options:
-        - auto
-        - android
-        - windows
-        - both
-        default: auto
-      request_id:
-        description: Agent 关联编号（可留空）
-        type: string
-        default: ''
-      direct_simulation_api:
-        description: Optional dual Android AVD P2P experiment
-        type: choice
-        options:
-        - none
-        - '35'
-        - '37'
-        default: none
-      direct_artifact_run_id:
-        description: Reuse unchanged APK for harness-only retest; 0 builds normally
-        type: string
-        default: '0'
 permissions:
   contents: read
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'workflow_dispatch'
-    && github.run_id || 'auto' }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 env:
   PYTHONUTF8: '1'
 jobs:
-  plan:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      android: ${{ steps.plan.outputs.android }}
-      windows: ${{ steps.plan.outputs.windows }}
-      verify: ${{ steps.plan.outputs.verify }}
-    steps:
-    - uses: actions/checkout@v7
-      with:
-        fetch-depth: 0
-        persist-credentials: false
-    - id: plan
-      env:
-        TASK: ${{ inputs.task || 'verify' }}
-        TARGET: ${{ inputs.target || 'auto' }}
-        DIRECT_ARTIFACT_RUN: ${{ inputs.direct_artifact_run_id }}
-        DIRECT_API: ${{ inputs.direct_simulation_api }}
-      run: "if [[ -n \"$DIRECT_ARTIFACT_RUN\" && \"$DIRECT_ARTIFACT_RUN\" != \"0\" ]]; then\n  python .github/scripts/direct-artifact.py\
-        \ plan --run \"$DIRECT_ARTIFACT_RUN\" --api \"$DIRECT_API\"\nelse\n  python .github/scripts/ci.py plan --task \"$TASK\"\
-        \ --target \"$TARGET\"\nfi"
   checks:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-    - &id001
+    - &checkout
       uses: actions/checkout@v7
       with:
         persist-credentials: false
@@ -84,12 +29,10 @@ jobs:
     - name: Control, logs and artifact tests
       run: python -m unittest discover -s .github/scripts/tests -p "test_*.py" -v
   protocol-tests:
-    needs: plan
-    if: needs.plan.outputs.android == 'true' && needs.plan.outputs.verify == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-    - *id001
+    - *checkout
     - uses: actions/setup-java@v6
       with:
         distribution: temurin
@@ -98,84 +41,35 @@ jobs:
       working-directory: android
       run: ./gradlew :core:test --no-daemon --configure-on-demand
   build-android:
-    needs:
-    - plan
-    - checks
-    if: needs.plan.outputs.android == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
-    - *id001
+    - *checkout
     - uses: ./.github/actions/build-android
-  verify-android:
-    needs:
-    - plan
-    - build-android
-    if: needs.plan.outputs.verify == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        variant:
-        - debug
-        - release
-    steps:
-    - *id001
-    - name: Download android artifact
-      uses: actions/download-artifact@v8
-      with:
-        name: build-android-${{ github.run_id }}-${{ github.run_attempt }}
-        path: apk
-    - name: Verify android artifact provenance
-      shell: bash
-      run: python .github/scripts/ci.py verify apk --sha "$GITHUB_SHA"
-    - uses: ./.github/actions/android-runtime
-      with:
-        mode: verify
-        variant: ${{ matrix.variant }}
-    - name: Stage public report
-      if: ${{ always() }}
-      shell: bash
-      run: python .github/scripts/ci.py stage --kind report
-    - uses: actions/upload-artifact@v7
-      if: ${{ always() }}
-      with:
-        name: report-${{ github.job }}-${{ matrix.variant }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ runner.os
-          }}
-        path: _public/report/
-        retention-days: 7
-        if-no-files-found: error
   build-direct:
-    needs:
-    - plan
-    - checks
-    if: needs.plan.outputs.windows == 'true'
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
-    - *id001
+    - *checkout
     - uses: ./.github/actions/build-direct
   build-windows:
     needs:
-    - plan
-    - checks
     - build-direct
-    if: needs.plan.outputs.windows == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
-    - *id001
+    - *checkout
     - uses: ./.github/actions/build-windows
-  verify-windows:
+  test-windows:
     needs:
-    - plan
     - build-windows
-    if: needs.plan.outputs.verify == 'true'
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 10
+    env:
+      # 只做离线进程级测试，不打开物理扬声器端点；本 job 不下载也不安装驱动。
+      MICLINK_MONITOR_SKIP_LIVE_RENDER: '1'
     steps:
-    - *id001
+    - *checkout
     - name: Download windows artifact
       uses: actions/download-artifact@v8
       with:
@@ -184,72 +78,38 @@ jobs:
     - name: Verify windows artifact provenance
       shell: bash
       run: python .github/scripts/ci.py verify dist --sha "$GITHUB_SHA"
-    - uses: ./.github/actions/windows-runtime
-      with:
-        mode: verify
-    - name: Stage public report
-      if: ${{ always() }}
-      shell: bash
-      run: python .github/scripts/ci.py stage --kind report
-    - uses: actions/upload-artifact@v7
-      if: ${{ always() }}
-      with:
-        name: report-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ runner.os }}
-        path: _public/report/
-        retention-days: 7
-        if-no-files-found: error
+    - name: Monitor DSP and WASAPI worker tests
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Force probe-results/logs | Out-Null
+        & .\dist\test_monitor_dsp.exe "$PWD/dist/miclink-ringout.dll" "$PWD/dist/miclink-speex.dll" 2>&1 | Tee-Object probe-results/logs/h-monitor-dsp.txt
+        if ($LASTEXITCODE -ne 0) { throw "Monitor DSP test failed" }
+        & .\dist\test_monitor_host.exe 2>&1 | Tee-Object probe-results/logs/h-monitor-host.txt
+        if ($LASTEXITCODE -ne 0) { throw "Monitor worker test failed" }
+    - name: Stream media protocol (fragmentation, legacy refusal, length bound)
+      shell: pwsh
+      run: |
+        python client/tools/test_stream_transport.py dist/womic.exe
+        if ($LASTEXITCODE -ne 0) { throw "Stream transport regression failed" }
+    - name: ADB process ownership and exit cleanup
+      shell: pwsh
+      run: |
+        python client/tools/test_adb_lifecycle.py dist/test_adb_lifecycle.exe dist/test_adb_fixture.exe
+        if ($LASTEXITCODE -ne 0) { throw "ADB lifecycle regression failed" }
   result:
     name: CI result
     if: ${{ always() }}
     needs:
-    - plan
     - checks
     - protocol-tests
     - build-android
-    - verify-android
-    - build-windows
-    - verify-windows
     - build-direct
-    - direct-simulation
+    - build-windows
+    - test-windows
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-    - *id001
+    - *checkout
     - env:
         NEEDS_JSON: ${{ toJSON(needs) }}
-      run: python .github/scripts/ci.py summary
-  direct-simulation:
-    needs:
-    - plan
-    - build-android
-    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && inputs.direct_simulation_api != 'none' && inputs.direct_simulation_api
-      != '' && (needs.build-android.result == 'success' || (inputs.direct_artifact_run_id != '0' && inputs.direct_artifact_run_id
-      != '')) }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-    - uses: actions/checkout@v7
-      with:
-        persist-credentials: false
-        fetch-depth: 0
-    - uses: actions/download-artifact@v8
-      with:
-        github-token: ${{ github.token }}
-        run-id: ${{ inputs.direct_artifact_run_id != '0' && inputs.direct_artifact_run_id != '' && inputs.direct_artifact_run_id
-          || github.run_id }}
-        pattern: build-android-${{ inputs.direct_artifact_run_id != '0' && inputs.direct_artifact_run_id != '' && inputs.direct_artifact_run_id
-          || github.run_id }}-*
-        merge-multiple: true
-        path: apk
-    - name: Verify APK provenance and unchanged application inputs
-      env:
-        GH_TOKEN: ${{ github.token }}
-        DIRECT_ARTIFACT_RUN: ${{ inputs.direct_artifact_run_id }}
-      run: python .github/scripts/direct-artifact.py verify --folder apk --run "${DIRECT_ARTIFACT_RUN:-0}"
-    - uses: ./.github/actions/direct-simulation
-      with:
-        api: ${{ inputs.direct_simulation_api }}
-        apk: apk/debug/app-debug.apk
-    permissions:
-      contents: read
-      actions: read
+      run: python .github/scripts/ci.py summary --profile ci

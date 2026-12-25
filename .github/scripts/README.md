@@ -4,11 +4,11 @@
 
 | 脚本 | 用途 |
 |---|---|
-| `ci.py` | 有界进程、公开产物允许清单、来源核验与 CI 结果汇总 |
-| `labctl.py` | dispatch、状态、连接缓存、执行、结束及 SSH／SFTP 配置导出 |
-| `lab_session.py` | 会话状态、默认关闭的流式日志、显式结束与到期处理 |
-| `lab_relay.py` | 显式选择时启动 WSS 中继；固定版本、哈希和中继 CA |
-| `setup-lab-ssh.sh`、`setup-lab-ssh.ps1` | Linux／Windows 普通 OpenSSH 与指定公钥配置 |
+| `ci.py` | 有界进程（`run`）、公开产物允许清单与空包强制门禁（`stage`）、来源核验（`verify`）与结果汇总（`summary`，日常 `CI` 传 `--profile ci`，冷备 `Lab` 不带参数走原规则）。另保留 `plan` 子命令供兼容调用，日常 `CI` 已不再按路径裁剪作业。 |
+| `labctl.py` | 冷备 Lab：dispatch、状态、连接缓存、执行、结束及 SSH／SFTP 配置导出 |
+| `lab_session.py` | 会话状态、默认关闭的流式日志、显式结束与到期处理（`ci.py` 复用其 `Redactor` 脱敏） |
+| `lab_relay.py` | 冷备 Lab：显式选择时启动 WSS 中继；固定版本、哈希和中继 CA |
+| `setup-lab-ssh.sh`、`setup-lab-ssh.ps1` | 冷备 Lab：Linux／Windows 普通 OpenSSH 与指定公钥配置 |
 | `setup-android-sdk.sh` | 定位 SDK 和命令行工具 |
 | `verify-kvm.sh` | 检查模拟器加速前提 |
 | `start-emulator.sh` | 创建/启动 AVD，按时限等待就绪 |
@@ -17,7 +17,8 @@
 | `ui-capture.sh` | 五屏截图及控件断言 |
 | `collect-diagnostics.sh` | 有时限地收集诊断 |
 | `emu-redir.py`、`udp-relay.py` | 双机测试的端口与媒体中继 |
-| `womic-hello-probe.py`、`womic-record-probe.py` | 控制探活与 Windows 录音检查 |
+| `womic-hello-probe.py`、`womic-record-probe.py` | 冷备双机：控制探活与 Windows 录音检查 |
+| `direct-artifact.py`、`direct-avd.py` | 冷备模拟实验：跨运行 APK 来源核验与双模拟器 Wi-Fi Direct P2P 控制（供 `direct-validation.yml` 调用） |
 | `watch-ci-run.sh`、`debug-help.sh` | 作业观察与本地调试辅助 |
 
 从仓库根目录运行离线测试：

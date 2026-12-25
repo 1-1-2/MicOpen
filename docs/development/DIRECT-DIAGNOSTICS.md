@@ -23,8 +23,7 @@ Android target 37 补本地网络权限；API 35+ 记录公开建组事件，旧
 
 - `:app:testDebugUnitTest`：真实 DirectAttempt 与 DirectGroupOwnership 规则。
 - Windows `client/direct/test_adapter.py`：原生 A/B 选择、同意/拒绝/取消/超时、颜色与 IPv4 过滤；无无线硬件，不代表系统配对通过。
-- 标准 CI `verify/both` 可选 `direct_simulation_api=35` 或 `37`，使用同提交 debug APK，运行双 AVD。
-- 独立 `direct-validation.yml` 可复用相同提交的现有构建；共同实现为 `.github/actions/direct-simulation`，不使用 Tailscale。
+- 双 AVD 模拟由独立冷备工作流 `direct-validation.yml`（Actions 中的 `Direct Android simulation`）纯手动触发，可复用指定运行的同提交 `build-android` 产物；日常自动 `CI` 不运行双 AVD 模拟。共同实现为 `.github/actions/direct-simulation`，不使用 Tailscale。
 - `DirectProbeActivity` 仅在 debug 源码集；release 校验要求没有此入口。一个 AVD 用公开 API 建组，另一个复用真实 WifiDirectTransport；组/成员、角色、接口地址必须对应，并绑定组地址完成 TCP 与 10 个有序 UDP echo，再重连一轮。
 - ADB 只控制与取证，不承载测试数据。共享虚拟 WLAN 连通不能算 P2P 通过。
 
@@ -32,11 +31,9 @@ Android target 37 补本地网络权限；API 35+ 记录公开建组事件，旧
 
 最终交付既有分发证书签署的非 debuggable release APK，配合同提交 Windows EXE/DLL、许可及对应源码；不以 CI 代替实体配对和音频验收。
 
-### 只调整测试脚本时复用 APK
+### 复用已有 APK 重跑双模拟器实验
 
-标准 CI 可设置 `direct_artifact_run_id` 为已有 Android 构建的 run ID，并设置 `direct_simulation_api=35/37`。此模式不重新构建客户端；必须通过产物 SHA256、原构建成功状态和应用构建输入的 Git diff 三重核对。报告同时保留 APK 源码提交与测试脚本提交；应用源码或构建输入有变化则拒绝复用。
-
-独立 `direct-validation.yml` 在默认分支注册前可能无法用 API dispatch；当前使用已注册的 `ci.yml` 入口，不为运行测试改动稳定 main。
+当前通过手动运行 `direct-validation.yml`（`Direct Android simulation`）执行：传入 `artifact_run_id` 为已有 Android 构建所在 run 的 ID，并选择 `api=35` 或 `37`。此模式不重新构建客户端；由 `direct-artifact.py` 核对产物来源提交、构建成功状态和应用构建输入的 Git diff。报告同时保留 APK 源码提交与测试脚本提交；应用源码或构建输入有变化则拒绝复用。该实验属冷备能力，不测 Windows 射频与真实配对。
 
 ### 2026-10-30 验证进度
 
